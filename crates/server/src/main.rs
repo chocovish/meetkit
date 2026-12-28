@@ -34,6 +34,7 @@ async fn main() -> anyhow::Result<()> {
     let server = Server::start(config).await?;
     stop_signal().await;
     tracing::info!("stopping: finishing recordings and telling clients to reconnect");
+    // Hosts commonly allow 30 seconds before they kill the process.
     server.stop(Duration::from_secs(25)).await;
     Ok(())
 }

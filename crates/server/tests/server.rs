@@ -96,10 +96,9 @@ impl Api {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_backend_runs_a_meeting() {
-    // A receiver that fails once, to see a retry.
-    let (tx, mut hooks) = mpsc::unbounded_channel();
+/// An address that receives webhooks. It fails once, to see a retry.
+async fn receiver() -> (String, mpsc::UnboundedReceiver<(String, axum::body::Bytes)>) {
+    let (tx, hooks) = mpsc::unbounded_channel();
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hook = post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
         if !failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -114,7 +113,12 @@ async fn a_backend_runs_a_meeting() {
     tokio::spawn(async move {
         axum::serve(listener, axum::Router::new().route("/hook", hook)).await.unwrap();
     });
+    (url, hooks)
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_runs_a_meeting() {
+    let (url, mut hooks) = receiver().await;
     let s = start(&[("MEETKIT_WEBHOOK_URLS", &url)]).await;
     let api = Api { base: format!("http://{}", s.address), token: admin() };
 
@@ -244,4 +248,78 @@ async fn stopping_tells_clients_to_reconnect() {
     s.stop(Duration::from_secs(5)).await;
     let why = ann.wait("the notice", |s| s.disconnected).await.unwrap();
     assert_eq!(why, DisconnectReason::ServerShutdown);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recordings_and_live_streams() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("server-recordings");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (url, mut hooks) = receiver().await;
+    let vars = [("MEETKIT_WEBHOOK_URLS", url.as_str()), ("MEETKIT_RECORDING_DIR", dir.to_str().unwrap())];
+    let s = start(&vars).await;
+    let base = format!("http://{}", s.address);
+    let api = Api { base: base.clone(), token: admin() };
+    let small = json!({ "width": 320, "height": 180, "file": false });
+    let config = json!({ "name": "show", "config": { "hls": small } });
+    assert_eq!(api.call("POST", "/v1/rooms", Some(config)).await.0, 200);
+    let clip = Arc::new(Clip::colour(320, 180, Colour::GREEN, false, false));
+    let camera = Publish::Video { source: TrackSource::Camera, layers: vec![clip] };
+    let ann = join(&s, "show", "ann", vec![camera]).await;
+    ann.wait("joined", |s| s.joined.clone()).await.unwrap();
+
+    let options = json!({ "width": 320, "height": 180, "path": "a/{room}.mp4" });
+    let action = json!({ "type": "startRecording", "options": options });
+    let (status, r) = api.call("POST", "/v1/rooms/show/actions", Some(action)).await;
+    assert_eq!(status, 200, "{r}");
+    let id = r["created"].as_str().unwrap().to_owned();
+
+    // The stream appears by itself and its address is announced.
+    let get = |path: String| reqwest::get(format!("{base}{path}"));
+    let mut playlist = String::new();
+    let mut stream = String::new();
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (_, room) = api.call("GET", "/v1/rooms/show", None).await;
+        let Some(url) = room["hlsUrl"].as_str() else { continue };
+        stream = url.trim_end_matches("live.m3u8").to_owned();
+        let r = get(url.into()).await.unwrap();
+        if r.status() == 200 {
+            assert_eq!(r.headers()["access-control-allow-origin"], "*");
+            playlist = r.text().await.unwrap();
+            if playlist.contains("1.m4s") {
+                break;
+            }
+        }
+    }
+    assert!(playlist.contains("#EXT-X-MAP") && playlist.contains("1.m4s"), "{playlist}");
+    let mut joined = vec![];
+    for file in ["init.mp4", "0.m4s", "1.m4s"] {
+        joined.extend(get(format!("{stream}{file}")).await.unwrap().bytes().await.unwrap());
+    }
+    assert_eq!(get(format!("{stream}99.m4s")).await.unwrap().status(), 404);
+    let copy = dir.join("stream.mp4");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&copy, joined).unwrap();
+    let args = ["-v", "warning", "-show_entries", "stream=codec_name,nb_read_frames", "-count_frames", "-of", "json"];
+    let out = std::process::Command::new("ffprobe").args(args).arg(&copy).output().unwrap();
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["streams"][0]["codec_name"], "h264");
+
+    let (_, r) = api.call("GET", &format!("/v1/recordings/{id}"), None).await;
+    assert_eq!(r["status"], "active");
+    // Stopping the server finishes the file and still delivers the news.
+    s.stop(Duration::from_secs(10)).await;
+    let ended = loop {
+        let next = tokio::time::timeout(Duration::from_secs(1), hooks.recv()).await;
+        let (_, body) = next.expect("a webhook").unwrap();
+        let e: WebhookEvent = serde_json::from_slice(&body).unwrap();
+        match e.recording {
+            Some(r) if e.event == WebhookKind::RecordingEnded && r.id == id => break r,
+            _ => {}
+        }
+    };
+    assert_eq!(ended.status, RecordingStatus::Complete);
+    assert_eq!(ended.files[0].path, "a/show.mp4");
+    assert_eq!(std::fs::metadata(dir.join("a/show.mp4")).unwrap().len(), ended.files[0].size);
 }

@@ -268,3 +268,27 @@ pub struct RoomInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hls_url: Option<String>,
 }
+
+impl RoomInfo {
+    /// For a room that no longer exists and of which only the name is known.
+    pub fn gone(name: &str) -> Self {
+        Self {
+            sid: String::new(),
+            name: name.into(),
+            kind: RoomKind::Meeting,
+            stage: Stage::Ended,
+            metadata: None,
+            created_at: 0,
+            max_participants: 0,
+            participant_count: 0,
+            attendee_count: 0,
+            locked: false,
+            waiting_room: false,
+            chat_enabled: false,
+            chat_slow_mode: 0,
+            recording: false,
+            spotlight: None,
+            hls_url: None,
+        }
+    }
+}

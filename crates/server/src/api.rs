@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::Digest;
 
-use crate::{App, signal};
+use crate::{App, recordings, signal};
 
 type Shared = State<Arc<App>>;
 type Body<T> = Result<Json<T>, JsonRejection>;
@@ -35,6 +35,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/rooms/{room}/actions", post(act))
         .route("/v1/rooms/{room}/data", post(send_data))
         .route("/v1/rooms/{room}/recordings", get(list_recordings))
+        .route("/v1/recordings/{id}", get(get_recording))
+        .route("/hls/{id}/{file}", get(hls))
         .with_state(app)
 }
 
@@ -243,5 +245,38 @@ async fn list_recordings(
     Path(room): Path<String>,
 ) -> Result<Json<Vec<RecordingInfo>>, Error> {
     auth.check(auth.0.room_record || auth.0.room_list, Some(&room))?;
-    Ok(Json(app.node.room(&room)?.recordings().await?))
+    let mut all = app.finished.of_room(&room);
+    if let Ok(r) = app.node.room(&room) {
+        // The room may be gone by the time it is asked.
+        let current = r.recordings().await.unwrap_or_default();
+        all.retain(|f| current.iter().all(|c| c.id != f.id));
+        all.extend(current);
+    }
+    Ok(Json(all))
+}
+
+async fn get_recording(
+    State(app): Shared,
+    auth: Auth,
+    Path(id): Path<String>,
+) -> Result<Json<RecordingInfo>, Error> {
+    // Which room it belongs to is only known afterwards, so don't reveal whether it exists.
+    let found = recordings::find(&app, &id).await;
+    let room = found.as_ref().map_or("", |r| &r.room);
+    auth.check(auth.0.room_record || auth.0.room_list, Some(room))?;
+    found.map(Json).ok_or(Error(StatusCode::NOT_FOUND, "no such recording".into()))
+}
+
+/// Whoever knows the address may watch: its random id works like a password.
+async fn hls(State(app): Shared, Path((id, file)): Path<(String, String)>) -> Response {
+    let found = app.recorder.as_ref().and_then(|r| r.hls(&id)?.file(&file));
+    let Some((data, kind)) = found else { return StatusCode::NOT_FOUND.into_response() };
+    // The playlist changes with every segment, everything else never.
+    let cache = if file.ends_with(".m3u8") { "public, max-age=1" } else { "public, max-age=3600" };
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::CACHE_CONTROL, cache),
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+    ];
+    (headers, data).into_response()
 }

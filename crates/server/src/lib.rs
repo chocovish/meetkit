@@ -2,6 +2,7 @@
 
 mod api;
 mod config;
+mod recordings;
 mod signal;
 mod webhook;
 
@@ -10,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use meetkit_core::{Node, NodeConfig};
+use meetkit_core::{Node, NodeConfig, Recorder};
+use meetkit_recorder::RecorderService;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -21,6 +23,9 @@ pub(crate) struct App {
     pub config: Config,
     /// Set once shutdown begins, so load balancers and clients go elsewhere.
     pub stopping: AtomicBool,
+    pub recorder: Option<Arc<RecorderService>>,
+    pub finished: recordings::Finished,
+    pub webhooks: webhook::Webhooks,
 }
 
 pub struct Server {
@@ -40,13 +45,19 @@ impl Server {
             net.udp_advertise.extend(config::resolve(host).await?);
         }
 
-        let events = webhook::start(&config)?;
+        let webhooks = webhook::start(&config)?;
+        let recorder = match config.recorder.clone() {
+            Some(c) => Some(Arc::new(RecorderService::new(c).map_err(anyhow::Error::msg)?)),
+            None => None,
+        };
+        let (events, from_node) = tokio::sync::mpsc::unbounded_channel();
         let node = Node::start(NodeConfig {
             net,
             workers: config.workers,
             ice_servers: config.ice_servers(),
             auto_create: config.auto_create,
-            events,
+            events: Some(events),
+            recorder: recorder.clone().map(|r| r as Arc<dyn Recorder>),
             ..Default::default()
         })
         .await?;
@@ -57,7 +68,16 @@ impl Server {
 
         let listener = TcpListener::bind(config.bind).await?;
         let address = listener.local_addr()?;
-        let app = Arc::new(App { node: node.clone(), config, stopping: AtomicBool::new(false) });
+        let app = Arc::new(App {
+            node: node.clone(),
+            config,
+            stopping: AtomicBool::new(false),
+            recorder,
+            finished: Default::default(),
+            webhooks,
+        });
+        tokio::spawn(recordings::watch(app.clone(), from_node));
+        tokio::spawn(recordings::recover(app.clone()));
         let router = api::router(app.clone());
         let http = tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, router).await {
@@ -72,8 +92,10 @@ impl Server {
     pub async fn stop(self, limit: Duration) {
         self.app.stopping.store(true, Relaxed);
         self.node.shutdown(limit).await;
-        // A moment for the last webhooks and close messages to leave.
+        // A moment for the last events and close messages to leave.
         tokio::time::sleep(Duration::from_millis(300)).await;
+        // Losing "your recording is ready" would orphan a file.
+        self.app.webhooks.drain(Duration::from_secs(3)).await;
         self.http.abort();
     }
 }

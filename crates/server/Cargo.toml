@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 meetkit-core.workspace = true
 meetkit-protocol.workspace = true
+meetkit-recorder.workspace = true
+parking_lot.workspace = true
 tokio.workspace = true
 axum.workspace = true
 serde.workspace = true

@@ -1307,11 +1307,24 @@ dependencies = [
 name = "meetkit-recorder"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
  "cosmic-text",
  "fdk-aac",
  "image",
+ "libc",
+ "meetkit-bot",
+ "meetkit-core",
+ "meetkit-protocol",
  "openh264",
+ "parking_lot",
+ "reqwest",
  "rusty-s3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
  "unsafe-libopus",
  "vp8-decoder",
 ]
@@ -1327,6 +1340,8 @@ dependencies = [
  "meetkit-bot",
  "meetkit-core",
  "meetkit-protocol",
+ "meetkit-recorder",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",

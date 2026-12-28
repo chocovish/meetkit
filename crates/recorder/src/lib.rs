@@ -1,1 +1,311 @@
+//! Records MeetKit rooms to MP4 and HLS without a browser.
+//!
+//! The recorder sits in the server process and listens to rooms directly. It decodes only what is
+//! shown, at about the size it is shown, and redraws only what changed.
 
+mod audio;
+mod canvas;
+mod encode;
+mod hls;
+mod layout;
+mod mp4;
+mod scene;
+mod session;
+mod storage;
+mod text;
+mod video;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use base64::Engine;
+use meetkit_core::tap::{Recorder, Tap};
+use meetkit_protocol::{
+    Layout, RecordingInfo, RecordingMode, RecordingOptions, RecordingStatus, StorageTarget, now_ms,
+    validate_path,
+};
+use parking_lot::Mutex;
+use tokio::runtime::Handle;
+
+pub use hls::Hls;
+use session::{Command, Session, Shared};
+use text::Fonts;
+
+#[derive(Clone)]
+pub struct RecorderConfig {
+    /// Used when a request doesn't name its own storage.
+    pub storage: StorageTarget,
+    /// Folder for local recordings.
+    pub local_root: PathBuf,
+    /// Folder with logos that requests may name.
+    pub asset_dir: Option<PathBuf>,
+    /// Fonts for names, besides those installed on the system.
+    pub font_dir: Option<PathBuf>,
+    /// Recordings at the same time. 0 means one per CPU core.
+    pub max_recordings: usize,
+    /// Threads per encoder. More than one only helps above 1080p30.
+    pub encoder_threads: u16,
+    /// Put in front of `/<id>/live.m3u8` in the address given to viewers.
+    pub hls_base: String,
+}
+
+impl Default for RecorderConfig {
+    fn default() -> Self {
+        Self {
+            storage: StorageTarget::Local,
+            local_root: "recordings".into(),
+            asset_dir: None,
+            font_dir: None,
+            max_recordings: 0,
+            encoder_threads: 1,
+            hls_base: "/hls".into(),
+        }
+    }
+}
+
+/// Viewers may still fetch the end of a stream for this long.
+const HLS_LINGER: Duration = Duration::from_secs(60);
+
+/// Give this to [`meetkit_core::NodeConfig`].
+pub struct RecorderService {
+    config: RecorderConfig,
+    limit: usize,
+    runtime: Handle,
+    fonts: Arc<Fonts>,
+    running: Arc<Mutex<HashMap<String, mpsc::Sender<Command>>>>,
+    streams: Arc<Mutex<HashMap<String, Arc<Hls>>>>,
+}
+
+impl RecorderService {
+    /// Must be called inside a Tokio runtime, which is then used for uploads.
+    pub fn new(config: RecorderConfig) -> Result<Self, String> {
+        // Find mistakes at the start rather than when the first meeting ends.
+        storage::Storage::new(&config.storage, &config.local_root)?;
+        let cores = thread::available_parallelism().map_or(1, |n| n.get());
+        let limit = if config.max_recordings == 0 { cores } else { config.max_recordings };
+        let fonts = Arc::new(Fonts::load(config.font_dir.as_deref()));
+        Ok(Self {
+            config,
+            limit,
+            runtime: Handle::current(),
+            fonts,
+            running: Arc::default(),
+            streams: Arc::default(),
+        })
+    }
+
+    /// The live stream of a recording, if it has one.
+    pub fn hls(&self, id: &str) -> Option<Arc<Hls>> {
+        self.streams.lock().get(id).cloned()
+    }
+
+    /// Finish recordings that an earlier process left behind. Call it at the start and every
+    /// minute or so, because another process's leftovers are only touched once they are old.
+    pub async fn recover(&self) -> Vec<RecordingInfo> {
+        match storage::Storage::new(&self.config.storage, &self.config.local_root) {
+            Ok(s) => {
+                let active = self.running.lock().keys().cloned().collect();
+                s.recover(active).await
+            }
+            Err(_) => vec![],
+        }
+    }
+
+    fn command(&self, id: &str, c: Command) -> Result<(), String> {
+        let running = self.running.lock();
+        let commands = running.get(id).ok_or("no such recording is running")?;
+        commands.send(c).map_err(|_| "the recording has ended".into())
+    }
+}
+
+impl Recorder for RecorderService {
+    fn start(&self, tap: Tap, options: RecordingOptions) -> Result<RecordingInfo, String> {
+        if options.mode != RecordingMode::Live {
+            return Err("this mode is not available yet".into());
+        }
+        let mut running = self.running.lock();
+        if running.len() >= self.limit {
+            return Err("this server is already making as many recordings as it can".into());
+        }
+        let id = tap.recording_id.clone();
+        let hls = options.hls.then(|| {
+            Arc::new(Hls::new(options.effective_video_bitrate() + options.audio_bitrate))
+        });
+        let info = RecordingInfo {
+            id: id.clone(),
+            room: tap.room.clone(),
+            mode: options.mode,
+            status: RecordingStatus::Starting,
+            started_at: now_ms(),
+            ended_at: None,
+            duration_ms: 0,
+            files: vec![],
+            hls_url: hls.as_ref().map(|_| format!("{}/{id}/live.m3u8", self.config.hls_base)),
+            error: None,
+        };
+        let file = if options.file {
+            let target = options.storage.as_ref().unwrap_or(&self.config.storage);
+            let storage = storage::Storage::new(target, &self.config.local_root)?;
+            Some((storage, fill_path(&options, &info)?))
+        } else {
+            None
+        };
+        let (commands, rx) = mpsc::channel();
+        let shared =
+            Shared { info: Arc::new(Mutex::new(info.clone())), control: tap.control.clone() };
+        let job = Job {
+            options: options.clone(),
+            file,
+            hls: hls.clone(),
+            fonts: self.fonts.clone(),
+            asset_dir: self.config.asset_dir.clone(),
+            encoder_threads: self.config.encoder_threads,
+            runtime: self.runtime.clone(),
+        };
+        let (all, streams, key) = (self.running.clone(), self.streams.clone(), id.clone());
+        let runtime = self.runtime.clone();
+        background_thread("meetkit-record", move || {
+            job.run(tap, rx, shared);
+            all.lock().remove(&key);
+            runtime.spawn(async move {
+                tokio::time::sleep(HLS_LINGER).await;
+                streams.lock().remove(&key);
+            });
+        })?;
+        running.insert(id.clone(), commands);
+        if let Some(hls) = hls {
+            self.streams.lock().insert(id.clone(), hls);
+        }
+        tracing::info!(id, room = info.room, layout = ?options.layout, "recording started");
+        Ok(info)
+    }
+
+    fn stop(&self, id: &str) -> Result<(), String> {
+        self.command(id, Command::Stop)
+    }
+    fn pause(&self, id: &str, paused: bool) -> Result<(), String> {
+        self.command(id, Command::Pause(paused))
+    }
+    fn set_layout(&self, id: &str, layout: Layout) -> Result<(), String> {
+        self.command(id, Command::Layout(layout))
+    }
+}
+
+/// Everything a recording thread needs. Preparing takes long enough to disturb a call, so it
+/// happens there and not where the request came in.
+struct Job {
+    options: RecordingOptions,
+    file: Option<(storage::Storage, String)>,
+    hls: Option<Arc<Hls>>,
+    fonts: Arc<Fonts>,
+    asset_dir: Option<PathBuf>,
+    encoder_threads: u16,
+    runtime: Handle,
+}
+
+impl Job {
+    fn run(self, tap: Tap, commands: mpsc::Receiver<Command>, shared: Shared) {
+        match self.prepare(&shared) {
+            Ok((logo, aac, output)) => {
+                Session::new(self.options, tap, commands, shared, self.fonts, logo, aac).run(output)
+            }
+            Err(e) => {
+                tracing::error!("recording could not start: {e}");
+                shared.update(|i| {
+                    i.status = RecordingStatus::Failed;
+                    i.ended_at = Some(now_ms());
+                    i.error = Some(e);
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare(
+        &self,
+        shared: &Shared,
+    ) -> Result<(Option<canvas::Overlay>, audio::AacEncoder, encode::Output), String> {
+        let logo = self.logo()?;
+        let aac = audio::AacEncoder::new(self.options.audio_bitrate)?;
+        let file = match &self.file {
+            Some((storage, path)) => Some(storage::Writer::create(
+                storage,
+                path.clone(),
+                shared.info.clone(),
+                &self.runtime,
+            )?),
+            None => None,
+        };
+        let sinks = encode::Sinks { file, hls: self.hls.clone() };
+        let output = encode::Output::start(&self.options, &aac, sinks, self.encoder_threads)?;
+        Ok((logo, aac, output))
+    }
+
+    fn logo(&self) -> Result<Option<canvas::Overlay>, String> {
+        let o = &self.options;
+        let Some(logo) = &o.logo else { return Ok(None) };
+        let bytes = match &self.asset_dir {
+            Some(dir) if validate_path(logo).is_ok() && dir.join(logo).is_file() => {
+                std::fs::read(dir.join(logo)).map_err(|e| format!("logo: {e}"))?
+            }
+            _ => {
+                let data = logo.rsplit_once("base64,").map_or(logo.as_str(), |(_, d)| d);
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|_| "logo must be base64 or a file in the asset folder")?
+            }
+        };
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("logo: {e}"))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4_096);
+        limits.max_image_height = Some(4_096);
+        limits.max_alloc = Some(128 << 20);
+        reader.limits(limits);
+        let image = reader.decode().map_err(|e| format!("logo: {e}"))?;
+        // Resizing keeps the proportions.
+        let small = image.resize(o.width / 5, o.height / 10, image::imageops::FilterType::Triangle);
+        let rgba = small.to_rgba8();
+        Ok(Some(canvas::Overlay::from_rgba(rgba.width(), rgba.height(), &rgba)))
+    }
+}
+
+fn fill_path(o: &RecordingOptions, info: &RecordingInfo) -> Result<String, String> {
+    let extension = if o.audio_only { "m4a" } else { "mp4" };
+    let default = format!("{{room}}/{{time}}-{{id}}.{extension}");
+    // Room names may contain anything, paths may not.
+    let room: String = info
+        .room
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .collect();
+    let path = o
+        .path
+        .as_deref()
+        .unwrap_or(&default)
+        .replace("{room}", &room)
+        .replace("{time}", &info.started_at.to_string())
+        .replace("{id}", &info.id);
+    validate_path(&path)?;
+    Ok(path)
+}
+
+/// Recording must never slow down the call, so its threads step aside for others.
+fn background_thread(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            #[cfg(target_os = "linux")]
+            // Safe: affects only this thread, and failing just means normal priority.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            }
+            work()
+        })
+        .map(drop)
+        .map_err(|e| format!("starting a thread: {e}"))
+}

@@ -49,14 +49,14 @@ impl Drop for Conn {
 impl Conn {
     async fn open(
         publisher: bool,
-        tcp: Option<SocketAddr>,
+        options: &Options,
         incoming: mpsc::Sender<Incoming>,
     ) -> io::Result<Self> {
         let mut rtc = Rtc::builder()
             .set_stats_interval(None)
             .enable_bwe(None)
             .build(Instant::now());
-        let (socket, local, reader) = if let Some(server) = tcp {
+        let (socket, local, reader) = if let Some(server) = options.tcp {
             let stream = TcpStream::connect(server).await?;
             stream.set_nodelay(true)?;
             let local = stream.local_addr()?;
@@ -87,8 +87,8 @@ impl Conn {
             (Socket::Tcp(tx), local, reader)
         } else {
             // Talk to servers on this machine over loopback, and to others from any address.
-            let ip = std::env::var("BOT_BIND_IP").unwrap_or("127.0.0.1".into());
-            let socket = std::net::UdpSocket::bind((ip.as_str(), 0))?;
+            let ip = options.bind.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+            let socket = std::net::UdpSocket::bind((ip, 0))?;
             socket.set_nonblocking(true)?;
             let local = socket.local_addr()?;
             rtc.add_local_candidate(Candidate::host(local, "udp").map_err(io::Error::other)?);
@@ -286,7 +286,7 @@ impl Runner {
         if self.options.publish.is_empty() {
             return;
         }
-        let mut conn = match Conn::open(true, self.options.tcp, self.incoming.clone()).await {
+        let mut conn = match Conn::open(true, &self.options, self.incoming.clone()).await {
             Ok(c) => c,
             Err(e) => return tracing::error!("{}: {e}", self.identity),
         };
@@ -350,7 +350,7 @@ impl Runner {
             ServerMessage::SubscriberOffer { offer_id, sdp, fresh } => {
                 if *fresh || self.subscriber.is_none() {
                     self.decoders.clear();
-                    match Conn::open(false, self.options.tcp, self.incoming.clone()).await {
+                    match Conn::open(false, &self.options, self.incoming.clone()).await {
                         Ok(c) => self.subscriber = Some(c),
                         Err(e) => return tracing::error!("{}: {e}", self.identity),
                     }

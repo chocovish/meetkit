@@ -9,7 +9,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
 use meetkit_core::{IceServers, NetConfig};
-use meetkit_protocol::IceServer;
+use meetkit_protocol::{IceServer, StorageTarget};
+use meetkit_recorder::RecorderConfig;
 
 const MIN_SECRET: usize = 32;
 /// How long TURN credentials work. A client keeps a relay open past this, but can't start one.
@@ -46,6 +47,8 @@ pub struct Config {
     pub turn_secret: Option<String>,
     pub webhook_urls: Vec<String>,
     pub metrics_token: Option<String>,
+    /// `None` turns recording and HLS off.
+    pub recorder: Option<RecorderConfig>,
 }
 
 fn list(v: Option<String>) -> Vec<String> {
@@ -134,6 +137,11 @@ impl Config {
             bail!("set both MEETKIT_TURN_URLS and MEETKIT_TURN_SECRET, or neither");
         }
 
+        let recorder = match get("MEETKIT_RECORDING") {
+            Some(v) if is_off(&v) => None,
+            _ => Some(recorder(&get)?),
+        };
+
         Ok(Self {
             bind: SocketAddr::new(ip, http),
             keys: Keys(keys),
@@ -153,6 +161,7 @@ impl Config {
             turn_secret,
             webhook_urls: list(get("MEETKIT_WEBHOOK_URLS")),
             metrics_token: get("MEETKIT_METRICS_TOKEN"),
+            recorder,
         })
     }
 
@@ -169,6 +178,35 @@ impl Config {
             servers
         })
     }
+}
+
+fn recorder(get: &impl Fn(&str) -> Option<String>) -> Result<RecorderConfig> {
+    let storage = match get("MEETKIT_S3_BUCKET") {
+        None => StorageTarget::Local,
+        Some(bucket) => {
+            let need = |k: &str| get(k).with_context(|| format!("MEETKIT_S3_BUCKET also needs {k}"));
+            StorageTarget::S3 {
+                endpoint: need("MEETKIT_S3_ENDPOINT")?,
+                bucket,
+                region: get("MEETKIT_S3_REGION").unwrap_or_else(|| "auto".into()),
+                access_key: need("MEETKIT_S3_ACCESS_KEY")?,
+                secret_key: need("MEETKIT_S3_SECRET_KEY")?,
+                path_style: get("MEETKIT_S3_PATH_STYLE").is_none_or(|v| !is_off(&v)),
+            }
+        }
+    };
+    let number = |k: &str, default: usize| -> Result<usize> {
+        get(k).map_or(Ok(default), |v| v.parse()).with_context(|| k.to_owned())
+    };
+    Ok(RecorderConfig {
+        storage,
+        local_root: get("MEETKIT_RECORDING_DIR").unwrap_or_else(|| "recordings".into()).into(),
+        asset_dir: get("MEETKIT_ASSET_DIR").map(Into::into),
+        font_dir: get("MEETKIT_FONT_DIR").map(Into::into),
+        max_recordings: number("MEETKIT_MAX_RECORDINGS", 0)?,
+        encoder_threads: number("MEETKIT_ENCODER_THREADS", 1)?.clamp(1, 16) as u16,
+        hls_base: get("MEETKIT_HLS_URL").unwrap_or_else(|| "/hls".into()).trim_end_matches('/').into(),
+    })
 }
 
 /// The scheme coturn calls `use-auth-secret`.
@@ -254,6 +292,22 @@ mod tests {
         let c = read(&vars, true).unwrap();
         assert!(c.net.udp_bind.is_none() && c.udp_advertise_hosts.is_empty());
         assert_eq!(c.tcp_advertise_host.as_deref(), Some("1.2.3.4:443"));
+    }
+
+    #[test]
+    fn recording_storage() {
+        let c = read(&[], true).unwrap();
+        assert_eq!(c.recorder.unwrap().storage, StorageTarget::Local);
+        assert!(read(&[("MEETKIT_RECORDING", "off")], true).unwrap().recorder.is_none());
+        assert!(read(&[("MEETKIT_S3_BUCKET", "b")], true).is_err());
+        let vars = [
+            ("MEETKIT_S3_BUCKET", "b"),
+            ("MEETKIT_S3_ENDPOINT", "https://s3.example.com"),
+            ("MEETKIT_S3_ACCESS_KEY", "a"),
+            ("MEETKIT_S3_SECRET_KEY", "s"),
+        ];
+        let c = read(&vars, true).unwrap().recorder.unwrap();
+        assert!(matches!(c.storage, StorageTarget::S3 { path_style: true, .. }));
     }
 
     #[test]

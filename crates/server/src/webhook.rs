@@ -1,6 +1,7 @@
 //! Delivers events to your backend.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -25,47 +26,68 @@ struct Sender {
     secret: String,
 }
 
-pub fn start(config: &Config) -> Result<Option<mpsc::UnboundedSender<WebhookEvent>>> {
-    if config.webhook_urls.is_empty() {
-        return Ok(None);
+/// Accepts events for delivery to every configured address.
+#[derive(Clone, Default)]
+pub struct Webhooks {
+    queues: Vec<mpsc::UnboundedSender<Arc<WebhookEvent>>>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Webhooks {
+    pub fn send(&self, e: Arc<WebhookEvent>) {
+        for q in &self.queues {
+            self.pending.fetch_add(1, Relaxed);
+            let _ = q.send(e.clone());
+        }
     }
+
+    /// Wait until everything has been delivered or given up on.
+    pub async fn drain(&self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, async {
+            while self.pending.load(Relaxed) > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+}
+
+pub fn start(config: &Config) -> Result<Webhooks> {
+    if config.webhook_urls.is_empty() {
+        return Ok(Webhooks::default());
+    }
+    let pending = Arc::new(AtomicUsize::new(0));
     let (key, secret) = config.keys.first().context("webhooks need an API key to sign with")?;
     let sender = Arc::new(Sender {
         client: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?,
         key: key.into(),
         secret: secret.into(),
     });
-    let (tx, mut rx) = mpsc::unbounded_channel::<WebhookEvent>();
     let mut queues = vec![];
     for url in config.webhook_urls.clone() {
         let (queue, mut events) = mpsc::unbounded_channel::<Arc<WebhookEvent>>();
         queues.push(queue);
-        let sender = sender.clone();
+        let (sender, pending) = (sender.clone(), pending.clone());
         // One queue per address keeps events in order and stops one slow receiver from delaying
         // the others.
         tokio::spawn(async move {
             while let Some(e) = events.recv().await {
-                if sender.attempt(&url, &e).await.is_ok() {
-                    continue;
-                }
-                if e.event == WebhookKind::RecordingEnded {
-                    let (sender, url) = (sender.clone(), url.clone());
-                    tokio::spawn(async move { sender.retry(&url, &e, &RECORDING_RETRIES).await });
-                } else {
+                if sender.attempt(&url, &e).await.is_err() {
+                    if e.event == WebhookKind::RecordingEnded {
+                        let (sender, url, pending) = (sender.clone(), url.clone(), pending.clone());
+                        tokio::spawn(async move {
+                            sender.retry(&url, &e, &RECORDING_RETRIES).await;
+                            pending.fetch_sub(1, Relaxed);
+                        });
+                        continue;
+                    }
                     sender.retry(&url, &e, &RETRIES).await;
                 }
+                pending.fetch_sub(1, Relaxed);
             }
         });
     }
-    tokio::spawn(async move {
-        while let Some(e) = rx.recv().await {
-            let e = Arc::new(e);
-            for q in &queues {
-                let _ = q.send(e.clone());
-            }
-        }
-    });
-    Ok(Some(tx))
+    Ok(Webhooks { queues, pending })
 }
 
 impl Sender {

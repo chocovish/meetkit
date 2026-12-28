@@ -4,7 +4,7 @@ pub mod media;
 mod rtc;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,8 @@ pub enum Publish {
 pub struct Options {
     /// Use ICE over TCP to this address instead of UDP.
     pub tcp: Option<SocketAddr>,
+    /// Address to use UDP from. Defaults to loopback.
+    pub bind: Option<IpAddr>,
     pub publish: Vec<Publish>,
     /// Decode received H.264 to learn its colour and size. Costs CPU.
     pub decode: bool,

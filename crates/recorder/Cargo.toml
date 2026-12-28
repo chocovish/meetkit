@@ -1,11 +1,14 @@
 [package]
 name = "meetkit-recorder"
+description = "Records MeetKit rooms to MP4 and HLS without a browser."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+meetkit-core.workspace = true
+meetkit-protocol.workspace = true
 openh264.workspace = true
 vp8-decoder.workspace = true
 fdk-aac.workspace = true
@@ -13,3 +16,19 @@ unsafe-libopus.workspace = true
 cosmic-text.workspace = true
 image.workspace = true
 rusty-s3.workspace = true
+reqwest.workspace = true
+bytes.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+meetkit-bot.workspace = true
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["full"] }

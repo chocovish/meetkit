@@ -18,6 +18,10 @@ pub struct Server {
 }
 
 pub async fn server() -> Server {
+    server_with(|_| {}).await
+}
+
+pub async fn server_with(change: impl FnOnce(&mut NodeConfig)) -> Server {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(std::env::var("LOG").unwrap_or("warn".into()))
         .with_test_writer()
@@ -25,7 +29,7 @@ pub async fn server() -> Server {
     // Reserve a port, since the bots need to know it up front.
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let (events, webhooks) = mpsc::unbounded_channel();
-    let config = NodeConfig {
+    let mut config = NodeConfig {
         net: NetConfig {
             udp_bind: Some("127.0.0.1:0".parse().unwrap()),
             tcp_bind: Some(tcp),
@@ -36,6 +40,7 @@ pub async fn server() -> Server {
         reconnect_grace: Duration::from_secs(3),
         ..Default::default()
     };
+    change(&mut config);
     Server { node: Node::start(config).await.unwrap(), tcp, webhooks }
 }
 
@@ -70,6 +75,7 @@ impl Server {
         let session = self.node.join(room, claims, how, signal).await?;
         let (tx, mut to_node) = mpsc::unbounded_channel();
         let (texts, rx) = mpsc::channel(1_000);
+        let closed = texts.clone();
         tokio::spawn(async move {
             while let Some(SignalOut::Text(t)) = from_node.recv().await {
                 if texts.send(t.to_string()).await.is_err() {
@@ -78,8 +84,15 @@ impl Server {
             }
         });
         tokio::spawn(async move {
-            while let Some(m) = to_node.recv().await {
-                session.send(m);
+            // Like a socket, this ends when either side goes away.
+            loop {
+                tokio::select! {
+                    m = to_node.recv() => match m {
+                        Some(m) => session.send(m),
+                        None => break,
+                    },
+                    () = closed.closed() => break,
+                }
             }
             session.signal_lost();
         });
