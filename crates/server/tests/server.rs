@@ -308,17 +308,40 @@ async fn recordings_and_live_streams() {
 
     let (_, r) = api.call("GET", &format!("/v1/recordings/{id}"), None).await;
     assert_eq!(r["status"], "active");
-    // Stopping the server finishes the file and still delivers the news.
-    s.stop(Duration::from_secs(10)).await;
-    let ended = loop {
-        let next = tokio::time::timeout(Duration::from_secs(1), hooks.recv()).await;
-        let (_, body) = next.expect("a webhook").unwrap();
-        let e: WebhookEvent = serde_json::from_slice(&body).unwrap();
+
+    // A raw recording, rendered afterwards.
+    let options = json!({ "mode": "raw", "path": "a/raw.mkraw" });
+    let action = json!({ "type": "startRecording", "options": options });
+    let (_, r) = api.call("POST", "/v1/rooms/show/actions", Some(action)).await;
+    let raw = r["created"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(api.call("POST", &format!("/v1/recordings/{raw}/stop"), None).await.0, 204);
+    let mut wait = async |id: &str| loop {
+        let next = tokio::time::timeout(Duration::from_secs(5), hooks.recv()).await;
+        let e: WebhookEvent = serde_json::from_slice(&next.expect("a webhook").unwrap().1).unwrap();
         match e.recording {
             Some(r) if e.event == WebhookKind::RecordingEnded && r.id == id => break r,
             _ => {}
         }
     };
+    assert_eq!(wait(&raw).await.files[0].path, "a/raw.mkraw");
+    let own = Grants { room: Some("show".into()), room_record: true, ..Default::default() };
+    let scoped = Api { base: base.clone(), token: token("x", own) };
+    let body = json!({ "source": "a/raw.mkraw", "room": "show", "options": { "width": 320, "height": 180, "path": "a/later.mp4" } });
+    assert_eq!(scoped.call("POST", "/v1/render", Some(body.clone())).await.0, 403);
+    let (status, r) = api.call("POST", "/v1/render", Some(body)).await;
+    assert_eq!(status, 200, "{r}");
+    let later = wait(r["id"].as_str().unwrap()).await;
+    assert_eq!((later.room.as_str(), later.files[0].path.as_str()), ("show", "a/later.mp4"));
+    assert!((1_500..3_000).contains(&later.duration_ms));
+    let (_, r) = api.call("GET", &format!("/v1/recordings/{}", later.id), None).await;
+    assert_eq!(r["status"], "complete");
+    let bad = json!({ "source": "../secret", "options": {} });
+    assert_eq!(api.call("POST", "/v1/render", Some(bad)).await.0, 422);
+
+    // Stopping the server finishes the file and still delivers the news.
+    s.stop(Duration::from_secs(10)).await;
+    let ended = wait(&id).await;
     assert_eq!(ended.status, RecordingStatus::Complete);
     assert_eq!(ended.files[0].path, "a/show.mp4");
     assert_eq!(std::fs::metadata(dir.join("a/show.mp4")).unwrap().len(), ended.files[0].size);

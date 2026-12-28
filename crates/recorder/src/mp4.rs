@@ -43,10 +43,14 @@ struct Chunk {
     /// From the first byte after the reserved space.
     offset: u64,
     samples: u32,
+    /// Index into the track's formats.
+    format: usize,
 }
 
 struct Track {
-    format: Format,
+    /// More than one if the picture's size or encoder changes on the way.
+    formats: Vec<Format>,
+    current: usize,
     /// Written in the next fragment.
     pending: Vec<Sample>,
     pending_data: Vec<u8>,
@@ -62,7 +66,8 @@ struct Track {
 impl Track {
     fn new(format: Format) -> Self {
         Self {
-            format,
+            formats: vec![format],
+            current: 0,
             pending: vec![],
             pending_data: vec![],
             pending_start: 0,
@@ -72,6 +77,13 @@ impl Track {
             chunks: vec![],
             duration: 0,
         }
+    }
+
+    fn scale(&self) -> u32 {
+        self.formats[0].scale()
+    }
+    fn is_video(&self) -> bool {
+        self.formats[0].is_video()
     }
 
     fn push(&mut self, data: &[u8], duration: u32, key: bool) {
@@ -84,10 +96,12 @@ impl Track {
         if self.pending.is_empty() {
             return;
         }
-        self.chunks.push(Chunk { offset, samples: self.pending.len() as u32 });
+        let samples = self.pending.len() as u32;
+        self.chunks.push(Chunk { offset, samples, format: self.current });
+        let video = self.is_video();
         for s in self.pending.drain(..) {
             self.sizes.push(s.size);
-            if s.key && self.format.is_video() {
+            if s.key && video {
                 self.keys.push(self.sizes.len() as u32);
             }
             match self.durations.last_mut() {
@@ -126,6 +140,21 @@ impl Muxer {
         self.tracks[track].push(data, duration, key);
     }
 
+    /// What follows on this track looks different. Call it right after [`Self::cut`].
+    pub fn set_format(&mut self, track: usize, format: Format) {
+        let t = &mut self.tracks[track];
+        debug_assert!(t.pending.is_empty());
+        t.current = t.formats.iter().position(|f| *f == format).unwrap_or_else(|| {
+            t.formats.push(format);
+            t.formats.len() - 1
+        });
+    }
+
+    pub fn format(&self, track: usize) -> &Format {
+        let t = &self.tracks[track];
+        &t.formats[t.current]
+    }
+
     pub fn pending_bytes(&self) -> usize {
         self.tracks.iter().map(|t| t.pending_data.len()).sum()
     }
@@ -134,7 +163,7 @@ impl Muxer {
     pub fn duration_ms(&self) -> u64 {
         let ms = |t: &Track| {
             let pending: u64 = t.pending.iter().map(|s| s.duration as u64).sum();
-            (t.duration + pending) * 1_000 / t.format.scale() as u64
+            (t.duration + pending) * 1_000 / t.scale() as u64
         };
         self.tracks.first().map_or(0, ms)
     }
@@ -194,8 +223,8 @@ impl Muxer {
     fn moov(&self, index_at: Option<u64>) -> Vec<u8> {
         let mut out = vec![];
         let shown = |t: &Track| {
-            let delay = if let Format::Aac { delay, .. } = &t.format { *delay as u64 } else { 0 };
-            t.duration.saturating_sub(delay) * 1_000 / t.format.scale() as u64
+            let delay = if let Format::Aac { delay, .. } = &t.formats[0] { *delay as u64 } else { 0 };
+            t.duration.saturating_sub(delay) * 1_000 / t.scale() as u64
         };
         let total = self.tracks.iter().map(shown).max().unwrap_or(0);
         put(&mut out, b"moov", |b| {
@@ -319,7 +348,7 @@ fn matrix(b: &mut Vec<u8>) {
 }
 
 fn trak(b: &mut Vec<u8>, id: u32, t: &Track, shown_ms: u64, index_at: Option<u64>) {
-    let video = t.format.is_video();
+    let video = t.is_video();
     put(b, b"trak", |b| {
         full(b, b"tkhd", 1, 3, |b| {
             b.extend([0; 16]);
@@ -330,14 +359,16 @@ fn trak(b: &mut Vec<u8>, id: u32, t: &Track, shown_ms: u64, index_at: Option<u64
             u16_(b, if video { 0 } else { 0x100 });
             u16_(b, 0);
             matrix(b);
-            let (w, h) = match &t.format {
+            let size = |f: &Format| match f {
                 Format::H264 { width, height, .. } => (*width, *height),
                 _ => (0, 0),
             };
+            // Players scale other sizes to the largest.
+            let (w, h) = t.formats.iter().map(size).max().expect("at least one");
             u32_(b, w << 16);
             u32_(b, h << 16);
         });
-        if let Format::Aac { delay, .. } = &t.format {
+        if let Format::Aac { delay, .. } = &t.formats[0] {
             // Skip the silence that the encoder puts first, or sound would lag the picture.
             put(b, b"edts", |b| {
                 full(b, b"elst", 1, 0, |b| {
@@ -351,7 +382,7 @@ fn trak(b: &mut Vec<u8>, id: u32, t: &Track, shown_ms: u64, index_at: Option<u64
         put(b, b"mdia", |b| {
             full(b, b"mdhd", 1, 0, |b| {
                 b.extend([0; 16]);
-                u32_(b, t.format.scale());
+                u32_(b, t.scale());
                 u64_(b, t.duration);
                 u16_(b, 0x55c4); // language: undetermined
                 u16_(b, 0);
@@ -382,8 +413,8 @@ fn trak(b: &mut Vec<u8>, id: u32, t: &Track, shown_ms: u64, index_at: Option<u64
 
 fn sample_table(b: &mut Vec<u8>, t: &Track, index_at: Option<u64>) {
     full(b, b"stsd", 0, 0, |b| {
-        u32_(b, 1);
-        sample_entry(b, &t.format);
+        u32_(b, t.formats.len() as u32);
+        t.formats.iter().for_each(|f| sample_entry(b, f));
     });
     let indexed = index_at.is_some();
     full(b, b"stts", 0, 0, |b| {
@@ -394,24 +425,25 @@ fn sample_table(b: &mut Vec<u8>, t: &Track, index_at: Option<u64>) {
             u32_(b, *d);
         }
     });
-    if indexed && t.format.is_video() {
+    if indexed && t.is_video() {
         full(b, b"stss", 0, 0, |b| {
             u32_(b, t.keys.len() as u32);
             t.keys.iter().for_each(|k| u32_(b, *k));
         });
     }
     full(b, b"stsc", 0, 0, |b| {
-        let mut runs: Vec<(u32, u32)> = vec![];
+        let mut runs: Vec<(u32, u32, u32)> = vec![];
         for (i, c) in t.chunks.iter().enumerate().filter(|_| indexed) {
-            if runs.last().is_none_or(|(_, n)| *n != c.samples) {
-                runs.push((i as u32 + 1, c.samples));
+            let format = c.format as u32 + 1;
+            if runs.last().is_none_or(|(_, n, f)| (*n, *f) != (c.samples, format)) {
+                runs.push((i as u32 + 1, c.samples, format));
             }
         }
         u32_(b, runs.len() as u32);
-        for (first, samples) in runs {
+        for (first, samples, format) in runs {
             u32_(b, first);
             u32_(b, samples);
-            u32_(b, 1);
+            u32_(b, format);
         }
     });
     full(b, b"stsz", 0, 0, |b| {
@@ -491,10 +523,16 @@ pub fn units(annex_b: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// H.264 as stored in MP4: lengths instead of start codes, without parameter sets.
-pub fn to_length_prefixed(annex_b: &[u8]) -> Vec<u8> {
+/// H.264 as stored in MP4: lengths instead of start codes. Parameter sets belong in the header.
+/// With `keep_sets` they stay in the data too, for files whose header couldn't be completed.
+pub fn to_length_prefixed(annex_b: &[u8], keep_sets: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(annex_b.len() + 16);
-    for nal in units(annex_b).filter(|n| n.first().is_some_and(|b| !matches!(b & 31, 7..=9))) {
+    let wanted = |kind| match kind {
+        7 | 8 => keep_sets,
+        9 => false,
+        _ => true,
+    };
+    for nal in units(annex_b).filter(|n| n.first().is_some_and(|b| wanted(b & 31))) {
         u32_(&mut out, nal.len() as u32);
         out.extend(nal);
     }
@@ -505,6 +543,99 @@ pub fn to_length_prefixed(annex_b: &[u8]) -> Vec<u8> {
 pub fn parameter_sets(annex_b: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let find = |kind| units(annex_b).find(|n| n.first().is_some_and(|b| b & 31 == kind));
     Some((find(7).filter(|s| s.len() > 3)?.to_vec(), find(8)?.to_vec()))
+}
+
+/// Picture size from a sequence parameter set, after cropping.
+pub fn picture_size(sps: &[u8]) -> Option<(u32, u32)> {
+    // Undo the escaping of start codes.
+    let mut data = Vec::with_capacity(sps.len());
+    for (i, b) in sps.iter().enumerate() {
+        if !(*b == 3 && i >= 2 && sps[i - 2..i] == [0, 0]) {
+            data.push(*b);
+        }
+    }
+    let mut r = Bits { data: &data, at: 32 };
+    let profile = *data.get(1)?;
+    r.ue()?;
+    let mut chroma = 1;
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
+        chroma = r.ue()?;
+        if chroma == 3 {
+            r.bit()?;
+        }
+        r.ue()?;
+        r.ue()?;
+        r.bit()?;
+        if r.bit()? == 1 {
+            return None; // scaling lists, which no browser sends
+        }
+    }
+    r.ue()?;
+    match r.ue()? {
+        0 => {
+            r.ue()?;
+        }
+        1 => {
+            r.bit()?;
+            r.ue()?;
+            r.ue()?;
+            for _ in 0..r.ue()?.min(255) {
+                r.ue()?;
+            }
+        }
+        _ => {}
+    }
+    r.ue()?;
+    r.bit()?;
+    let width = (r.ue()? + 1) * 16;
+    let map_height = (r.ue()? + 1) * 16;
+    let frames_only = r.bit()?;
+    if frames_only == 0 {
+        r.bit()?;
+    }
+    r.bit()?;
+    let height = map_height * (2 - frames_only);
+    let (mut crop_x, mut crop_y) = (0, 0);
+    if r.bit()? == 1 {
+        let (left, right, top, bottom) = (r.ue()?, r.ue()?, r.ue()?, r.ue()?);
+        let (unit_x, unit_y) = match chroma {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        crop_x = left.checked_add(right)?.checked_mul(unit_x)?;
+        crop_y = top.checked_add(bottom)?.checked_mul(unit_y * (2 - frames_only))?;
+    }
+    Some((width.checked_sub(crop_x)?, height.checked_sub(crop_y)?))
+}
+
+/// Reads the variable-length numbers in H.264 headers.
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let b = *self.data.get(self.at / 8)? >> (7 - self.at % 8) & 1;
+        self.at += 1;
+        Some(b as u32)
+    }
+    /// Exponential Golomb. Limited to what sizes need.
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 20 {
+                return None;
+            }
+        }
+        let mut v = 1;
+        for _ in 0..zeros {
+            v = v << 1 | self.bit()?;
+        }
+        Some(v - 1)
+    }
 }
 
 #[cfg(test)]
@@ -610,6 +741,25 @@ mod tests {
     fn annex_b_conversion() {
         let data = [0, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 0, 1, 0x68, 4, 0, 0, 1, 0x65, 5, 6];
         assert_eq!(parameter_sets(&data), Some((vec![0x67, 1, 2, 3], vec![0x68, 4])));
-        assert_eq!(to_length_prefixed(&data), [0, 0, 0, 3, 0x65, 5, 6]);
+        assert_eq!(to_length_prefixed(&data, false), [0, 0, 0, 3, 0x65, 5, 6]);
+        assert!(to_length_prefixed(&data, true).starts_with(&[0, 0, 0, 4, 0x67, 1]));
+    }
+
+    #[test]
+    fn sizes_are_read_from_headers() {
+        use openh264::encoder::{Encoder, EncoderConfig, Profile};
+        use openh264::formats::YUVSlices;
+        for profile in [Profile::Baseline, Profile::High] {
+            for (w, h) in [(640, 360), (1280, 720), (1920, 1080), (360, 640), (322, 182)] {
+                let config = EncoderConfig::new().profile(profile);
+                let api = openh264::OpenH264API::from_source();
+                let mut e = Encoder::with_api_config(api, config).unwrap();
+                let (y, c) = (vec![128u8; w * h], vec![128u8; w * h / 4]);
+                let p = YUVSlices::new((&y, &c, &c), (w, h), (w, w / 2, w / 2));
+                let (sps, _) = parameter_sets(&e.encode(&p).unwrap().to_vec()).unwrap();
+                assert_eq!(picture_size(&sps), Some((w as u32, h as u32)));
+            }
+        }
+        assert_eq!(picture_size(&[0x67, 0x42]), None);
     }
 }

@@ -34,8 +34,9 @@ impl Finished {
 
 pub async fn find(app: &App, id: &str) -> Option<RecordingInfo> {
     let finished = app.finished.0.lock().iter().find(|r| r.id == id).cloned();
-    if finished.is_some() {
-        return finished;
+    let rendering = || app.recorder.as_ref()?.rendering(id);
+    if let Some(r) = finished.or_else(rendering) {
+        return Some(r);
     }
     for room in app.node.rooms().await {
         let Ok(room) = app.node.room(&room.name) else { continue };
@@ -57,20 +58,25 @@ pub async fn watch(app: Arc<App>, mut events: mpsc::UnboundedReceiver<WebhookEve
     }
 }
 
+/// Announce a recording that no room announces.
+pub fn report(app: &App, r: RecordingInfo) {
+    app.finished.add(r.clone());
+    app.webhooks.send(Arc::new(WebhookEvent {
+        id: meetkit_core::new_id("EV"),
+        event: WebhookKind::RecordingEnded,
+        created_at: now_ms(),
+        room: RoomInfo::gone(&r.room),
+        participant: None,
+        track: None,
+        recording: Some(r),
+    }));
+}
+
 pub async fn recover(app: Arc<App>) {
     let Some(recorder) = &app.recorder else { return };
     loop {
         for r in recorder.recover().await {
-            app.finished.add(r.clone());
-            app.webhooks.send(Arc::new(WebhookEvent {
-                id: format!("EV_recovered_{}", r.id),
-                event: WebhookKind::RecordingEnded,
-                created_at: now_ms(),
-                room: RoomInfo::gone(&r.room),
-                participant: None,
-                track: None,
-                recording: Some(r),
-            }));
+            report(&app, r);
         }
         tokio::time::sleep(RECOVERY_INTERVAL).await;
     }

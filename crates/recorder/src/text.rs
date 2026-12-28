@@ -25,6 +25,12 @@ impl Fonts {
         if let Some(dir) = dir {
             db.load_fonts_dir(dir);
         }
+        const PREFERRED: [&str; 6] =
+            ["Noto Sans", "Inter", "Segoe UI", "Helvetica Neue", "Arial", "DejaVu Sans"];
+        let has = |name: &str| db.faces().any(|f| f.families.iter().any(|(n, _)| n == name));
+        if let Some(name) = PREFERRED.into_iter().find(|n| has(n)) {
+            db.set_sans_serif_family(name);
+        }
         let count = db.len();
         if count == 0 {
             warn!("no fonts found: recordings won't show names");

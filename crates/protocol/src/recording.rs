@@ -91,9 +91,10 @@ pub enum RecordingMode {
     /// Composed while the meeting runs. The MP4 is ready seconds after it ends.
     #[default]
     Live,
-    /// Copies one participant's own H.264 into an MP4 without re-encoding video.
+    /// Copies one participant's own H.264 into an MP4 without re-encoding it. While their camera
+    /// is off, or if their browser only sends VP8, it is composed like `live`.
     Source,
-    /// Stores the original tracks and a timeline, to be rendered later.
+    /// Stores everything as it was sent, with next to no CPU. Render any layout from it later.
     Raw,
 }
 
@@ -172,6 +173,9 @@ pub struct RecordingOptions {
     /// Participant to record in `source` mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// Leave out everyone's sound but that of `identity`.
+    #[ts(as = "Option<bool>")]
+    pub solo_audio: bool,
     /// Track to record in `source` mode. Defaults to the camera.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<TrackSource>,
@@ -204,6 +208,7 @@ impl Default for RecordingOptions {
             logo: None,
             max_duration: 0,
             identity: None,
+            solo_audio: false,
             source: None,
             hls: false,
             file: true,
@@ -233,6 +238,12 @@ impl RecordingOptions {
         }
         if self.mode == RecordingMode::Source && self.identity.is_none() {
             return Err("source mode needs an identity".into());
+        }
+        if self.solo_audio && self.identity.is_none() {
+            return Err("soloAudio needs an identity".into());
+        }
+        if self.mode != RecordingMode::Live && !self.file {
+            return Err("this mode always makes a file".into());
         }
         if self.mode != RecordingMode::Live && self.hls {
             return Err("hls needs live mode".into());

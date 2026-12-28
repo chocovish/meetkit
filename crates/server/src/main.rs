@@ -1,20 +1,23 @@
 use std::time::Duration;
 
+use anyhow::Context;
 use meetkit_server::{Config, Server};
 use tracing_subscriber::EnvFilter;
 
-const HELP: &str = "\
-MeetKit server. Settings come from environment variables; see docs/configuration.md.
+const HELP: &str = r#"MeetKit server. Settings come from environment variables; see docs/configuration.md.
 
   meetkit-server         start, needs MEETKIT_KEYS
   meetkit-server --dev   start for local development with the key `devkey` and secret `secret`
-";
+  meetkit-server render IN.mkraw OUT.mp4 ['{"layout":{"type":"grid"}}']
+                         turn a raw recording into a video
+"#;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dev = args.iter().any(|a| a == "--dev");
-    if args.iter().any(|a| a != "--dev") {
+    let render = args.first().is_some_and(|a| a == "render") && matches!(args.len(), 3 | 4);
+    if !render && args.iter().any(|a| a != "--dev") {
         print!("{HELP}");
         return Ok(());
     }
@@ -27,6 +30,9 @@ async fn main() -> anyhow::Result<()> {
         log.init();
     }
 
+    if render {
+        return render_file(&args[1], &args[2], args.get(3).map_or("{}", |o| o)).await;
+    }
     let config = Config::from_env(|k| std::env::var(k).ok(), dev)?;
     if dev {
         tracing::warn!("development mode: anyone who knows the default secret can join");
@@ -36,6 +42,15 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("stopping: finishing recordings and telling clients to reconnect");
     // Hosts commonly allow 30 seconds before they kill the process.
     server.stop(Duration::from_secs(25)).await;
+    Ok(())
+}
+
+async fn render_file(from: &str, to: &str, options: &str) -> anyhow::Result<()> {
+    let options = serde_json::from_str(options).context("reading the options")?;
+    let info = meetkit_recorder::render_file(from.as_ref(), to.as_ref(), options)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    println!("{to}: {} s", info.duration_ms / 1_000);
     Ok(())
 }
 

@@ -10,7 +10,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use meetkit_core::NodeError;
+use meetkit_core::{NodeError, Recorder};
 use meetkit_protocol::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -36,6 +36,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/rooms/{room}/data", post(send_data))
         .route("/v1/rooms/{room}/recordings", get(list_recordings))
         .route("/v1/recordings/{id}", get(get_recording))
+        .route("/v1/recordings/{id}/stop", post(stop_recording))
+        .route("/v1/render", post(render))
         .route("/hls/{id}/{file}", get(hls))
         .with_state(app)
 }
@@ -265,6 +267,51 @@ async fn get_recording(
     let room = found.as_ref().map_or("", |r| &r.room);
     auth.check(auth.0.room_record || auth.0.room_list, Some(room))?;
     found.map(Json).ok_or(Error(StatusCode::NOT_FOUND, "no such recording".into()))
+}
+
+async fn stop_recording(
+    State(app): Shared,
+    auth: Auth,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Error> {
+    let found = recordings::find(&app, &id).await;
+    auth.check(auth.0.room_record, Some(found.as_ref().map_or("", |r| &r.room)))?;
+    let recorder = app.recorder.as_ref().ok_or_else(no_recorder)?;
+    recorder.stop(&id).map_err(|e| Error(StatusCode::NOT_FOUND, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn no_recorder() -> Error {
+    Error(StatusCode::UNPROCESSABLE_ENTITY, "recording is not enabled on this server".into())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Render {
+    /// Path of a raw recording, in the storage named by the options or the server's own.
+    source: String,
+    /// Reported with the result.
+    #[serde(default)]
+    room: String,
+    #[serde(default)]
+    options: RecordingOptions,
+}
+
+async fn render(
+    State(app): Shared,
+    auth: Auth,
+    body: Body<Render>,
+) -> Result<Json<RecordingInfo>, Error> {
+    let Json(r) = body?;
+    // It can read and write anywhere in the storage, so a token for one room isn't enough.
+    auth.check(auth.0.room_record, None)?;
+    let recorder = app.recorder.as_ref().ok_or_else(no_recorder)?;
+    let report = app.clone();
+    let done = move |info| recordings::report(&report, info);
+    let info = recorder
+        .render(meetkit_core::new_id("RE"), r.room, &r.source, r.options, done)
+        .map_err(|e| Error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    Ok(Json(info))
 }
 
 /// Whoever knows the address may watch: its random id works like a password.

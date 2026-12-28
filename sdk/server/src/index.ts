@@ -124,6 +124,23 @@ export class MeetKitServer {
     await this.moderate(room, { type: "stopRecording", recordingId });
   }
 
+  /** Running, or finished since the server started. The webhook is the lasting record. */
+  getRecording(id: string): Promise<RecordingInfo | undefined> {
+    return this.find(`/v1/recordings/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * Makes a video from a recording that was made with `mode: "raw"`. Do it as often as you like,
+   * with other layouts. `recording_ended` tells you when it is ready.
+   */
+  renderRecording(
+    source: string,
+    options: RecordingOptions = {},
+    room?: string,
+  ): Promise<RecordingInfo> {
+    return this.call("POST", "/v1/render", { source, options, room });
+  }
+
   listRecordings(room: string): Promise<RecordingInfo[]> {
     return this.call("GET", `/v1/rooms/${encodeURIComponent(room)}/recordings`);
   }

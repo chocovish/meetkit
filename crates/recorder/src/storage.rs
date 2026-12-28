@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc as sync_mpsc;
@@ -24,7 +24,8 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::mp4::{Muxer, RESERVED, reserved_head};
+use crate::mp4::{Muxer, RESERVED};
+use crate::raw::Pieces;
 
 /// R2 wants all parts but the last to be the same size. S3 wants at least 5 MiB.
 const PART: usize = 8 << 20;
@@ -126,6 +127,14 @@ impl Storage {
     }
 }
 
+fn content_type(path: &str) -> &'static str {
+    match path.rsplit('.').next() {
+        Some("mp4") => "video/mp4",
+        Some("m4a") => "audio/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
 fn create_parent(target: &Path) -> Result<(), String> {
     let parent = target.parent().expect("paths have a parent");
     fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))
@@ -144,13 +153,24 @@ impl S3 {
         body: Vec<u8>,
         kind: Option<&'static str>,
     ) -> Result<Response, String> {
+        let headers = kind.map(|k| (header::CONTENT_TYPE, k.to_owned()));
+        self.send_with(method, action, body, headers.as_slice()).await
+    }
+
+    async fn send_with<'a>(
+        &self,
+        method: Method,
+        action: impl S3Action<'a>,
+        body: Vec<u8>,
+        headers: &[(header::HeaderName, String)],
+    ) -> Result<Response, String> {
         let url = action.sign(SIGNED_FOR);
         let body = bytes::Bytes::from(body);
         let mut wait = 1;
         loop {
             let mut r = self.http.request(method.clone(), url.clone()).body(body.clone());
-            if let Some(kind) = kind {
-                r = r.header(header::CONTENT_TYPE, kind);
+            for (name, value) in headers {
+                r = r.header(name, value);
             }
             // Signed addresses are secrets, so keep them out of messages.
             let error = match r.send().await {
@@ -193,8 +213,9 @@ impl S3 {
 
     async fn create_upload(&self, path: &str) -> Result<String, String> {
         let mut action = self.bucket.create_multipart_upload(Some(&self.credentials), path);
-        action.headers_mut().insert("content-type", "video/mp4");
-        let r = self.send(Method::POST, action, vec![], Some("video/mp4")).await?;
+        let kind = content_type(path);
+        action.headers_mut().insert("content-type", kind);
+        let r = self.send(Method::POST, action, vec![], Some(kind)).await?;
         let xml = String::from_utf8_lossy(&r.body);
         let parsed = CreateMultipartUpload::parse_response(&xml).map_err(|e| e.to_string())?;
         Ok(parsed.upload_id().to_owned())
@@ -233,6 +254,18 @@ impl S3 {
     async fn get(&self, path: &str) -> Result<Vec<u8>, String> {
         let action = self.bucket.get_object(Some(&self.credentials), path);
         self.send(Method::GET, action, vec![], None).await.map(|r| r.body)
+    }
+
+    /// Up to one part of an object from `at` on. Empty at the end.
+    async fn piece(&self, path: &str, at: u64) -> Result<Vec<u8>, String> {
+        let mut action = self.bucket.get_object(Some(&self.credentials), path);
+        let range = format!("bytes={at}-{}", at + PART as u64 - 1);
+        action.headers_mut().insert("range", range.clone());
+        match self.send_with(Method::GET, action, vec![], &[(header::RANGE, range)]).await {
+            Ok(r) => Ok(r.body),
+            Err(e) if e.contains("416") => Ok(vec![]),
+            Err(e) => Err(e),
+        }
     }
 
     async fn recover(&self, active: &HashSet<String>, now: u64) -> Vec<RecordingInfo> {
@@ -360,6 +393,21 @@ fn recover_folder(root: &Path, active: &HashSet<String>, quiet: Duration) -> Vec
     out
 }
 
+/// Opens a stored file for reading from start to end.
+pub fn open(storage: &Storage, path: &str, rt: &Handle) -> Result<Box<dyn Read + Send>, String> {
+    match storage {
+        Storage::Local(root) => {
+            let f = File::open(root.join(path)).map_err(|e| format!("opening {path}: {e}"))?;
+            Ok(Box::new(f))
+        }
+        Storage::S3(s3) => {
+            let (s3, path, rt) = (s3.clone(), path.to_owned(), rt.clone());
+            let fetch = move |at: u64| rt.block_on(s3.piece(&path, at));
+            Ok(Box::new(Pieces { fetch, at: 0, piece: Default::default() }))
+        }
+    }
+}
+
 /// A file being recorded.
 pub struct Writer {
     path: String,
@@ -370,6 +418,7 @@ pub struct Writer {
     started: bool,
     buffer: Vec<u8>,
     tail_stored: Instant,
+    written: u64,
 }
 
 enum Target {
@@ -378,7 +427,14 @@ enum Target {
 }
 
 impl Writer {
-    pub fn create(storage: &Storage, path: String, info: Arc<Mutex<RecordingInfo>>, rt: &Handle) -> Result<Self, String> {
+    /// `head` is what an MP4 starts with until it is finished. Other files have none.
+    pub fn create(
+        storage: &Storage,
+        path: String,
+        head: Vec<u8>,
+        info: Arc<Mutex<RecordingInfo>>,
+        rt: &Handle,
+    ) -> Result<Self, String> {
         let target = match storage {
             Storage::Local(root) => {
                 let part = part_path(root, &path);
@@ -390,10 +446,11 @@ impl Writer {
             }
             Storage::S3(s3) => Target::S3(Upload::start(s3.clone(), path.clone(), info, rt)),
         };
-        Ok(Self { path, target, first: reserved_head(), started: false, buffer: vec![], tail_stored: Instant::now() })
+        Ok(Self { path, target, first: head, started: false, buffer: vec![], tail_stored: Instant::now(), written: 0 })
     }
 
     pub fn write(&mut self, data: &[u8]) -> Result<(), String> {
+        self.written += data.len() as u64;
         if let Target::Local { file, .. } = &mut self.target {
             let file = file.as_mut().expect("open while recording");
             if !std::mem::replace(&mut self.started, true) {
@@ -433,6 +490,27 @@ impl Writer {
         Ok(())
     }
 
+    /// Keep it as it was written. Blocks until everything is stored. Returns the path and size.
+    pub fn finish_plain(mut self) -> Result<(String, u64), String> {
+        self.ship()?;
+        match &mut self.target {
+            Target::Local { file, root } => {
+                let f = file.take().expect("open while recording");
+                f.sync_all().map_err(|e| format!("finishing the recording: {e}"))?;
+                drop(f);
+                keep_local(root, &self.path)?;
+            }
+            Target::S3(upload) if !self.started => upload.whole(std::mem::take(&mut self.buffer))?,
+            Target::S3(upload) => {
+                if !self.buffer.is_empty() {
+                    upload.part(std::mem::take(&mut self.buffer))?;
+                }
+                upload.complete(std::mem::take(&mut self.first))?;
+            }
+        }
+        Ok((self.path, self.written))
+    }
+
     /// Turn it into an ordinary MP4. Blocks until everything is stored.
     pub fn finish(mut self, mp4: &Muxer) -> Result<RecordingFile, String> {
         let in_memory = matches!(self.target, Target::S3(_)) && !self.started;
@@ -449,9 +527,7 @@ impl Writer {
                 f.write_all(&head).map_err(fail)?;
                 f.sync_all().map_err(fail)?;
                 drop(f);
-                let part = part_path(root, &self.path);
-                fs::rename(&part, root.join(&self.path)).map_err(fail)?;
-                let _ = fs::remove_file(part.with_added_extension("json"));
+                keep_local(root, &self.path)?;
             }
             Target::S3(upload) if in_memory => upload.whole([head, self.buffer].concat())?,
             Target::S3(upload) => {
@@ -464,6 +540,13 @@ impl Writer {
         }
         Ok(RecordingFile { path: self.path, size, duration_ms: mp4.duration_ms() })
     }
+}
+
+fn keep_local(root: &Path, path: &str) -> Result<(), String> {
+    let part = part_path(root, path);
+    fs::rename(&part, root.join(path)).map_err(|e| format!("finishing the recording: {e}"))?;
+    let _ = fs::remove_file(part.with_added_extension("json"));
+    Ok(())
 }
 
 fn part_path(root: &Path, path: &str) -> PathBuf {
@@ -611,7 +694,7 @@ async fn upload_jobs(
                 }
             }
             Job::Whole(data) => {
-                s3.put(path, data, "video/mp4").await?;
+                s3.put(path, data, content_type(path)).await?;
                 if !id.is_empty() {
                     let _ = s3.abort(path, &id).await;
                     log.remove().await;
@@ -633,7 +716,7 @@ async fn upload_jobs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mp4::Format;
+    use crate::mp4::{Format, reserved_head};
 
     /// Set to test against a real server, e.g. `http://127.0.0.1:19000` for MinIO with its
     /// default keys. Everything else about S3 is tested in `tests/recording.rs`.
@@ -697,7 +780,7 @@ mod tests {
             blocking(move |rt| {
                 let path = format!("done/{fragments}.mp4");
                 let i = info(&format!("done{fragments}"));
-                let mut w = Writer::create(&s, path.clone(), i, rt).unwrap();
+                let mut w = Writer::create(&s, path.clone(), reserved_head(), i, rt).unwrap();
                 let (m, all) = record(&mut w, fragments);
                 w.store_tail();
                 let file = w.finish(&m).unwrap();
@@ -721,7 +804,7 @@ mod tests {
 
         let s = storage.clone();
         let all = blocking(move |rt| {
-            let mut w = Writer::create(&s, "lost/a.mp4".into(), info("lost"), rt).unwrap();
+            let mut w = Writer::create(&s, "lost/a.mp4".into(), reserved_head(), info("lost"), rt).unwrap();
             record(&mut w, 3).1
         })
         .await;
@@ -754,7 +837,7 @@ mod tests {
             let path = format!("lost/{n}.mp4");
             let (p, i) = (path.clone(), id.clone());
             let (sent, all) = blocking(move |rt| {
-                let mut w = Writer::create(&s, p, info(&i), rt).unwrap();
+                let mut w = Writer::create(&s, p, reserved_head(), info(&i), rt).unwrap();
                 let mut all = record(&mut w, before).1;
                 w.store_tail();
                 let more = noise(after * 1_000_003, 3);

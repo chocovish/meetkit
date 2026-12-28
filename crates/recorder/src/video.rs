@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use meetkit_core::Codec;
+use meetkit_core::{Codec, is_keyframe_start};
 use meetkit_core::tap::TapPacket;
 use openh264::formats::YUVSource;
 
@@ -67,8 +67,6 @@ fn decoder_for(codec: Codec) -> Result<Box<dyn Decoder>, String> {
 
 /// A complete encoded frame. H.264 has start codes in front of each unit.
 pub struct EncodedFrame {
-    /// Used by the modes that keep the original video.
-    #[allow(dead_code)]
     pub captured: Instant,
     #[cfg_attr(not(test), allow(dead_code))]
     pub timestamp: u32,
@@ -107,7 +105,7 @@ impl Reassembler {
     }
 
     pub fn clear(&mut self) {
-        *self = Self { run: self.run + 1, ..Self::default() };
+        *self = Self { run: self.run + 1, wait_for_key: true, ..Self::default() };
     }
 
     /// Something went wrong further down: skip to the next keyframe.
@@ -186,6 +184,8 @@ pub struct VideoTrack {
     picture: Picture,
     /// `picture` holds something.
     ready: bool,
+    /// A keyframe has arrived, so there is or will be a picture.
+    promising: bool,
 }
 
 pub struct Progress {
@@ -195,7 +195,26 @@ pub struct Progress {
 
 impl VideoTrack {
     pub fn push(&mut self, p: TapPacket) {
+        self.promising |= is_keyframe_start(p.codec, &p.payload);
         self.packets.push(p);
+    }
+
+    pub fn is_promising(&self) -> bool {
+        self.promising
+    }
+
+    /// Whether its frames can go into an MP4 as they are.
+    pub fn is_h264(&self) -> bool {
+        self.packets.codec == Some(Codec::H264)
+    }
+
+    /// The next frame without decoding it.
+    pub fn take_encoded(&mut self, until: Instant) -> Option<EncodedFrame> {
+        self.packets.pop(until)
+    }
+
+    pub fn needs_keyframe(&self) -> bool {
+        self.packets.stuck()
     }
 
     pub fn picture(&self) -> Option<&Picture> {
@@ -207,6 +226,7 @@ impl VideoTrack {
         self.packets.clear();
         self.decoder = None;
         self.ready = false;
+        self.promising = false;
         self.picture = Picture::default();
     }
 

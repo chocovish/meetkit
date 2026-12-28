@@ -2,11 +2,12 @@
 
 use std::time::{Duration, Instant};
 
+use meetkit_core::tap::TapEvent;
 use meetkit_protocol::{
-    Layout, ParticipantInfo, RecordingOptions, Role, TrackInfo, TrackKind, TrackSource,
+    Fit, Layout, ParticipantInfo, RecordingMode, RecordingOptions, Role, TrackInfo, TrackKind, TrackSource,
 };
 
-use crate::layout::{Frame, Person, Tile, What, arrange};
+use crate::layout::{Frame, Person, Rect, Tile, What, arrange};
 
 /// Talking this long makes someone the speaker, so a cough or a "yes" doesn't.
 const TALK: Duration = Duration::from_millis(1_000);
@@ -45,7 +46,13 @@ impl Member {
 
 pub struct Scene {
     layout: Layout,
+    /// Waiting for pictures that the current layout doesn't need.
+    next_layout: Option<(Layout, Option<Instant>)>,
     exclude: Vec<String>,
+    /// Only this person is heard.
+    solo: Option<String>,
+    /// Only this is seen, whatever the layout says.
+    fixed: Option<(String, What)>,
     stage_only: bool,
     show_camera_off: bool,
     members: Vec<Member>,
@@ -74,7 +81,13 @@ impl Scene {
     pub fn new(o: &RecordingOptions, now: Instant) -> Self {
         Self {
             layout: o.layout.clone(),
+            next_layout: None,
             exclude: o.exclude.clone(),
+            solo: o.identity.clone().filter(|_| o.solo_audio),
+            fixed: o.identity.clone().filter(|_| o.mode == RecordingMode::Source).map(|who| {
+                let screen = o.source == Some(TrackSource::ScreenShare);
+                (who, if screen { What::Screen } else { What::Camera })
+            }),
             stage_only: o.stage_only,
             show_camera_off: o.show_camera_off,
             members: vec![],
@@ -89,10 +102,23 @@ impl Scene {
     }
 
     pub fn set_layout(&mut self, layout: Layout) {
-        self.layout = layout;
+        self.next_layout = Some((layout, None));
     }
 
-    pub fn upsert(&mut self, p: ParticipantInfo) {
+    pub fn apply(&mut self, e: TapEvent) {
+        match e {
+            TapEvent::ParticipantJoined(p) | TapEvent::ParticipantUpdated(p) => self.upsert(p),
+            TapEvent::ParticipantLeft { identity } => self.remove(&identity),
+            TapEvent::TrackPublished { identity, key, info } => self.publish(&identity, key, info),
+            TapEvent::TrackUnpublished { key } => self.unpublish(key),
+            TapEvent::TrackMuted { key, muted } => self.mute(key, muted),
+            TapEvent::Speakers(list) => self.speakers(list),
+            TapEvent::Spotlight(who) => self.spotlight = who,
+            TapEvent::Stage(_) | TapEvent::Media(_) | TapEvent::Closed => {}
+        }
+    }
+
+    fn upsert(&mut self, p: ParticipantInfo) {
         if self.exclude.contains(&p.identity) {
             return;
         }
@@ -107,7 +133,7 @@ impl Scene {
         }
     }
 
-    pub fn remove(&mut self, identity: &str) {
+    fn remove(&mut self, identity: &str) {
         self.members.retain(|m| m.identity != identity);
         self.talking.retain(|t| t != identity);
         for slot in [&mut self.candidate, &mut self.next] {
@@ -118,29 +144,25 @@ impl Scene {
         }
     }
 
-    pub fn publish(&mut self, identity: &str, key: u32, t: TrackInfo) {
+    fn publish(&mut self, identity: &str, key: u32, t: TrackInfo) {
         if let Some(m) = self.members.iter_mut().find(|m| m.identity == identity) {
             m.tracks.push(Track { key, kind: t.kind, source: t.source, muted: t.muted });
         }
     }
 
-    pub fn unpublish(&mut self, key: u32) {
+    fn unpublish(&mut self, key: u32) {
         for m in &mut self.members {
             m.tracks.retain(|t| t.key != key);
         }
     }
 
-    pub fn mute(&mut self, key: u32, muted: bool) {
+    fn mute(&mut self, key: u32, muted: bool) {
         if let Some(t) = self.members.iter_mut().flat_map(|m| &mut m.tracks).find(|t| t.key == key) {
             t.muted = muted;
         }
     }
 
-    pub fn spotlight(&mut self, identity: Option<String>) {
-        self.spotlight = identity;
-    }
-
-    pub fn speakers(&mut self, list: Vec<(String, f32)>) {
+    fn speakers(&mut self, list: Vec<(String, f32)>) {
         self.talking = list
             .into_iter()
             .map(|(who, _)| who)
@@ -154,7 +176,13 @@ impl Scene {
     }
 
     pub fn audio_tracks(&self) -> impl Iterator<Item = u32> {
-        self.on_stage().flat_map(|m| &m.tracks).filter(|t| t.kind == TrackKind::Audio).map(|t| t.key)
+        self.on_stage()
+            .filter(|m| self.solo.as_ref().is_none_or(|s| *s == m.identity))
+            .flat_map(|m| &m.tracks).filter(|t| t.kind == TrackKind::Audio).map(|t| t.key)
+    }
+
+    pub fn video_tracks(&self) -> impl Iterator<Item = u32> {
+        self.on_stage().flat_map(|m| &m.tracks).filter(|t| t.kind == TrackKind::Video).map(|t| t.key)
     }
 
     /// Whoever talks, as shown by a highlight.
@@ -163,9 +191,23 @@ impl Scene {
         self.talking.iter().any(|t| t == active).then_some(active)
     }
 
-    /// Decide whether to cut to someone else. `has_picture` tells whether a track can be shown
-    /// at once.
-    pub fn follow_speaker(&mut self, now: Instant, has_picture: impl Fn(u32) -> bool) {
+    /// Decide whether to cut to someone else or to another layout. `has_picture` tells whether a
+    /// track can be shown at once.
+    pub fn advance(&mut self, frame: &Frame, now: Instant, has_picture: impl Fn(u32) -> bool) {
+        if let Some((layout, since)) = self.next_layout.take() {
+            let since = since.unwrap_or(now);
+            let shots = self.shots_with(&layout, frame, self.active.as_deref());
+            let ready = shots.iter().filter_map(|s| s.track).all(&has_picture);
+            if ready || now >= since + PICTURE_WAIT {
+                self.layout = layout;
+            } else {
+                self.next_layout = Some((layout, Some(since)));
+            }
+        }
+        self.follow_speaker(now, has_picture);
+    }
+
+    fn follow_speaker(&mut self, now: Instant, has_picture: impl Fn(u32) -> bool) {
         if let Some((who, since)) = self.next.clone() {
             let camera = self.member(&who).and_then(|m| m.video(What::Camera));
             if camera.is_none_or(|t| has_picture(t.key)) || now >= since + PICTURE_WAIT {
@@ -209,18 +251,30 @@ impl Scene {
     }
 
     pub fn shots(&self, frame: &Frame) -> Vec<Shot> {
-        self.shots_with(frame, self.active.as_deref())
+        self.shots_with(&self.layout, frame, self.active.as_deref())
     }
 
     /// What would be shown after the coming cut, so its picture can be requested early.
     pub fn upcoming(&self, frame: &Frame) -> Vec<Shot> {
-        match &self.next {
-            Some((who, _)) => self.shots_with(frame, Some(who)),
+        let who = self.next.as_ref().map(|(who, _)| who.as_str()).or(self.active.as_deref());
+        match &self.next_layout {
+            Some((layout, _)) => self.shots_with(layout, frame, who),
+            None if self.next.is_some() => self.shots_with(&self.layout, frame, who),
             None => vec![],
         }
     }
 
-    fn shots_with(&self, frame: &Frame, active: Option<&str>) -> Vec<Shot> {
+    fn shots_with(&self, layout: &Layout, frame: &Frame, active: Option<&str>) -> Vec<Shot> {
+        if let Some((who, what)) = &self.fixed {
+            let Some(m) = self.member(who) else { return vec![] };
+            let rect = Rect::new(0, 0, frame.width, frame.height);
+            return vec![Shot {
+                tile: Tile { person: 0, what: *what, rect, fit: Fit::Contain, floating: false },
+                identity: m.identity.clone(),
+                name: m.name.clone(),
+                track: m.video(*what).map(|t| t.key),
+            }];
+        }
         let shown: Vec<&Member> = self
             .on_stage()
             .filter(|m| {
@@ -239,7 +293,7 @@ impl Scene {
             .collect();
         let find = |id: Option<&str>| shown.iter().position(|m| Some(m.identity.as_str()) == id);
         let tiles = arrange(
-            &self.layout,
+            layout,
             frame,
             &people,
             find(active),
@@ -349,6 +403,23 @@ mod tests {
             }
         }
         assert!(waited >= 1_500);
+    }
+
+    #[test]
+    fn a_new_layout_waits_for_its_pictures() {
+        let mut now = Instant::now();
+        let mut s = scene(Layout::Pinned { identity: "ann".into() }, now);
+        s.set_layout(Layout::Pinned { identity: "bob".into() });
+        s.advance(&HD, now, |key| key != 1);
+        assert_eq!((main_of(&s).as_str(), s.upcoming(&HD)[0].track), ("ann", Some(1)));
+        now += Duration::from_millis(300);
+        s.advance(&HD, now, |_| true);
+        assert_eq!((main_of(&s).as_str(), s.upcoming(&HD).len()), ("bob", 0));
+        // Not forever.
+        s.set_layout(Layout::Pinned { identity: "eve".into() });
+        s.advance(&HD, now, |_| false);
+        s.advance(&HD, now + PICTURE_WAIT, |_| false);
+        assert_eq!(main_of(&s), "eve");
     }
 
     #[test]

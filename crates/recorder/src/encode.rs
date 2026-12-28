@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc;
 
-use meetkit_protocol::{RecordingFile, RecordingOptions};
+use meetkit_protocol::{RecordingFile, RecordingMode, RecordingOptions};
 use openh264::OpenH264API;
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile, QpRange,
@@ -70,6 +70,8 @@ impl VideoEncoder for OpenH264 {
 enum Job {
     /// With its number on the output timeline.
     Picture(Picture, u64),
+    /// A frame that is kept as it was sent, and when to show it on the video track's clock.
+    Encoded { data: Vec<u8>, at: u64, key: bool },
     Audio(Vec<u8>),
     /// The length of the recording in pictures.
     Finish(u64),
@@ -90,10 +92,14 @@ pub struct Sinks {
 
 impl Output {
     pub fn start(o: &RecordingOptions, aac: &AacEncoder, sinks: Sinks, threads: u16) -> Result<Self, String> {
-        let video = if o.audio_only {
-            None
-        } else {
-            Some(Box::new(OpenH264::new(o, threads)?) as Box<dyn VideoEncoder>)
+        let make = |o: &RecordingOptions| {
+            OpenH264::new(o, threads).map(|e| Box::new(e) as Box<dyn VideoEncoder>)
+        };
+        // Copying video needs no encoder, except for moments when there is nothing to copy.
+        let video = match o.mode {
+            _ if o.audio_only => None,
+            RecordingMode::Source => None,
+            _ => Some(make(o)?),
         };
         let audio = Format::Aac {
             rate: RATE,
@@ -106,17 +112,20 @@ impl Output {
         let (tx, result) = mpsc::channel();
         let waiting = Arc::new(AtomicUsize::new(0));
         let worker = Worker {
+            options: o.clone(),
+            threads,
             video,
             audio,
-            size: (o.width, o.height),
             tick: VIDEO_SCALE / o.fps,
             // Short enough to start watching a live stream quickly, longer when only a file is
             // made, because keyframes are large.
-            interval: o.fps as u64 * if o.hls { 2 } else { 4 },
+            interval: VIDEO_SCALE as u64 * if o.hls { 2 } else { 4 },
             sinks,
             mp4: None,
             held: None,
             last_key: 0,
+            last_cut: 0,
+            copied: false,
             early_audio: vec![],
             waiting: waiting.clone(),
             recycle,
@@ -142,6 +151,10 @@ impl Output {
         self.send(Job::Picture(p, number))
     }
 
+    pub fn encoded(&self, data: Vec<u8>, at: u64, key: bool) -> Result<(), String> {
+        self.send(Job::Encoded { data, at, key })
+    }
+
     pub fn audio(&self, frame: Vec<u8>) -> Result<(), String> {
         self.send(Job::Audio(frame))
     }
@@ -160,10 +173,12 @@ impl Output {
     }
 }
 
+/// Times in here are on the video track's clock.
 struct Worker {
+    options: RecordingOptions,
+    threads: u16,
     video: Option<Box<dyn VideoEncoder>>,
     audio: Format,
-    size: (u32, u32),
     /// Length of one picture on the video track's clock.
     tick: u32,
     interval: u64,
@@ -173,6 +188,9 @@ struct Worker {
     /// The latest picture. Its length is only known when the next one comes.
     held: Option<(Vec<u8>, u64, bool)>,
     last_key: u64,
+    last_cut: u64,
+    /// The last picture was not encoded here.
+    copied: bool,
     early_audio: Vec<Vec<u8>>,
     waiting: Arc<AtomicUsize>,
     recycle: mpsc::Sender<Picture>,
@@ -184,8 +202,12 @@ impl Worker {
         while let Ok(job) = jobs.recv() {
             match job {
                 Job::Picture(p, number) => {
-                    let key = self.held.is_none() || number >= self.last_key + self.interval;
-                    let encoder = self.video.as_mut().ok_or("no video in this recording")?;
+                    let at = number * self.tick as u64;
+                    let key = self.held.is_none() || self.copied || at >= self.last_key + self.interval;
+                    if self.video.is_none() {
+                        self.video = Some(Box::new(OpenH264::new(&self.options, self.threads)?));
+                    }
+                    let encoder = self.video.as_mut().expect("made above");
                     let result = encoder.encode(&p, key, &mut bits);
                     let _ = self.recycle.send(p);
                     self.waiting.fetch_sub(1, Relaxed);
@@ -193,8 +215,9 @@ impl Worker {
                     if bits.is_empty() {
                         continue; // the encoder skipped it
                     }
-                    self.on_video(&bits, number, key)?;
+                    self.on_video(&bits, at, key, false)?;
                 }
+                Job::Encoded { data, at, key } => self.on_video(&data, at, key, true)?,
                 Job::Audio(frame) => self.on_audio(frame)?,
                 Job::Finish(length) => return self.finish(length),
             }
@@ -203,41 +226,59 @@ impl Worker {
         Err("the recorder stopped unexpectedly".into())
     }
 
-    fn on_video(&mut self, bits: &[u8], number: u64, key: bool) -> Result<(), String> {
-        self.close_held(number);
-        if self.mp4.is_none() {
-            let (sps, pps) = mp4::parameter_sets(bits).ok_or("the encoder sent no header")?;
-            let (width, height) = self.size;
-            self.begin(vec![Format::H264 { width, height, sps, pps }, self.audio.clone()])?;
-        } else if key {
-            self.cut(number - self.last_key)?;
+    fn on_video(&mut self, bits: &[u8], at: u64, key: bool, copied: bool) -> Result<(), String> {
+        // The first picture counts from the start, however late it came. After that, clock
+        // corrections must not make time go backwards.
+        let at = match (&self.mp4, &self.held) {
+            (None, _) => 0,
+            (_, Some((_, last, _))) => at.max(last + 1),
+            _ => at,
+        };
+        self.close_held(at);
+        self.copied = copied;
+        let format = if key { h264_format(bits) } else { None };
+        match (&self.mp4, format) {
+            (None, Some(format)) => self.begin(vec![format, self.audio.clone()])?,
+            // Can't start in the middle, and the sender has been asked for a keyframe.
+            (None, None) => return Ok(()),
+            (Some(mp4), Some(format)) => {
+                let changed = *mp4.format(0) != format;
+                self.cut(at)?;
+                if changed {
+                    self.mp4.as_mut().expect("matched").set_format(0, format);
+                }
+            }
+            // Copied video has few keyframes, but what a crash can cost should stay small.
+            (Some(_), None) if at > self.last_cut + 2 * self.interval => self.cut(at)?,
+            _ => {}
         }
         if key {
-            self.last_key = number;
+            self.last_key = at;
         }
-        self.held = Some((mp4::to_length_prefixed(bits), number, key));
+        self.held = Some((mp4::to_length_prefixed(bits, copied), at, key));
         Ok(())
     }
 
     fn close_held(&mut self, next: u64) {
-        if let (Some((data, number, key)), Some(mp4)) = (self.held.take(), &mut self.mp4) {
-            mp4.push(0, &data, (next.saturating_sub(number).max(1)) as u32 * self.tick, key);
+        if let (Some((data, at, key)), Some(mp4)) = (self.held.take(), &mut self.mp4) {
+            mp4.push(0, &data, next.saturating_sub(at).max(1) as u32, key);
         }
     }
 
     fn on_audio(&mut self, frame: Vec<u8>) -> Result<(), String> {
+        let has_video = !self.options.audio_only;
         if self.mp4.is_none() {
-            if self.video.is_some() {
+            if has_video {
                 self.early_audio.push(frame);
                 return Ok(());
             }
             self.begin(vec![self.audio.clone()])?;
         }
         let mp4 = self.mp4.as_mut().expect("begun above");
-        let track = self.video.is_some() as usize;
+        let track = has_video as usize;
         mp4.push(track, &frame, AAC_FRAME as u32, true);
         // Without video there are no keyframes to cut at.
-        if self.video.is_none() && mp4.pending_bytes() > 128 << 10 {
+        if !has_video && mp4.pending_bytes() > 128 << 10 {
             self.cut(0)?;
         }
         Ok(())
@@ -258,7 +299,9 @@ impl Worker {
         Ok(())
     }
 
-    fn cut(&mut self, pictures: u64) -> Result<(), String> {
+    /// Write out what came before `at`.
+    fn cut(&mut self, at: u64) -> Result<(), String> {
+        let length = at.saturating_sub(std::mem::replace(&mut self.last_cut, at));
         let Some(mp4) = &mut self.mp4 else { return Ok(()) };
         let data = mp4.cut();
         if data.is_empty() {
@@ -268,14 +311,15 @@ impl Worker {
             f.write(&data)?;
         }
         if let Some(hls) = &self.sinks.hls {
-            hls.push(data, pictures as f64 * self.tick as f64 / VIDEO_SCALE as f64);
+            hls.push(data, length as f64 / VIDEO_SCALE as f64);
         }
         Ok(())
     }
 
     fn finish(mut self, length: u64) -> Result<Vec<RecordingFile>, String> {
-        self.close_held(length);
-        self.cut(length.saturating_sub(self.last_key))?;
+        let end = length * self.tick as u64;
+        self.close_held(end);
+        self.cut(end)?;
         if let Some(hls) = &self.sinks.hls {
             hls.end();
         }
@@ -285,4 +329,10 @@ impl Worker {
             None => Ok(vec![]),
         }
     }
+}
+
+fn h264_format(key_frame: &[u8]) -> Option<Format> {
+    let (sps, pps) = mp4::parameter_sets(key_frame)?;
+    let (width, height) = mp4::picture_size(&sps)?;
+    Some(Format::H264 { width, height, sps, pps })
 }

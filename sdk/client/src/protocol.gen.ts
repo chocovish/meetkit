@@ -215,6 +215,10 @@ maxDuration?: number,
  */
 identity?: string, 
 /**
+ * Leave out everyone's sound but that of `identity`.
+ */
+soloAudio?: boolean, 
+/**
  * Track to record in `source` mode. Defaults to the camera.
  */
 source?: TrackSource, 

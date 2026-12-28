@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
-use meetkit_core::tap::{RoomControl, Tap, TapDemand, TapEvent, TapPacket};
+use meetkit_core::tap::{RoomControl, TapDemand, TapEvent, TapPacket};
 use meetkit_protocol::{
-    Fit, Layout, RecordingInfo, RecordingOptions, RecordingStatus, TrackKind, now_ms, parse_color,
+    Fit, Layout, RecordingFile, RecordingInfo, RecordingMode, RecordingOptions, RecordingStatus,
+    TrackKind, now_ms, parse_color,
 };
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
@@ -20,6 +21,8 @@ use crate::audio::{AAC_FRAME, AacEncoder, AudioTrack, Mixer, RATE};
 use crate::canvas::{Overlay, Picture, Scaler, Yuv, rgb_to_yuv};
 use crate::encode::Output;
 use crate::layout::{Frame, Rect, place};
+use crate::mp4::VIDEO_SCALE;
+use crate::raw::{Feed, Input};
 use crate::scene::{Scene, Shot};
 use crate::text::Fonts;
 use crate::video::VideoTrack;
@@ -30,6 +33,10 @@ const WARM_UP: Duration = Duration::from_millis(1_500);
 const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 /// A still picture is repeated this often, because some players stall on longer gaps.
 const REPEAT_SECS: u64 = 1;
+/// How often copied video gets a keyframe. Players can only jump to those.
+const COPIED_KEYFRAMES: Duration = Duration::from_secs(10);
+/// Asks for the best that is published.
+const BEST: (u32, u32) = (3_840, 2_160);
 const REPORT: Duration = Duration::from_secs(10);
 
 const TILE_COLOR: [u8; 3] = [0x20, 0x26, 0x2d];
@@ -44,7 +51,8 @@ pub enum Command {
 
 pub struct Shared {
     pub info: Arc<Mutex<RecordingInfo>>,
-    pub control: RoomControl,
+    /// `None` when rendering a raw recording.
+    pub control: Option<RoomControl>,
 }
 
 impl Shared {
@@ -55,7 +63,41 @@ impl Shared {
             change(&mut i);
             i.clone()
         };
-        self.control.recording_changed(info);
+        if let Some(c) = &self.control {
+            c.recording_changed(info);
+        }
+    }
+
+    pub fn finish(&self, result: Result<Vec<RecordingFile>, String>) {
+        self.update(|i| {
+            i.ended_at = Some(now_ms());
+            match result {
+                Ok(files) => {
+                    i.duration_ms = files.first().map_or(i.duration_ms, |f| f.duration_ms);
+                    i.files = files;
+                    i.status = RecordingStatus::Complete;
+                }
+                Err(e) => {
+                    i.error = Some(e);
+                    i.status = RecordingStatus::Failed;
+                }
+            }
+        });
+        let i = self.info.lock();
+        let seconds = i.duration_ms / 1_000;
+        info!(id = i.id, status = ?i.status, seconds, error = i.error, "recording ended");
+    }
+
+    pub fn set_demands(&self, demands: Vec<TapDemand>) {
+        if let Some(c) = &self.control {
+            c.set_demands(demands);
+        }
+    }
+
+    pub fn request_keyframe(&self, track: u32) {
+        if let Some(c) = &self.control {
+            c.request_keyframe(track);
+        }
     }
 }
 
@@ -89,7 +131,7 @@ enum State {
 
 pub struct Session {
     options: RecordingOptions,
-    tap: Tap,
+    feed: Feed,
     commands: Receiver<Command>,
     shared: Shared,
     fonts: Arc<Fonts>,
@@ -117,25 +159,34 @@ pub struct Session {
     stage: Stage,
     last_sent: Option<u64>,
     skipped: u64,
+    /// Copy the video of the one person who is shown.
+    source_mode: bool,
+    /// Found in the raw recording that is being rendered.
+    pause_in_feed: Option<bool>,
+    /// The copied track, once its first keyframe has come, and when the last one came.
+    copying: Option<(u32, Instant)>,
 }
 
 impl Session {
     pub fn new(
         options: RecordingOptions,
-        tap: Tap,
+        feed: Feed,
         commands: Receiver<Command>,
         shared: Shared,
         fonts: Arc<Fonts>,
         logo: Option<Overlay>,
         aac: AacEncoder,
     ) -> Self {
-        let now = Instant::now();
+        let now = feed.now();
         Self {
+            source_mode: options.mode == RecordingMode::Source,
+            copying: None,
+            pause_in_feed: None,
             scene: Scene::new(&options, now),
             stage: Stage::new(&options, logo),
             time: Timeline { origin: now, fps: options.fps as u64 },
             options,
-            tap,
+            feed,
             commands,
             shared,
             fonts,
@@ -169,22 +220,8 @@ impl Session {
             warn!(skipped = self.skipped, "the encoder could not keep up; some pictures were left out");
         }
         let duration = self.duration_ms();
-        self.shared.update(|i| {
-            i.ended_at = Some(now_ms());
-            i.duration_ms = duration;
-            match result {
-                Ok(files) => {
-                    i.files = files;
-                    i.status = RecordingStatus::Complete;
-                }
-                Err(e) => {
-                    i.error = Some(e);
-                    i.status = RecordingStatus::Failed;
-                }
-            }
-        });
-        let i = self.shared.info.lock();
-        info!(id = i.id, status = ?i.status, seconds = duration / 1_000, error = i.error, "recording ended");
+        self.shared.info.lock().duration_ms = duration;
+        self.shared.finish(result);
     }
 
     fn duration_ms(&self) -> u64 {
@@ -200,13 +237,13 @@ impl Session {
         loop {
             let wake = match self.state {
                 State::Running => self.time.picture_time(self.next) + DELAY,
-                _ => Instant::now() + Duration::from_millis(20),
+                _ => self.feed.now() + Duration::from_millis(20),
             };
             let mut stop = self.listen(wake);
             stop |= self.obey(output)?;
             if stop {
                 // Media up to this moment is still waiting for its turn.
-                let end = Instant::now();
+                let end = self.feed.now();
                 while matches!(self.state, State::Running)
                     && self.time.picture_time(self.next) < end
                     && self.next < limit
@@ -218,7 +255,7 @@ impl Session {
             match self.state {
                 State::Running => {
                     // Skip pictures rather than fall behind. Sound is never skipped.
-                    let late = Instant::now().saturating_duration_since(wake).as_nanos() as u64;
+                    let late = self.feed.now().saturating_duration_since(wake).as_nanos() as u64;
                     let behind = late * self.time.fps / 1_000_000_000;
                     if behind > 1 {
                         self.skipped += behind;
@@ -243,15 +280,19 @@ impl Session {
     /// Take in room events until `wake`. True once the room is gone.
     fn listen(&mut self, wake: Instant) -> bool {
         loop {
-            match self.tap.events.recv_deadline(wake) {
-                Ok(TapEvent::Closed) => return true,
-                Ok(TapEvent::Media(p)) => self.on_media(p),
-                Ok(e) => {
+            match self.feed.next(wake) {
+                Ok(Input::Event(TapEvent::Closed)) => return true,
+                Ok(Input::Event(TapEvent::Media(p))) => self.on_media(p),
+                Ok(Input::Pause(on)) => {
+                    self.pause_in_feed = Some(on);
+                    return false;
+                }
+                Ok(Input::Event(e)) => {
                     if let TapEvent::TrackPublished { key, info, .. } = &e {
                         self.kinds.insert(*key, info.kind);
                     }
                     if matches!(self.state, State::Running) {
-                        self.later.push_back((Instant::now(), e));
+                        self.later.push_back((self.feed.now(), e));
                     } else {
                         self.apply(e);
                     }
@@ -284,11 +325,15 @@ impl Session {
     /// Follow commands from the API. True means stop.
     fn obey(&mut self, output: &Output) -> Result<bool, String> {
         loop {
-            match self.commands.try_recv() {
+            let command = match self.pause_in_feed.take() {
+                Some(on) => Ok(Command::Pause(on)),
+                None => self.commands.try_recv(),
+            };
+            match command {
                 Ok(Command::Stop) => return Ok(true),
                 Ok(Command::Layout(l)) => self.scene.set_layout(l),
                 Ok(Command::Pause(true)) if !matches!(self.state, State::Paused) => {
-                    let end = Instant::now();
+                    let end = self.feed.now();
                     while matches!(self.state, State::Running) && self.time.picture_time(self.next) < end {
                         self.step(output, true)?;
                     }
@@ -298,7 +343,7 @@ impl Session {
                     self.shared.update(|i| i.status = RecordingStatus::Paused);
                 }
                 Ok(Command::Pause(false)) if matches!(self.state, State::Paused) => {
-                    let now = Instant::now();
+                    let now = self.feed.now();
                     self.from = now;
                     self.state = State::WarmingUp(now);
                     self.shared.update(|i| i.status = RecordingStatus::Active);
@@ -318,38 +363,33 @@ impl Session {
         self.videos.values_mut().for_each(VideoTrack::clear);
         self.audios.values_mut().for_each(AudioTrack::clear);
         self.stage.invalidate();
+        self.copying = None;
     }
 
     fn apply(&mut self, e: TapEvent) {
-        match e {
-            TapEvent::ParticipantJoined(p) | TapEvent::ParticipantUpdated(p) => self.scene.upsert(p),
-            TapEvent::ParticipantLeft { identity } => self.scene.remove(&identity),
-            TapEvent::TrackPublished { identity, key, info } => self.scene.publish(&identity, key, info),
+        match &e {
             TapEvent::TrackUnpublished { key } => {
-                self.scene.unpublish(key);
-                self.videos.remove(&key);
-                self.audios.remove(&key);
-                self.kinds.remove(&key);
+                self.videos.remove(key);
+                self.audios.remove(key);
+                self.kinds.remove(key);
             }
-            TapEvent::TrackMuted { key, muted } => {
-                self.scene.mute(key, muted);
-                if let Some(v) = self.videos.get_mut(&key).filter(|_| muted) {
+            TapEvent::TrackMuted { key, muted: true } => {
+                if let Some(v) = self.videos.get_mut(key) {
                     v.clear();
                 }
             }
-            TapEvent::Speakers(list) => self.scene.speakers(list),
-            TapEvent::Spotlight(who) => self.scene.spotlight(who),
-            TapEvent::Stage(_) | TapEvent::Media(_) | TapEvent::Closed => {}
+            _ => {}
         }
+        self.scene.apply(e);
     }
 
     /// Ask for pictures and start when they have come.
     fn warm_up(&mut self, since: Instant) {
-        let now = Instant::now();
-        self.scene.follow_speaker(now, |_| true);
+        let now = self.feed.now();
+        self.scene.advance(&self.stage.frame, now, |_| true);
         let shots = if self.options.audio_only { vec![] } else { self.scene.shots(&self.stage.frame) };
         self.demand(self.wanted(&shots, &[]));
-        let missing = shots.iter().filter_map(|s| s.track).any(|t| !self.videos.contains_key(&t));
+        let missing = shots.iter().filter_map(|s| s.track).any(|t| !self.videos.get(&t).is_some_and(VideoTrack::is_promising));
         // Someone who has just joined may still be connecting.
         if (missing || (shots.is_empty() && !self.options.audio_only)) && now < since + WARM_UP {
             return;
@@ -371,7 +411,7 @@ impl Session {
             self.scene.audio_tracks().map(|track| TapDemand { track, size: Some((0, 0)) }).collect();
         for s in shots.iter().chain(upcoming) {
             let Some(track) = s.track else { continue };
-            let (w, h) = (s.tile.rect.w, s.tile.rect.h);
+            let (w, h) = if self.source_mode { BEST } else { (s.tile.rect.w, s.tile.rect.h) };
             match out.iter_mut().find(|d| d.track == track) {
                 Some(TapDemand { size: Some(size), .. }) if size.0 < w => *size = (w, h),
                 Some(_) => {}
@@ -393,7 +433,7 @@ impl Session {
             }
         }
         self.demands = demands.clone();
-        self.shared.control.set_demands(demands);
+        self.shared.set_demands(demands);
     }
 
     /// Produce one picture and the sound that goes with it.
@@ -411,10 +451,14 @@ impl Session {
         }
 
         let videos = &self.videos;
-        self.scene.follow_speaker(t, |key| videos.get(&key).is_some_and(|v| v.picture().is_some()));
+        self.scene.advance(&self.stage.frame, t, |key| videos.get(&key).is_some_and(|v| v.picture().is_some()));
         let shots = self.scene.shots(&self.stage.frame);
         let upcoming = self.scene.upcoming(&self.stage.frame);
         self.demand(self.wanted(&shots, &upcoming));
+        if self.source_mode && self.copy(shots.first().and_then(|s| s.track), t, output)? {
+            self.next += 1;
+            return Ok(());
+        }
 
         let mut fresh = HashSet::new();
         // The nearest picture, not the latest one, or video would lag behind the sound by half a
@@ -426,12 +470,7 @@ impl Session {
                 fresh.insert(*key);
             }
             if p.need_keyframe && self.demands.iter().any(|d| d.track == *key) {
-                let now = Instant::now();
-                let last = self.asked_for_keyframe.entry(*key).or_insert(now - KEYFRAME_RETRY);
-                if now >= *last + KEYFRAME_RETRY {
-                    *last = now;
-                    self.shared.control.request_keyframe(*key);
-                }
+                ask_for_keyframe(&mut self.asked_for_keyframe, &self.shared, *key, self.feed.now());
             }
         }
         let highlight = self.scene.highlighted().filter(|_| shots.len() > 1);
@@ -444,7 +483,8 @@ impl Session {
             return Ok(());
         }
         if output.busy() {
-            if !finishing {
+            // When rendering there is no hurry.
+            if !finishing && self.feed.is_live() {
                 self.skipped += 1;
                 return Ok(());
             }
@@ -456,6 +496,36 @@ impl Session {
         self.stage.export(&mut p);
         self.last_sent = Some(n);
         output.picture(p, n)
+    }
+
+    /// Pass on original frames captured up to `t`. False if there is nothing to copy, and the
+    /// person has to be drawn: their camera is off, or their browser doesn't send H.264.
+    fn copy(&mut self, track: Option<u32>, t: Instant, output: &Output) -> Result<bool, String> {
+        let video = track.and_then(|k| Some((k, self.videos.get_mut(&k)?)));
+        let Some((key, video)) = video.filter(|(_, v)| v.is_h264()) else {
+            if self.copying.take().is_some() {
+                self.stage.changed = true;
+            }
+            return Ok(false);
+        };
+        while let Some(f) = video.take_encoded(t) {
+            if self.copying.is_none_or(|(k, _)| k != key) && !f.key {
+                continue;
+            }
+            if f.key {
+                self.copying = Some((key, t));
+            }
+            let since = f.captured.saturating_duration_since(self.time.origin);
+            let at = since.as_micros() as u64 * VIDEO_SCALE as u64 / 1_000_000;
+            output.encoded(f.data, at, f.key)?;
+        }
+        let current = self.copying.filter(|(k, _)| *k == key);
+        let stale = current.is_none_or(|(_, last)| t > last + COPIED_KEYFRAMES);
+        if video.needs_keyframe() || stale {
+            ask_for_keyframe(&mut self.asked_for_keyframe, &self.shared, key, self.feed.now());
+        }
+        // Until the first keyframe comes, whatever was shown before stays.
+        Ok(current.is_some() || self.last_sent.is_some())
     }
 
     fn sound(&mut self, output: &Output) -> Result<(), String> {
@@ -473,6 +543,13 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+fn ask_for_keyframe(asked: &mut HashMap<u32, Instant>, shared: &Shared, key: u32, now: Instant) {
+    if asked.get(&key).is_none_or(|last| now >= *last + KEYFRAME_RETRY) {
+        asked.insert(key, now);
+        shared.request_keyframe(key);
     }
 }
 

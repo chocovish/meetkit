@@ -26,10 +26,22 @@ fn folder(name: &str) -> PathBuf {
     dir
 }
 
-async fn recording_server(dir: &Path) -> Server {
+fn recorder(dir: &Path) -> Arc<RecorderService> {
     let config = RecorderConfig { local_root: dir.into(), ..Default::default() };
-    let recorder = Arc::new(RecorderService::new(config).unwrap());
-    server_with(|c| c.recorder = Some(recorder)).await
+    Arc::new(RecorderService::new(config).unwrap())
+}
+
+async fn recording_server(dir: &Path) -> Server {
+    let r = recorder(dir);
+    server_with(|c| c.recorder = Some(r)).await
+}
+
+fn flashing() -> Vec<Publish> {
+    let flash = Arc::new(Clip::colour(640, 360, Colour::BLUE, true, false));
+    vec![
+        Publish::Video { source: TrackSource::Camera, layers: vec![flash] },
+        Publish::Audio { source: TrackSource::Microphone, tone: Tone::beeps(1_000.0) },
+    ]
 }
 
 /// Small, without names, so that a tile is just its colour.
@@ -124,6 +136,30 @@ impl Film {
     }
 }
 
+/// Flashes at `x` and beeps start each second, together.
+fn check_sync(path: &Path, film: &Film, x: f32, at_least: usize) {
+    let white = |n: usize| film.at(n, x, 0.5).0 > 180;
+    let flashes: Vec<f64> =
+        (1..film.len()).filter(|&n| white(n) && !white(n - 1)).map(|n| n as f64 / 30.0).collect();
+    let f = path.to_str().unwrap();
+    let pcm = run("ffmpeg", &["-v", "warning", "-i", f, "-ac", "1", "-ar", "48000", "-f", "s16le", "-"]);
+    let level: Vec<i32> = pcm
+        .chunks_exact(2 * 48)
+        .map(|ms| ms.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() as i32).max().unwrap())
+        .collect();
+    let beeps: Vec<f64> = (300..level.len())
+        .filter(|&n| level[n] > 3_000 && level[n - 300..n].iter().all(|l| *l < 3_000))
+        .map(|n| n as f64 / 1_000.0)
+        .collect();
+    println!("flashes {flashes:?}\nbeeps {beeps:?}");
+    assert!(flashes.len() >= at_least && beeps.len() >= at_least - 1);
+    for f in flashes.iter().filter(|f| **f > 0.5 && **f < level.len() as f64 / 1_000.0 - 0.3) {
+        let off = beeps.iter().map(|b| b - f).min_by(|x, y| x.abs().total_cmp(&y.abs())).unwrap();
+        // One picture lasts 33 ms, and people notice from about 45 ms.
+        assert!(off.abs() < 0.045, "sound is {:.0} ms after the picture at {f}", off * 1_000.0);
+    }
+}
+
 /// Three people with cameras, a red one, a green one and a blue one.
 async fn trio(server: &Server, room: &str) -> [Bot; 3] {
     let a = server.join_role(room, "ann", Role::Host, vec![camera(Colour::RED)]).await;
@@ -200,12 +236,7 @@ async fn every_layout_shows_the_right_people() {
 async fn the_file_is_an_ordinary_mp4_with_sound_and_picture_together() {
     let dir = folder("sync");
     let server = recording_server(&dir).await;
-    let flash = Arc::new(Clip::colour(640, 360, Colour::BLUE, true, false));
-    let publish = vec![
-        Publish::Video { source: TrackSource::Camera, layers: vec![flash] },
-        Publish::Audio { source: TrackSource::Microphone, tone: Tone::beeps(1_000.0) },
-    ];
-    let _a = server.join_role("r", "ann", Role::Host, publish).await;
+    let _a = server.join_role("r", "ann", Role::Host, flashing()).await;
     let b = server.join("r", "bob", vec![]).await;
     hears(&b, "ann").await;
     let room = server.node.room("r").unwrap();
@@ -229,28 +260,7 @@ async fn the_file_is_an_ordinary_mp4_with_sound_and_picture_together() {
     assert!((video - audio).abs() < 0.06, "video {video} s, audio {audio} s");
     assert!((info.duration_ms as f64 / 1_000.0 - video).abs() < 0.05);
 
-    // Flashes and beeps start each second.
-    let film = Film::open(&path);
-    let white = |n: usize| film.at(n, 0.25, 0.5).0 > 180;
-    let flashes: Vec<f64> =
-        (1..film.len()).filter(|&n| white(n) && !white(n - 1)).map(|n| n as f64 / 30.0).collect();
-    let f = path.to_str().unwrap();
-    let pcm = run("ffmpeg", &["-v", "warning", "-i", f, "-ac", "1", "-ar", "48000", "-f", "s16le", "-"]);
-    let level: Vec<i32> = pcm
-        .chunks_exact(2 * 48)
-        .map(|ms| ms.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() as i32).max().unwrap())
-        .collect();
-    let beeps: Vec<f64> = (300..level.len())
-        .filter(|&n| level[n] > 3_000 && level[n - 300..n].iter().all(|l| *l < 3_000))
-        .map(|n| n as f64 / 1_000.0)
-        .collect();
-    println!("flashes {flashes:?}\nbeeps {beeps:?}");
-    assert!(flashes.len() >= 7 && beeps.len() >= 6);
-    for f in flashes.iter().filter(|f| **f > 0.5 && **f < audio - 0.3) {
-        let off = beeps.iter().map(|b| b - f).min_by(|x, y| x.abs().total_cmp(&y.abs())).unwrap();
-        // One picture lasts 33 ms, and people notice from about 45 ms.
-        assert!(off.abs() < 0.045, "sound is {:.0} ms after the picture at {f}", off * 1_000.0);
-    }
+    check_sync(&path, &Film::open(&path), 0.25, 7);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -322,7 +332,10 @@ async fn pausing_layout_changes_and_people_coming_and_going() {
     // The three seconds of pause are not in the file.
     assert!((9.0..11.0).contains(&(film.len() as f64 / 30.0)), "{}", film.len());
     film.expect(20, &[(0.5, 0.5, Colour::RED)]);
-    film.expect(75, &[(0.5, 0.5, Colour::GREEN)]);
+    // Nobody turns into an avatar around the pause.
+    let blank = |n: &usize| [Colour::RED, Colour::GREEN].iter().all(|c| !is_colour(film.at(*n, 0.25, 0.3), *c));
+    assert_eq!((0..150).filter(blank).collect::<Vec<_>>(), [0usize; 0]);
+    film.expect(80, &[(0.5, 0.5, Colour::GREEN)]);
     // Bob left without a word, so he counts as gone after three seconds.
     film.expect(film.len() - 1, &[(0.25, 0.5, Colour::RED), (0.75, 0.5, Colour::BLUE)]);
     let p = probe(&path);
@@ -385,4 +398,108 @@ async fn sound_only() {
     assert_eq!(p["streams"].as_array().unwrap().len(), 1);
     assert_eq!(p["streams"][0]["codec_name"], "aac");
     assert!((2.9..3.8).contains(&number(&p["format"]["duration"])), "{p}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn source_mode_copies_the_original_video() {
+    let dir = folder("source");
+    let server = recording_server(&dir).await;
+    let a = server.join_role("r", "ann", Role::Host, flashing()).await;
+    let b = server.join("r", "bob", vec![camera(Colour::RED)]).await;
+    hears(&b, "ann").await;
+    let room = server.node.room("r").unwrap();
+    let options = RecordingOptions {
+        mode: RecordingMode::Source,
+        identity: Some("ann".into()),
+        width: 1280,
+        height: 720,
+        show_names: false,
+        ..Default::default()
+    };
+    let id = start(&room, options).await;
+    pause(5_000).await;
+    let sid = b.state(|s| s.sid("ann", TrackSource::Camera)).unwrap();
+    a.send(ClientMessage::SetMuted { sid: sid.clone(), muted: true });
+    pause(2_000).await;
+    a.send(ClientMessage::SetMuted { sid, muted: false });
+    pause(3_000).await;
+    let path = dir.join(&finish(&room, &id).await.files[0].path);
+
+    // Exactly what the browser sent, bit by bit.
+    let f = path.to_str().unwrap();
+    let args = ["-v", "error", "-i", f, "-map", "0:v", "-c", "copy", "-t", "3", "-bsf:v", "h264_mp4toannexb", "-f", "h264", "-"];
+    let bits = run("ffmpeg", &args);
+    let Publish::Video { layers, .. } = &flashing()[0] else { unreachable!() };
+    let slices = |data: &[u8]| -> Vec<Vec<u8>> {
+        let units = data.split(|b| *b == 1).filter(|u| matches!(u.first(), Some(0x65)));
+        units.map(|u| u[..u.len().min(40)].to_vec()).collect()
+    };
+    let known: Vec<_> = layers[0].frames.iter().flat_map(|f| slices(f)).collect();
+    let copied = slices(&bits);
+    assert!(copied.len() > 60);
+    assert!(copied.iter().all(|c| known.contains(c)));
+
+    // Players scale the avatar and the camera to one size. So does FFmpeg here.
+    let film = Film::sized(&path, 640, 360);
+    println!("{} pictures", film.len());
+    let dark = |n: usize| film.at(n, 0.1, 0.1).0 < 60 && !is_colour(film.at(n, 0.1, 0.1), Colour::BLUE);
+    let off = (0..film.len()).filter(|n| dark(*n)).count();
+    assert!((45..75).contains(&off), "camera off for {off} pictures");
+    film.expect(film.len() - 1, &[(0.1, 0.1, Colour::BLUE), (0.9, 0.9, Colour::BLUE)]);
+    check_sync(&path, &film, 0.5, 7);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raw_recording_can_be_rendered_in_any_way() {
+    let dir = folder("raw");
+    let service = recorder(&dir);
+    let for_node = service.clone();
+    let server = server_with(|c| c.recorder = Some(for_node)).await;
+    let a = server.join_role("r", "ann", Role::Host, flashing()).await;
+    let b = server.join("r", "bob", vec![camera(Colour::RED)]).await;
+    hears(&b, "ann").await;
+    sees(&a, "bob", Colour::RED).await;
+    let room = server.node.room("r").unwrap();
+    let options = RecordingOptions { mode: RecordingMode::Raw, path: Some("talk.mkraw".into()), ..Default::default() };
+    let id = start(&room, options).await;
+    pause(3_500).await;
+    let hold = |paused| ModerationAction::PauseRecording { recording_id: id.clone(), paused };
+    room.moderate(hold(true)).await.unwrap();
+    pause(2_000).await;
+    room.moderate(hold(false)).await.unwrap();
+    pause(3_500).await;
+    let info = finish(&room, &id).await;
+    assert_eq!(info.files[0].size, std::fs::metadata(dir.join("talk.mkraw")).unwrap().len());
+    assert!((6_900..7_600).contains(&info.duration_ms), "{}", info.duration_ms);
+
+    let render = |name: &str, options: RecordingOptions| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let options = RecordingOptions { path: Some(format!("{name}.mp4")), ..options };
+        service.render(name.into(), "r".into(), "talk.mkraw", options, |i| drop(tx.send(i))).unwrap();
+        assert!(service.rendering(name).is_some());
+        async move { rx.await.unwrap() }
+    };
+    let began = std::time::Instant::now();
+    let grid = render("grid", small(Layout::Grid));
+    let bob = render("bob", small(Layout::Pinned { identity: "bob".into() }));
+    let solo = RecordingOptions {
+        mode: RecordingMode::Source,
+        identity: Some("ann".into()),
+        solo_audio: true,
+        ..small(Layout::Grid)
+    };
+    let ann = render("ann", solo);
+    for done in [grid.await, bob.await, ann.await] {
+        assert_eq!((done.status, done.error), (RecordingStatus::Complete, None));
+        assert!((6_500..7_700).contains(&done.duration_ms), "{}", done.duration_ms);
+    }
+    println!("rendered 3 x 7 s in {:?}", began.elapsed());
+    assert!(service.rendering("grid").is_none());
+    let film = Film::open(&dir.join("grid.mp4"));
+    film.expect(film.len() - 1, &[(0.75, 0.5, Colour::RED)]);
+    check_sync(&dir.join("grid.mp4"), &film, 0.25, 5);
+    let film = Film::open(&dir.join("bob.mp4"));
+    // Not even around the pause is there a picture without him.
+    (0..film.len()).for_each(|n| film.expect(n, &[(0.5, 0.5, Colour::RED)]));
+    check_sync(&dir.join("ann.mp4"), &Film::open(&dir.join("ann.mp4")), 0.5, 5);
 }
