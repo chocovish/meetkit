@@ -1,0 +1,25 @@
+[package]
+name = "meetkit-core"
+description = "The MeetKit media server engine. Embed it in any Rust application."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+meetkit-protocol.workspace = true
+str0m.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+socket2.workspace = true
+parking_lot.workspace = true
+rustc-hash = "2"
+base64.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+meetkit-bot.workspace = true
+tracing-subscriber.workspace = true

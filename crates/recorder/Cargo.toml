@@ -1,0 +1,15 @@
+[package]
+name = "meetkit-recorder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+openh264.workspace = true
+vp8-decoder.workspace = true
+fdk-aac.workspace = true
+unsafe-libopus.workspace = true
+cosmic-text.workspace = true
+image.workspace = true
+rusty-s3.workspace = true

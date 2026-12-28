@@ -1,0 +1,268 @@
+//! Settings from environment variables.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, Mac};
+use meetkit_core::{IceServers, NetConfig};
+use meetkit_protocol::IceServer;
+
+const MIN_SECRET: usize = 32;
+/// How long TURN credentials work. A client keeps a relay open past this, but can't start one.
+const TURN_LIFETIME_SECS: u64 = 12 * 3_600;
+
+/// API keys and their secrets.
+#[derive(Clone, Default)]
+pub struct Keys(Vec<(String, String)>);
+
+impl Keys {
+    pub fn new(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self(pairs.into_iter().collect())
+    }
+    pub fn secret(&self, key: &str) -> Option<&str> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, s)| s.as_str())
+    }
+    pub fn first(&self) -> Option<(&str, &str)> {
+        self.0.first().map(|(k, s)| (k.as_str(), s.as_str()))
+    }
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub bind: SocketAddr,
+    pub keys: Keys,
+    pub net: NetConfig,
+    /// `host:port` of a TCP proxy in front of the media port. Looked up again every minute.
+    pub tcp_advertise_host: Option<String>,
+    pub udp_advertise_hosts: Vec<String>,
+    pub workers: usize,
+    pub auto_create: bool,
+    pub static_ice_servers: Vec<IceServer>,
+    pub turn_urls: Vec<String>,
+    pub turn_secret: Option<String>,
+    pub webhook_urls: Vec<String>,
+    pub metrics_token: Option<String>,
+}
+
+fn list(v: Option<String>) -> Vec<String> {
+    let v = v.unwrap_or_default();
+    v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(Into::into).collect()
+}
+
+fn is_off(v: &str) -> bool {
+    matches!(v, "off" | "0" | "false" | "no")
+}
+
+impl Config {
+    /// `get` reads one variable. `dev` allows starting without any.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>, dev: bool) -> Result<Self> {
+        let get = |k: &str| get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+
+        let mut keys = vec![];
+        for pair in list(get("MEETKIT_KEYS")) {
+            let (key, secret) = pair.split_once(':').context("MEETKIT_KEYS must be key:secret")?;
+            if secret.len() < MIN_SECRET {
+                bail!("the secret for {key:?} in MEETKIT_KEYS needs at least {MIN_SECRET} characters");
+            }
+            keys.push((key.to_owned(), secret.to_owned()));
+        }
+        if keys.is_empty() {
+            if !dev {
+                bail!("set MEETKIT_KEYS to key:secret, or use --dev on your own machine");
+            }
+            keys.push(("devkey".into(), "secret".into()));
+        }
+
+        let ip: IpAddr = match get("MEETKIT_BIND_IP") {
+            Some(v) => v.parse().context("MEETKIT_BIND_IP")?,
+            None => Ipv4Addr::UNSPECIFIED.into(),
+        };
+        let port = |name: &str, default: u16| -> Result<Option<u16>> {
+            match get(name) {
+                Some(v) if is_off(&v) => Ok(None),
+                Some(v) => Ok(Some(v.parse().with_context(|| name.to_owned())?)),
+                None => Ok(Some(default)),
+            }
+        };
+        // Railway tells us which port its proxy forwards to.
+        let railway_tcp = get("RAILWAY_TCP_APPLICATION_PORT").and_then(|p| p.parse().ok());
+        let on_railway = get("RAILWAY_ENVIRONMENT_NAME").is_some() || railway_tcp.is_some();
+        let http = port("PORT", 7880)?.context("PORT can't be off")?;
+        let tcp = port("MEETKIT_TCP_PORT", railway_tcp.unwrap_or(7881))?;
+        let udp = port("MEETKIT_UDP_PORT", 7882)?;
+
+        let public_ip = get("MEETKIT_PUBLIC_IP");
+        let with_public_ip = |port: Option<u16>| match (&public_ip, port) {
+            (Some(ip), Some(p)) if ip.contains(':') => vec![format!("[{ip}]:{p}")],
+            (Some(ip), Some(p)) => vec![format!("{ip}:{p}")],
+            _ => vec![],
+        };
+        let mut udp_advertise_hosts = list(get("MEETKIT_UDP_ADVERTISE"));
+        if udp_advertise_hosts.is_empty() {
+            udp_advertise_hosts = with_public_ip(udp);
+        }
+        let railway_proxy = match (get("RAILWAY_TCP_PROXY_DOMAIN"), get("RAILWAY_TCP_PROXY_PORT")) {
+            (Some(domain), Some(port)) => Some(format!("{domain}:{port}")),
+            _ => None,
+        };
+        let tcp_advertise_host = get("MEETKIT_TCP_ADVERTISE")
+            .or(railway_proxy)
+            .or_else(|| with_public_ip(tcp).pop());
+        if on_railway && tcp_advertise_host.is_none() {
+            tracing::warn!("no TCP proxy found: add one to this service or browsers can't connect");
+        }
+
+        // Railway has no incoming UDP, so ask a STUN server which address our packets leave from
+        // and contact browsers first.
+        let stun_server = match get("MEETKIT_STUN_SERVER") {
+            Some(v) if is_off(&v) => None,
+            Some(v) => Some(v),
+            None => on_railway.then(|| "stun.cloudflare.com:3478".to_owned()),
+        };
+
+        let static_ice_servers = match get("MEETKIT_ICE_SERVERS") {
+            Some(json) => serde_json::from_str(&json).context("MEETKIT_ICE_SERVERS")?,
+            None => vec![],
+        };
+        let turn_urls = list(get("MEETKIT_TURN_URLS"));
+        let turn_secret = get("MEETKIT_TURN_SECRET");
+        if turn_urls.is_empty() != turn_secret.is_none() {
+            bail!("set both MEETKIT_TURN_URLS and MEETKIT_TURN_SECRET, or neither");
+        }
+
+        Ok(Self {
+            bind: SocketAddr::new(ip, http),
+            keys: Keys(keys),
+            net: NetConfig {
+                udp_bind: udp.map(|p| SocketAddr::new(ip, p)),
+                tcp_bind: tcp.map(|p| SocketAddr::new(ip, p)),
+                udp_advertise: vec![],
+                tcp_advertise: vec![],
+                stun_server,
+            },
+            tcp_advertise_host,
+            udp_advertise_hosts,
+            workers: get("MEETKIT_WORKERS").map_or(Ok(0), |v| v.parse()).context("MEETKIT_WORKERS")?,
+            auto_create: get("MEETKIT_AUTO_CREATE").is_none_or(|v| !is_off(&v)),
+            static_ice_servers,
+            turn_urls,
+            turn_secret,
+            webhook_urls: list(get("MEETKIT_WEBHOOK_URLS")),
+            metrics_token: get("MEETKIT_METRICS_TOKEN"),
+        })
+    }
+
+    pub(crate) fn ice_servers(&self) -> IceServers {
+        let fixed = self.static_ice_servers.clone();
+        let turn = self.turn_secret.clone().map(|s| (self.turn_urls.clone(), s));
+        Arc::new(move |identity| {
+            let mut servers = fixed.clone();
+            if let Some((urls, secret)) = &turn {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                let expires = now + TURN_LIFETIME_SECS;
+                servers.push(turn_credentials(urls, secret, expires, identity));
+            }
+            servers
+        })
+    }
+}
+
+/// The scheme coturn calls `use-auth-secret`.
+fn turn_credentials(urls: &[String], secret: &str, expires: u64, identity: &str) -> IceServer {
+    // Identities may be personal and relays log usernames, so send a hash.
+    let user = {
+        use sha2::Digest;
+        let hash = sha2::Sha256::digest(identity.as_bytes());
+        hash[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let username = format!("{expires}:{user}");
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret.as_bytes()).expect("any key length");
+    mac.update(username.as_bytes());
+    IceServer {
+        urls: urls.to_vec(),
+        credential: Some(STANDARD.encode(mac.finalize().into_bytes())),
+        username: Some(username),
+    }
+}
+
+pub(crate) async fn resolve(host: &str) -> Result<Vec<SocketAddr>> {
+    let mut addrs: Vec<_> =
+        tokio::net::lookup_host(host).await.with_context(|| format!("looking up {host}"))?.collect();
+    addrs.sort();
+    addrs.dedup();
+    if addrs.is_empty() {
+        bail!("{host} has no address");
+    }
+    Ok(addrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    fn read(vars: &[(&str, &str)], dev: bool) -> Result<Config> {
+        let vars: Vec<(String, String)> =
+            vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Config::from_env(|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()), dev)
+    }
+
+    #[test]
+    fn keys_are_required_and_must_be_strong() {
+        assert!(read(&[], false).is_err());
+        assert!(read(&[("MEETKIT_KEYS", "k:short")], false).is_err());
+        let c = read(&[("MEETKIT_KEYS", &format!("a:{SECRET}, b:{SECRET}x"))], false).unwrap();
+        assert_eq!(c.keys.secret("b").unwrap().len(), 33);
+        assert_eq!(c.keys.secret("c"), None);
+        assert_eq!(read(&[], true).unwrap().keys.secret("devkey"), Some("secret"));
+    }
+
+    #[test]
+    fn railway_is_detected() {
+        let keys = format!("a:{SECRET}");
+        let c = read(
+            &[
+                ("MEETKIT_KEYS", &keys),
+                ("PORT", "8080"),
+                ("RAILWAY_ENVIRONMENT_NAME", "production"),
+                ("RAILWAY_TCP_PROXY_DOMAIN", "roundhouse.proxy.rlwy.net"),
+                ("RAILWAY_TCP_PROXY_PORT", "11105"),
+                ("RAILWAY_TCP_APPLICATION_PORT", "7000"),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(c.bind.port(), 8080);
+        assert_eq!(c.net.tcp_bind.unwrap().port(), 7000);
+        assert_eq!(c.tcp_advertise_host.as_deref(), Some("roundhouse.proxy.rlwy.net:11105"));
+        assert!(c.net.stun_server.is_some());
+    }
+
+    #[test]
+    fn a_public_ip_covers_both_transports_and_udp_can_be_turned_off() {
+        let c = read(&[("MEETKIT_PUBLIC_IP", "1.2.3.4")], true).unwrap();
+        assert_eq!(c.udp_advertise_hosts, ["1.2.3.4:7882"]);
+        assert_eq!(c.tcp_advertise_host.as_deref(), Some("1.2.3.4:7881"));
+        assert!(c.net.stun_server.is_none());
+        let vars =
+            [("MEETKIT_PUBLIC_IP", "1.2.3.4"), ("MEETKIT_UDP_PORT", "off"), ("MEETKIT_TCP_ADVERTISE", "1.2.3.4:443")];
+        let c = read(&vars, true).unwrap();
+        assert!(c.net.udp_bind.is_none() && c.udp_advertise_hosts.is_empty());
+        assert_eq!(c.tcp_advertise_host.as_deref(), Some("1.2.3.4:443"));
+    }
+
+    #[test]
+    fn turn_credentials_match_the_coturn_scheme() {
+        let s = turn_credentials(&["turn:x".into()], "north", 1_433_895_918, "ann");
+        let user = s.username.unwrap();
+        assert!(user.starts_with("1433895918:") && !user.contains("ann"));
+        // HMAC-SHA1 is 20 bytes, so 28 base64 characters.
+        assert_eq!(s.credential.unwrap().len(), 28);
+        assert!(read(&[("MEETKIT_TURN_URLS", "turn:x")], true).is_err());
+    }
+}

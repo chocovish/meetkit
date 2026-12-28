@@ -1,0 +1,224 @@
+//! The whole server, used the way a backend and its browsers would.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::routing::post;
+use meetkit_bot::media::{Clip, Colour, Tone};
+use meetkit_bot::{Bot, Options, Publish, Signal};
+use meetkit_protocol::*;
+use meetkit_server::{Config, Server};
+use serde_json::{Value, json};
+use sha2::Digest;
+use tokio::sync::mpsc;
+
+const SECRET: &str = "a-secret-that-is-long-enough-to-be-accepted";
+
+async fn start(extra: &[(&str, &str)]) -> Server {
+    let free = |_| std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut vars = vec![
+        ("MEETKIT_KEYS".to_string(), format!("key:{SECRET}")),
+        ("MEETKIT_BIND_IP".into(), "127.0.0.1".into()),
+        ("PORT".into(), free(0).to_string()),
+        ("MEETKIT_TCP_PORT".into(), free(1).to_string()),
+        ("MEETKIT_UDP_PORT".into(), free(2).to_string()),
+    ];
+    vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    let get = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    Server::start(Config::from_env(get, false).unwrap()).await.unwrap()
+}
+
+fn token(identity: &str, grants: Grants) -> String {
+    let exp = now_ms() / 1_000 + 600;
+    let claims =
+        Claims { iss: "key".into(), sub: identity.into(), exp, grants, ..Default::default() };
+    sign_token(&claims, SECRET)
+}
+
+fn admin() -> String {
+    token(
+        "",
+        Grants {
+            room_create: true,
+            room_list: true,
+            room_admin: true,
+            room_record: true,
+            ..Default::default()
+        },
+    )
+}
+
+async fn join(s: &Server, room: &str, identity: &str, publish: Vec<Publish>) -> Bot {
+    let g = Grants { room: Some(room.into()), room_join: true, ..Default::default() };
+    join_with(s, identity, token(identity, g), publish).await
+}
+
+async fn join_with(s: &Server, identity: &str, token: String, publish: Vec<Publish>) -> Bot {
+    let signal = Signal::connect(&format!("ws://{}/rtc", s.address)).await.unwrap();
+    let bot = Bot::start(identity, signal, Options { publish, decode: true, ..Default::default() });
+    bot.send(ClientMessage::Join {
+        token,
+        protocol: PROTOCOL_VERSION,
+        resume: None,
+        auto_subscribe: AutoSubscribe::All,
+    });
+    bot
+}
+
+struct Api {
+    base: String,
+    token: String,
+}
+
+impl Api {
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let method = method.parse().unwrap();
+        let mut r = reqwest::Client::new()
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(&self.token);
+        if let Some(b) = body {
+            r = r.header("content-type", "application/json").body(b.to_string());
+        }
+        let r = r.send().await.unwrap();
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_runs_a_meeting() {
+    // A receiver that fails once, to see a retry.
+    let (tx, mut hooks) = mpsc::unbounded_channel();
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+        if !failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return axum::http::StatusCode::BAD_GATEWAY;
+        }
+        let auth = headers["authorization"].to_str().unwrap().to_owned();
+        let _ = tx.send((auth, body));
+        axum::http::StatusCode::OK
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().route("/hook", hook)).await.unwrap();
+    });
+
+    let s = start(&[("MEETKIT_WEBHOOK_URLS", &url)]).await;
+    let api = Api { base: format!("http://{}", s.address), token: admin() };
+
+    let config = json!({ "name": "standup", "config": { "maxParticipants": 10, "metadata": "m" } });
+    let (status, room) = api.call("POST", "/v1/rooms", Some(config.clone())).await;
+    assert_eq!((status, room["name"].as_str()), (200, Some("standup")));
+    assert_eq!(api.call("POST", "/v1/rooms", Some(config)).await.0, 409);
+    let typo = json!({ "name": "x", "config": { "maxParticipant": 10 } });
+    assert_eq!(api.call("POST", "/v1/rooms", Some(typo)).await.0, 400);
+
+    let clip = Arc::new(Clip::colour(320, 180, Colour::RED, false, false));
+    let ann = join(
+        &s,
+        "standup",
+        "ann",
+        vec![
+            Publish::Video { source: TrackSource::Camera, layers: vec![clip] },
+            Publish::Audio { source: TrackSource::Microphone, tone: Tone::steady(300.0) },
+        ],
+    )
+    .await;
+    let bob = join(&s, "standup", "bob", vec![]).await;
+    bob.wait("ann's picture", |s| s.from("ann", TrackSource::Camera)?.picture).await.unwrap();
+
+    let (_, people) = api.call("GET", "/v1/rooms/standup/participants", None).await;
+    let names: Vec<_> = people.as_array().unwrap().iter().map(|p| p["identity"].clone()).collect();
+    assert_eq!(names, ["ann", "bob"]);
+    let (_, one) = api.call("GET", "/v1/rooms/standup/participants/ann", None).await;
+    assert_eq!(one["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(api.call("GET", "/v1/rooms/standup/participants/eve", None).await.0, 404);
+
+    let mute = json!({ "type": "mute", "identity": "ann", "source": "microphone" });
+    assert_eq!(api.call("POST", "/v1/rooms/standup/actions", Some(mute)).await.0, 200);
+    ann.wait("the mute", |s| {
+        (s.count(|m| matches!(m, ServerMessage::ForceMuted { .. })) == 1).then_some(())
+    })
+    .await
+    .unwrap();
+    let data = json!({ "topic": "note", "payload": "aGk=", "to": ["bob"] });
+    assert_eq!(api.call("POST", "/v1/rooms/standup/data", Some(data)).await.0, 204);
+    bob.wait("the data", |s| {
+        s.messages.iter().find_map(|m| match m {
+            ServerMessage::Data { from: None, payload, .. } => Some(payload.clone()),
+            _ => None,
+        })
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(api.call("DELETE", "/v1/rooms/standup", None).await.0, 204);
+    let why = ann.wait("the end", |s| s.disconnected).await.unwrap();
+    assert_eq!(why, DisconnectReason::RoomEnded);
+    assert_eq!(api.call("GET", "/v1/rooms/standup", None).await.0, 404);
+
+    let mut kinds = vec![];
+    while kinds.last() != Some(&WebhookKind::RoomFinished) {
+        let next = tokio::time::timeout(Duration::from_secs(5), hooks.recv()).await;
+        let (auth, body) = next.expect("another webhook").unwrap();
+        let claims = verify_token(&auth, now_ms() / 1_000, |_| Some(SECRET)).unwrap();
+        use base64::Engine;
+        let hash = base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(&body));
+        assert_eq!(claims.sha256.as_deref(), Some(hash.as_str()));
+        kinds.push(serde_json::from_slice::<WebhookEvent>(&body).unwrap().event);
+    }
+    use WebhookKind::*;
+    // The first event arrives despite the failure, and in order.
+    assert_eq!(kinds[..2], [RoomStarted, ParticipantJoined]);
+    assert_eq!(kinds.iter().filter(|k| **k == ParticipantLeft).count(), 2, "{kinds:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tokens_are_enforced() {
+    let s = start(&[("MEETKIT_METRICS_TOKEN", "m")]).await;
+    let base = format!("http://{}", s.address);
+    let reason = |token: String| {
+        let s = &s;
+        async move {
+            let b = join_with(s, "x", token, vec![]).await;
+            b.wait("a refusal", |s| s.disconnected).await.unwrap()
+        }
+    };
+    let room = |join| Grants { room: Some("a".into()), room_join: join, ..Default::default() };
+    assert_eq!(reason("junk".into()).await, DisconnectReason::InvalidToken);
+    assert_eq!(reason(token("x", room(false))).await, DisconnectReason::InvalidToken);
+    let no_room = Grants { room_join: true, ..Default::default() };
+    assert_eq!(reason(token("x", no_room)).await, DisconnectReason::InvalidToken);
+    let expired = Claims { iss: "key".into(), sub: "x".into(), exp: 1, grants: room(true), ..Default::default() };
+    assert_eq!(reason(sign_token(&expired, SECRET)).await, DisconnectReason::InvalidToken);
+
+    // An ordinary participant's token can't use the API.
+    let api = Api { base: base.clone(), token: token("x", room(true)) };
+    assert_eq!(api.call("GET", "/v1/rooms", None).await.0, 403);
+    assert_eq!(api.call("DELETE", "/v1/rooms/a", None).await.0, 403);
+    // A moderator's token only works on its own room.
+    let own = Grants { room: Some("a".into()), room_admin: true, ..Default::default() };
+    let api = Api { base: base.clone(), token: token("x", own) };
+    assert_eq!(api.call("GET", "/v1/rooms/b", None).await.0, 403);
+    assert_eq!(api.call("GET", "/v1/rooms/a", None).await.0, 404);
+    let record = json!({ "type": "startRecording", "options": {} });
+    assert_eq!(api.call("POST", "/v1/rooms/a/actions", Some(record)).await.0, 403);
+    let api = Api { base: base.clone(), token: String::new() };
+    assert_eq!(api.call("GET", "/v1/rooms", None).await.0, 401);
+
+    let get = |t: &str| reqwest::Client::new().get(format!("{base}/metrics")).bearer_auth(t).send();
+    assert_eq!(get("wrong").await.unwrap().status(), 401);
+    assert!(get("m").await.unwrap().text().await.unwrap().contains("meetkit_rooms 0"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_tells_clients_to_reconnect() {
+    let s = start(&[]).await;
+    let ann = join(&s, "r", "ann", vec![]).await;
+    ann.wait("joined", |s| s.joined.clone()).await.unwrap();
+    s.stop(Duration::from_secs(5)).await;
+    let why = ann.wait("the notice", |s| s.disconnected).await.unwrap();
+    assert_eq!(why, DisconnectReason::ServerShutdown);
+}

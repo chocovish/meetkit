@@ -1,0 +1,16 @@
+[package]
+name = "meetkit-protocol"
+description = "Tokens, roles and wire messages shared by the MeetKit server and SDKs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+base64.workspace = true
+ts-rs = { version = "11", features = ["serde-compat", "no-serde-warnings"] }

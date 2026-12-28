@@ -1,0 +1,21 @@
+[package]
+name = "meetkit-bot"
+description = "A headless MeetKit participant for tests and load generation."
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+meetkit-protocol.workspace = true
+str0m.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+openh264.workspace = true
+unsafe-libopus.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
