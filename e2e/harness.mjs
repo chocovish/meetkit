@@ -41,7 +41,9 @@ export async function startServer(env = {}, ports) {
   };
 }
 
-export async function startApp() {
+/** `server` is where the page's backend creates webinars. */
+export async function startApp(server) {
+  if (server) process.env.VITE_MEETKIT_URL = server.url;
   const vite = await createServer({
     root: `${root}/examples/web`,
     logLevel: "error",
@@ -52,17 +54,17 @@ export async function startApp() {
 }
 
 /** `channel` is `chrome` or `msedge`. Uses a new, empty profile. */
-export function startBrowser(channel) {
+export function startBrowser(channel, extra = []) {
   return chromium.launch({
     channel,
     args: [
       "--use-fake-device-for-media-stream",
       "--use-fake-ui-for-media-stream",
-      "--autoplay-policy=no-user-gesture-required",
       // The fake camera crashes with a GPU when there is no window.
       "--disable-gpu",
       // Chrome ignores 127.0.0.1 for UDP otherwise.
       "--allow-loopback-in-peer-connection",
+      ...(extra.length > 0 ? extra : ["--autoplay-policy=no-user-gesture-required"]),
     ],
   });
 }

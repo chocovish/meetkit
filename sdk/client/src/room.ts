@@ -6,6 +6,7 @@ import { RemoteParticipant, type Participant } from "./participant.js";
 import type {
   ChatMessage,
   ConnectionQuality,
+  Delivery,
   DisconnectReason,
   JoinedState,
   ModerationAction,
@@ -22,6 +23,7 @@ import type {
 import { Publisher } from "./publisher.js";
 import type { Transport } from "./sdp.js";
 import { SignalClient } from "./signal.js";
+import { attachHls } from "./stream.js";
 import { Subscriber } from "./subscriber.js";
 import { RemoteTrack } from "./tracks.js";
 
@@ -36,6 +38,12 @@ export interface RoomOptions {
   /** Play everyone's voice automatically. On by default. */
   playAudio?: boolean;
   transport?: Transport;
+  /**
+   * How viewers who can't publish get sound and pictures. `auto` connects directly, and changes to
+   * the HLS stream when the network doesn't let that through. `hls` starts with the stream. The
+   * server can also choose `hls`, when a webinar has more viewers than its `hlsAfter`.
+   */
+  delivery?: "auto" | Delivery;
 }
 
 export interface DataMessage {
@@ -73,6 +81,8 @@ export type RoomEvents = {
   forceMuted: [source: TrackSource | undefined, by: string | undefined];
   /** A moderator asks you to unmute. Show a prompt; nothing happens by itself. */
   unmuteRequested: [source: TrackSource, by: string | undefined];
+  /** You now get sound and pictures in another way. See `room.delivery`. */
+  deliveryChanged: [delivery: Delivery];
   /** `room.audioBlocked` changed. If true, call `room.startAudio()` from a click. */
   audioBlockedChanged: [blocked: boolean];
   /** A device stopped working and no other could take over. */
@@ -88,6 +98,8 @@ const RECONNECT_LIMIT = 90_000;
 /** How long an ICE restart may take before we build a new connection. */
 const REPAIR_TIMEOUT = 8_000;
 const DEFAULT_PING = 15;
+/** Viewers change to HLS if they can't connect directly in this time. */
+const DIRECT_LIMIT = 8_000;
 
 /** One person's presence in a meeting or webinar. */
 export class Room extends Emitter<RoomEvents> {
@@ -118,12 +130,17 @@ export class Room extends Emitter<RoomEvents> {
   private session = 0;
   private wake?: () => void;
   private connecting?: { resolve: () => void; reject: (e: Error) => void };
+  private _delivery: Delivery = "webrtc";
+  private directTimer?: ReturnType<typeof setTimeout>;
+  /** The network doesn't let direct connections through. */
+  private stuck = false;
   private repairs = new Map<Publisher | Subscriber, ReturnType<typeof setTimeout>>();
   private readonly options: Required<RoomOptions>;
 
   constructor(options: RoomOptions = {}) {
     super();
-    this.options = { adaptiveStream: true, playAudio: true, transport: "auto", ...options };
+    this.options = { adaptiveStream: true, playAudio: true, transport: "auto", delivery: "auto", ...options };
+    this.resetDelivery();
     const { transport } = this.options;
     const signal = () => this.signal;
     const config = (): RTCConfiguration => ({
@@ -134,7 +151,15 @@ export class Room extends Emitter<RoomEvents> {
     this.publisher = new Publisher(signal, config, () => this.joined?.codecs ?? [], transport);
     this.subscriber = new Subscriber(signal, config, transport);
     this.publisher.onfailed = () => this.repairPublisher();
-    this.subscriber.onfailed = () => this.repairSubscriber();
+    this.subscriber.onfailed = () => {
+      this.expectConnection();
+      this.repairSubscriber();
+    };
+    this.subscriber.onconnected = () => {
+      clearTimeout(this.directTimer);
+      this.directTimer = undefined;
+      this.stuck = false;
+    };
     this.subscriber.onslots = () => this.assignMedia();
     this.audio.onblocked = () => {
       this.emit("audioBlockedChanged", this.audio.blocked);
@@ -148,6 +173,18 @@ export class Room extends Emitter<RoomEvents> {
   get name(): string { return this._info?.name ?? ""; }
   get localParticipant(): LocalParticipant | undefined { return this._me; }
   get audioBlocked(): boolean { return this.audio.blocked; }
+  /** With `hls`, show `attachStream` instead of everyone's tracks. Chat and the rest stay live. */
+  get delivery(): Delivery { return this._delivery; }
+  /** Address of the room's HLS stream while there is one. */
+  get streamUrl(): string | undefined {
+    const url = this._info?.hlsUrl;
+    if (!url) return undefined;
+    const base = new URL(this.server);
+    base.protocol = base.protocol.replace("ws", "http");
+    // A path in the server's address belongs in front of ours.
+    const own = url.startsWith("/") ? base.pathname.replace(/\/$/, "") + url : url;
+    return new URL(own, base).toString();
+  }
   /** Round trip to the server in milliseconds. */
   get rtt(): number { return this.signal.rtt; }
 
@@ -192,6 +229,39 @@ export class Room extends Emitter<RoomEvents> {
   /** Choose the speaker. An empty string means the system default. */
   setAudioOutput(deviceId: string): Promise<void> {
     return this.audio.setDevice(deviceId);
+  }
+
+  /**
+   * Play the room's HLS stream in a `<video>`, as soon as there is one. Its sound follows
+   * `audioBlocked` and `setAudioOutput`. Returns a function that stops it.
+   */
+  attachStream(el: HTMLVideoElement): () => void {
+    let url: string | undefined;
+    let stop = () => {};
+    const update = () => {
+      const now = this.streamUrl;
+      // When it ends, viewers still have the last seconds to watch.
+      if (!now || now === url) return;
+      url = now;
+      stop();
+      stop = attachHls(el, now);
+    };
+    this.audio.add(el);
+    const off = this.on("changed", update);
+    update();
+    return () => {
+      off();
+      stop();
+      this.audio.remove(el);
+    };
+  }
+
+  /** Change how you watch. Throws if you can publish, or if there is no more room for `webrtc`. */
+  async setDelivery(delivery: Delivery): Promise<void> {
+    const { session } = this;
+    await this.signal.request({ type: "setDelivery", delivery });
+    // The server's offer brings the direct connection.
+    if (session === this.session && delivery === "hls") this.watchStream();
   }
 
   /** `to` is an identity, for a private message. */
@@ -256,7 +326,11 @@ export class Room extends Emitter<RoomEvents> {
       if (this.signal === signal && session === this.session) this.lost(reason, message);
     };
     this.signal = signal;
-    await signal.open(this.server, token, this.options.adaptiveStream ? "audio" : "all", resume);
+    await signal.open(this.server, token, {
+      autoSubscribe: this.options.adaptiveStream ? "audio" : "all",
+      delivery: this._delivery,
+      resume,
+    });
     signal.startPings(DEFAULT_PING);
   }
 
@@ -339,6 +413,8 @@ export class Room extends Emitter<RoomEvents> {
       this.publisher.rebuild().then(() => this.repeatMuted(), () => this.repairPublisher());
     }
     this.syncParticipants(state.participants);
+    if (state.delivery === "hls") this.watchStream();
+    else this.expectConnection();
 
     const again = this._state === "reconnecting";
     this.setState("connected");
@@ -374,6 +450,10 @@ export class Room extends Emitter<RoomEvents> {
     this.settle?.(false);
     clearTimeout(this.demandTimer);
     this.demandTimer = undefined;
+    clearTimeout(this.directTimer);
+    this.directTimer = undefined;
+    this.stuck = false;
+    this.resetDelivery();
     for (const t of this.repairs.values()) clearTimeout(t);
     this.repairs.clear();
     removeEventListener("pagehide", this.onPageHide);
@@ -403,6 +483,43 @@ export class Room extends Emitter<RoomEvents> {
   private onWake = () => {
     if (document.visibilityState === "visible") this.wake?.();
   };
+
+  // --- watching the HLS stream ---
+
+  private resetDelivery(): void {
+    this._delivery = this.options.delivery === "hls" ? "hls" : "webrtc";
+  }
+
+  private setDelivered(delivery: Delivery): void {
+    if (this._delivery === delivery) return;
+    this._delivery = delivery;
+    this.emit("deliveryChanged", delivery);
+    this.changed();
+  }
+
+  private watchStream(): void {
+    this.subscriber.close();
+    this.demands.clear();
+    this.assignMedia();
+    this.setDelivered("hls");
+  }
+
+  /** Notice when the direct connection isn't there after a while. */
+  private expectConnection(): void {
+    if (this.subscriber.connection?.connectionState === "connected") return;
+    this.directTimer ??= setTimeout(() => {
+      this.directTimer = undefined;
+      this.stuck = this.subscriber.connection?.connectionState !== "connected";
+      this.considerStream();
+    }, DIRECT_LIMIT);
+  }
+
+  private considerStream(): void {
+    const possible = this.options.delivery === "auto" && this.streamUrl !== undefined;
+    if (!this.stuck || !possible || this._delivery === "hls" || this._state !== "connected") return;
+    if (this._me?.permissions.canPublish) return;
+    this.setDelivery("hls").catch(() => {});
+  }
 
   // --- repairing media ---
 
@@ -463,6 +580,11 @@ export class Room extends Emitter<RoomEvents> {
         this.publisher.onAnswer(m);
         break;
       case "subscriberOffer":
+        if (this._delivery === "hls") {
+          this.setDelivered("webrtc");
+          this.queueDemands();
+          this.expectConnection();
+        }
         void this.subscriber.onOffer(m);
         break;
       case "slots":
@@ -555,6 +677,7 @@ export class Room extends Emitter<RoomEvents> {
       case "roomUpdated":
         this._info = m.room;
         this.emit("roomUpdated", m.room);
+        this.considerStream();
         break;
       case "waitingRoom":
         this.waiting = m.waiting;

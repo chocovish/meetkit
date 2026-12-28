@@ -27,8 +27,11 @@ async fn two_people_see_and_hear_each_other_over_udp() {
     let s = server().await;
     let a = s.join("r", "ann", vec![camera(Colour::RED), mic()]).await;
     let b = s.join("r", "bob", vec![camera(Colour::BLUE), mic()]).await;
-    assert_eq!(sees(&a, "bob", Colour::BLUE).await, (640, 360));
-    assert_eq!(sees(&b, "ann", Colour::RED).await, (640, 360));
+    // It may start with the smallest size.
+    sees(&a, "bob", Colour::BLUE).await;
+    sees(&b, "ann", Colour::RED).await;
+    waits_for_size(&a, "bob", (640, 360)).await;
+    waits_for_size(&b, "ann", (640, 360)).await;
     hears(&a, "bob").await;
     hears(&b, "ann").await;
     pause(1_000).await;
@@ -41,7 +44,7 @@ async fn two_people_see_and_hear_each_other_over_udp() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tcp_works_when_udp_does_not() {
     let s = server().await;
-    let options = |publish| Options { publish, decode: true, tcp: Some(s.tcp) };
+    let options = |publish| Options { publish, decode: true, tcp: Some(s.tcp), ..Default::default() };
     let join = |publish| Join { options: options(publish), ..Default::default() };
     let a = s.join_as("r", "ann", join(vec![camera(Colour::GREEN), mic()])).await.unwrap();
     let b = s.join("r", "bob", vec![camera(Colour::YELLOW), mic()]).await;

@@ -31,7 +31,12 @@ pub enum ClientMessage {
         #[serde(default)]
         #[ts(as = "Option<AutoSubscribe>")]
         auto_subscribe: AutoSubscribe,
+        #[serde(default)]
+        #[ts(as = "Option<Delivery>")]
+        delivery: Delivery,
     },
+    /// Change how you watch. Only for those who can't publish.
+    SetDelivery { delivery: Delivery },
     /// New SDP offer for the publishing connection. `tracks` lists what this offer adds.
     Publish {
         sdp: String,
@@ -99,6 +104,18 @@ pub enum AutoSubscribe {
     All,
     Audio,
     None,
+}
+
+/// How a viewer gets sound and pictures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    /// Directly, well under a second behind.
+    #[default]
+    Webrtc,
+    /// As the stream at `RoomInfo.hlsUrl`, some seconds behind. Works on any network and with any
+    /// number of viewers.
+    Hls,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -348,6 +365,9 @@ pub struct JoinedState {
     pub resume_token: String,
     /// True when the media connections survived and need no rebuild.
     pub resumed: bool,
+    /// `hls` when you asked for it, or when the room has no more places for direct viewers. A
+    /// `subscriberOffer` later on means it is `webrtc` again.
+    pub delivery: Delivery,
     pub ice_servers: Vec<IceServer>,
     pub codecs: Vec<VideoCodec>,
     /// Seconds between client pings.
@@ -481,7 +501,7 @@ mod tests {
             Permissions, ConnectionQuality, ParticipantInfo, RoomConfig, AutoRecord, RoomInfo,
             Grants, Claims, Layout, PresenterPosition, CustomTile, TileContent, Fit,
             RecordingMode, StorageTarget, RecordingOptions, RecordingStatus, RecordingInfo,
-            RecordingFile, WebhookEvent, WebhookKind, ClientEnvelope, ClientMessage, AutoSubscribe,
+            RecordingFile, WebhookEvent, WebhookKind, ClientEnvelope, ClientMessage, AutoSubscribe, Delivery,
             PeerTarget, PublishTrack, TrackDemand, ModerationAction, ChatMessage, Question, Poll,
             Speaker, SlotMapping, IceServer, WaitingParticipant, DisconnectReason, JoinedState,
             ServerMessage, PublishedTrack,

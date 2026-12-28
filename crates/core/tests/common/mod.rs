@@ -48,6 +48,7 @@ pub async fn server_with(change: impl FnOnce(&mut NodeConfig)) -> Server {
 pub struct Join {
     pub grants: Grants,
     pub resume: Option<String>,
+    pub delivery: Delivery,
     pub options: Options,
 }
 
@@ -71,7 +72,7 @@ impl Server {
             ..Default::default()
         };
         let (signal, mut from_node) = mpsc::channel(1_000);
-        let how = JoinOptions { resume: j.resume, ..Default::default() };
+        let how = JoinOptions { resume: j.resume, delivery: j.delivery, ..Default::default() };
         let session = self.node.join(room, claims, how, signal).await?;
         let (tx, mut to_node) = mpsc::unbounded_channel();
         let (texts, rx) = mpsc::channel(1_000);

@@ -83,7 +83,7 @@ async fn join(
     let Ok(Some(text)) = first.await else { return Ok(None) };
     let envelope: ClientEnvelope =
         serde_json::from_str(&text).map_err(|_| DisconnectReason::UnsupportedProtocol)?;
-    let ClientMessage::Join { token, protocol, resume, auto_subscribe } = envelope.message else {
+    let ClientMessage::Join { token, protocol, resume, auto_subscribe, delivery } = envelope.message else {
         return Err(DisconnectReason::UnsupportedProtocol);
     };
     if protocol != PROTOCOL_VERSION {
@@ -103,7 +103,7 @@ async fn join(
     if app.stopping.load(Relaxed) {
         return Err(DisconnectReason::ServerShutdown);
     }
-    let options = JoinOptions { resume, resume_only, auto_subscribe };
+    let options = JoinOptions { resume, resume_only, auto_subscribe, delivery };
     app.node.join(&room, claims, options, signal).await.map(Some)
 }
 

@@ -88,6 +88,8 @@ pub struct Output {
 pub struct Sinks {
     pub file: Option<Writer>,
     pub hls: Option<Arc<Hls>>,
+    /// Called once the stream can be played.
+    pub on_stream: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Output {
@@ -312,6 +314,9 @@ impl Worker {
         }
         if let Some(hls) = &self.sinks.hls {
             hls.push(data, length as f64 / VIDEO_SCALE as f64);
+            if let Some(tell) = self.sinks.on_stream.take() {
+                tell();
+            }
         }
         Ok(())
     }

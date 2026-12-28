@@ -15,6 +15,7 @@ export {
   type TokenSource,
 } from "./room.js";
 export type { Transport } from "./sdp.js";
+export { attachHls } from "./stream.js";
 export {
   createCameraTrack,
   createMicrophoneTrack,

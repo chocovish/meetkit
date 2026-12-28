@@ -72,6 +72,7 @@ pub struct JoinOptions {
     /// expired since the meeting began.
     pub resume_only: bool,
     pub auto_subscribe: AutoSubscribe,
+    pub delivery: Delivery,
 }
 
 /// Something to write to a participant's WebSocket.
@@ -164,6 +165,9 @@ impl Node {
         }
         if let Some(hls) = &config.hls {
             RecordingOptions { hls: true, ..hls.clone() }.validate().map_err(NodeError::Rejected)?;
+        }
+        if config.hls_after > 0 && config.hls.is_none() {
+            return Err(NodeError::Rejected("hlsAfter needs hls".into()));
         }
         if config.codecs.is_empty() {
             return Err(NodeError::Rejected("codecs must not be empty".into()));

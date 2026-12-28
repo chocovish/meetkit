@@ -206,6 +206,7 @@ impl RecorderService {
             options,
             file,
             hls: hls.clone(),
+            hls_base: self.config.hls_base.clone(),
             fonts: self.fonts.clone(),
             asset_dir: self.config.asset_dir.clone(),
             encoder_threads: self.config.encoder_threads,
@@ -270,9 +271,7 @@ impl Recorder for RecorderService {
         let hls = options
             .hls
             .then(|| Arc::new(Hls::new(options.effective_video_bitrate() + options.audio_bitrate)));
-        let mut info = new_info(&tap.recording_id, &tap.room, options.mode);
-        info.hls_url =
-            hls.as_ref().map(|_| format!("{}/{}/live.m3u8", self.config.hls_base, info.id));
+        let info = new_info(&tap.recording_id, &tap.room, options.mode);
         let shared =
             Shared { info: Arc::new(Mutex::new(info)), control: Some(tap.control.clone()) };
         self.launch(options, shared, hls, move || Ok(Feed::Live(tap.events)), || {})
@@ -295,6 +294,7 @@ struct Job {
     options: RecordingOptions,
     file: Option<(storage::Storage, String)>,
     hls: Option<Arc<Hls>>,
+    hls_base: String,
     fonts: Arc<Fonts>,
     asset_dir: Option<PathBuf>,
     encoder_threads: u16,
@@ -339,7 +339,12 @@ impl Job {
         let logo = self.logo()?;
         let aac = audio::AacEncoder::new(self.options.audio_bitrate)?;
         let file = self.writer(mp4::reserved_head(), shared)?;
-        let sinks = encode::Sinks { file, hls: self.hls.clone() };
+        let (shared, base) = (shared.clone(), self.hls_base.clone());
+        let on_stream = move || {
+            shared.update(|i| i.hls_url = Some(format!("{base}/{}/live.m3u8", i.id)));
+        };
+        let sinks =
+            encode::Sinks { file, hls: self.hls.clone(), on_stream: Some(Box::new(on_stream)) };
         let output = encode::Output::start(&self.options, &aac, sinks, self.encoder_threads)?;
         Ok((logo, aac, output))
     }

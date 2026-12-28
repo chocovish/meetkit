@@ -15,13 +15,14 @@ import "./style.css";
 const query = new URLSearchParams(location.search);
 const server = query.get("server") ?? import.meta.env.VITE_MEETKIT_URL ?? "http://localhost:7880";
 
-async function fetchToken(room: string, name: string, role: string): Promise<string> {
+async function fetchToken(kind: string, room: string, name: string, role: string): Promise<string> {
   const identity = query.get("identity") ?? "";
-  const response = await fetch(`/api/token?${new URLSearchParams({ room, name, role, identity })}`);
+  const response = await fetch(`/api/token?${new URLSearchParams({ kind, room, name, role, identity })}`);
   return ((await response.json()) as { token: string }).token;
 }
 
 interface AppProps {
+  kind?: "meeting" | "webinar";
   roles: string[];
   /** Turn on the camera and microphone on joining. */
   publishes: (role: string) => boolean;
@@ -29,7 +30,7 @@ interface AppProps {
 }
 
 /** The join form, then the room. `?name=…&room=…&role=…` skips the form. */
-export function start({ roles, publishes, children }: AppProps) {
+export function start({ kind = "meeting", roles, publishes, children }: AppProps) {
   function App() {
     const preset = query.get("name");
     const [who, setWho] = useState(
@@ -61,8 +62,11 @@ export function start({ roles, publishes, children }: AppProps) {
     return (
       <MeetKitRoom
         server={server}
-        options={{ transport: (query.get("transport") ?? "auto") as Transport }}
-        token={() => fetchToken(who.room, who.name, who.role)}
+        options={{
+          transport: (query.get("transport") ?? "auto") as Transport,
+          delivery: (query.get("delivery") ?? "auto") as "auto" | "hls",
+        }}
+        token={() => fetchToken(kind, who.room, who.name, who.role)}
         camera={media}
         microphone={media}
         onError={(e) => setNotice(e.message)}

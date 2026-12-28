@@ -202,6 +202,10 @@ pub struct RoomConfig {
     /// Publish an HLS stream for viewers who don't need to interact.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hls: Option<RecordingOptions>,
+    /// Attendees beyond this number watch the HLS stream instead of connecting directly. Needs
+    /// `hls`. 0 means no limit.
+    #[ts(as = "Option<u32>")]
+    pub hls_after: u32,
 }
 
 impl Default for RoomConfig {
@@ -221,6 +225,7 @@ impl Default for RoomConfig {
             start_backstage: true,
             auto_record: None,
             hls: None,
+            hls_after: 0,
         }
     }
 }

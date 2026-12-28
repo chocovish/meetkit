@@ -1,4 +1,4 @@
-import { useParticipants, useRoom, useTiles } from "@meetkit/react";
+import { LiveStream, useParticipants, useRoom, useTiles } from "@meetkit/react";
 import { type FormEvent } from "react";
 import { Chat, MediaButtons, start, Tile } from "./common.js";
 
@@ -72,13 +72,15 @@ function Webinar() {
   const room = useRoom();
   const tiles = useTiles();
   const moderator = room.localParticipant?.permissions.canModerate;
-  if (room.state === "connecting") return <p className="notice">Joining…</p>;
-  const { stage, attendeeCount } = room.info!;
+  if (!room.info) return <p className="notice">Joining…</p>;
+  const { stage, attendeeCount } = room.info;
   return (
     <div className="app">
       <main className="stage">
         {stage === "backstage" && !room.localParticipant?.permissions.canPublish
           ? <p className="notice">The webinar hasn't started yet.</p>
+          : room.delivery === "hls"
+          ? <LiveStream className="stream" controls />
           : tiles.map((t) => <Tile key={`${t.participant.identity}/${t.source}`} tile={t} />)}
       </main>
       <aside className="side">
@@ -99,4 +101,4 @@ function Webinar() {
   );
 }
 
-start({ roles: ["attendee", "speaker", "host"], publishes: (r) => r !== "attendee", children: <Webinar /> });
+start({ kind: "webinar", roles: ["attendee", "speaker", "host"], publishes: (r) => r !== "attendee", children: <Webinar /> });

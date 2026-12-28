@@ -175,6 +175,14 @@ export function VideoTrack({ track, ...rest }: VideoTrackProps) {
   return <video ref={ref} autoPlay playsInline muted {...rest} />;
 }
 
+/** A plain `<video>` with the room's HLS stream. Show it while `room.delivery` is `hls`. */
+export function LiveStream(props: VideoHTMLAttributes<HTMLVideoElement>) {
+  const room = useRoomContext();
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => room.attachStream(ref.current!), [room]);
+  return <video ref={ref} playsInline {...props} />;
+}
+
 /** Appears only while the browser blocks sound, and starts it when clicked. */
 export function StartAudioButton({
   children = "Turn on sound",

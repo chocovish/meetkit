@@ -88,7 +88,12 @@ autoRecord?: AutoRecord,
 /**
  * Publish an HLS stream for viewers who don't need to interact.
  */
-hls?: RecordingOptions, };
+hls?: RecordingOptions, 
+/**
+ * Attendees beyond this number watch the HLS stream instead of connecting directly. Needs
+ * `hls`. 0 means no limit.
+ */
+hlsAfter?: number, };
 
 export type AutoRecord = { options: RecordingOptions, 
 /**
@@ -264,7 +269,7 @@ export type ClientEnvelope = { id?: number, } & ({ "type": "join", token: string
 /**
  * From an earlier `joined`, to continue that session after a dropped WebSocket.
  */
-resume?: string, autoSubscribe?: AutoSubscribe, } | { "type": "publish", sdp: string, tracks: Array<PublishTrack>, 
+resume?: string, autoSubscribe?: AutoSubscribe, delivery?: Delivery, } | { "type": "setDelivery", delivery: Delivery, } | { "type": "publish", sdp: string, tracks: Array<PublishTrack>, 
 /**
  * The offer comes from a new connection that replaces the old one and its tracks.
  */
@@ -290,7 +295,7 @@ export type ClientMessage = { "type": "join", token: string, protocol: number,
 /**
  * From an earlier `joined`, to continue that session after a dropped WebSocket.
  */
-resume?: string, autoSubscribe?: AutoSubscribe, } | { "type": "publish", sdp: string, tracks: Array<PublishTrack>, 
+resume?: string, autoSubscribe?: AutoSubscribe, delivery?: Delivery, } | { "type": "setDelivery", delivery: Delivery, } | { "type": "publish", sdp: string, tracks: Array<PublishTrack>, 
 /**
  * The offer comes from a new connection that replaces the old one and its tracks.
  */
@@ -316,6 +321,11 @@ to?: string, } | { "type": "react", emoji: string, } | { "type": "raiseHand", ra
  * Which tracks arrive without asking for each one in `subscriptions`.
  */
 export type AutoSubscribe = "all" | "audio" | "none";
+
+/**
+ * How a viewer gets sound and pictures.
+ */
+export type Delivery = "webrtc" | "hls";
 
 export type PeerTarget = "publisher" | "subscriber";
 
@@ -388,7 +398,12 @@ resumeToken: string,
 /**
  * True when the media connections survived and need no rebuild.
  */
-resumed: boolean, iceServers: Array<IceServer>, codecs: Array<VideoCodec>, 
+resumed: boolean, 
+/**
+ * `hls` when you asked for it, or when the room has no more places for direct viewers. A
+ * `subscriberOffer` later on means it is `webrtc` again.
+ */
+delivery: Delivery, iceServers: Array<IceServer>, codecs: Array<VideoCodec>, 
 /**
  * Seconds between client pings.
  */

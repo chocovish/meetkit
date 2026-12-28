@@ -1,8 +1,14 @@
 import { DisconnectedError, MeetKitError } from "./errors.js";
-import type { AutoSubscribe, ClientMessage, DisconnectReason, ServerMessage } from "./protocol.gen.js";
+import type { AutoSubscribe, ClientMessage, Delivery, DisconnectReason, ServerMessage } from "./protocol.gen.js";
 import { PROTOCOL_VERSION } from "./protocol.gen.js";
 
 export type JoinedMessage = Extract<ServerMessage, { type: "joined" }>;
+
+interface JoinHow {
+  autoSubscribe: AutoSubscribe;
+  delivery: Delivery;
+  resume?: string;
+}
 
 interface Pending {
   resolve: (created: string | undefined) => void;
@@ -39,7 +45,7 @@ export class SignalClient {
   private goodbye?: { reason: DisconnectReason; message?: string };
 
   /** Opens the socket and sends `join`. The answer arrives through `onmessage`. */
-  open(server: string, token: string, autoSubscribe: AutoSubscribe, resume?: string): Promise<void> {
+  open(server: string, token: string, how: JoinHow): Promise<void> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(signalUrl(server));
       this.ws = ws;
@@ -49,7 +55,7 @@ export class SignalClient {
       }, OPEN_TIMEOUT);
       ws.onopen = () => {
         clearTimeout(timer);
-        this.send({ type: "join", token, protocol: PROTOCOL_VERSION, autoSubscribe, resume });
+        this.send({ type: "join", token, protocol: PROTOCOL_VERSION, ...how });
         resolve();
       };
       ws.onmessage = (e) => this.receive(JSON.parse(e.data as string) as ServerMessage);

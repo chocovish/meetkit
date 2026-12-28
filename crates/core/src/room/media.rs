@@ -267,7 +267,8 @@ pub(super) struct MediaState {
 
 /// What a viewer wants of a track: `None` when not subscribed, a zero size when off screen.
 fn demand_of(v: &Participant, t: &Track) -> Option<(u32, u32)> {
-    if !v.permissions.can_subscribe || !v.sees.contains(&t.owner) {
+    let direct = v.permissions.can_subscribe && v.delivery == Delivery::Webrtc;
+    if !direct || !v.sees.contains(&t.owner) {
         return None;
     }
     if let Some(d) = v.demands.get(&t.key) {
@@ -477,7 +478,10 @@ impl Room {
         self.release_slots(key);
         let p = self.participants.get_mut(&key).expect("checked by caller");
         let old = p.subscriber.take();
-        if !p.permissions.can_subscribe {
+        if !p.permissions.can_subscribe || p.delivery == Delivery::Hls {
+            if let Some(old) = old {
+                self.close_peer(ctx, old.peer);
+            }
             return;
         }
         let peer =

@@ -71,6 +71,7 @@ async fn resume_with(
         protocol: PROTOCOL_VERSION,
         resume,
         auto_subscribe: AutoSubscribe::All,
+        delivery: Default::default(),
     });
     bot
 }

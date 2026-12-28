@@ -49,6 +49,7 @@ pub enum Command {
     Layout(Layout),
 }
 
+#[derive(Clone)]
 pub struct Shared {
     pub info: Arc<Mutex<RecordingInfo>>,
     /// `None` when rendering a raw recording.
@@ -209,7 +210,7 @@ impl Session {
 
     /// Runs until stopped. Returns once the encoder has everything.
     pub fn run(mut self, output: Output) {
-        let result = self.record(&output);
+        let result = self.record(&output).and_then(|()| self.last_sound(&output));
         self.shared.update(|i| i.status = RecordingStatus::Ending);
         let result = match result {
             // Even after a failure, whatever got encoded is worth keeping.
@@ -529,7 +530,19 @@ impl Session {
     }
 
     fn sound(&mut self, output: &Output) -> Result<(), String> {
-        let until = self.time.sample_at(self.time.picture_time(self.next + 1));
+        self.sound_until(self.time.sample_at(self.time.picture_time(self.next + 1)), output)
+    }
+
+    /// The encoder always holds some sound back, so push the end of the recording out of it.
+    fn last_sound(&mut self, output: &Output) -> Result<(), String> {
+        if self.next == 0 {
+            return Ok(());
+        }
+        let end = self.next as i64 * RATE as i64 / self.time.fps as i64;
+        self.sound_until(end + self.aac.delay as i64 + AAC_FRAME as i64 - 1, output)
+    }
+
+    fn sound_until(&mut self, until: i64, output: &Output) -> Result<(), String> {
         let time = self.time;
         let mut pcm = [0i16; AAC_FRAME * 2];
         while self.samples + AAC_FRAME as i64 <= until {

@@ -86,6 +86,7 @@ struct Participant {
     /// Participants this one has been told about.
     sees: FxHashSet<u32>,
     auto_subscribe: AutoSubscribe,
+    delivery: Delivery,
     demands: FxHashMap<u32, Demand>,
     subscriber: Option<Subscriber>,
     publisher: Option<u64>,
@@ -99,6 +100,7 @@ struct Waiting {
     connection: u32,
     claims: Claims,
     auto_subscribe: AutoSubscribe,
+    delivery: Delivery,
     signal: mpsc::Sender<SignalOut>,
     since: u64,
 }
@@ -397,7 +399,7 @@ impl Room {
 
     fn on_join(&mut self, ctx: &mut Ctx, j: JoinRequest) {
         let JoinRequest { mut claims, options, signal, reply } = j;
-        let auto_subscribe = options.auto_subscribe;
+        let JoinOptions { auto_subscribe, delivery, .. } = options;
         let refuse = |reply: Reply<_>, r| {
             let _ = reply.send(Err(r));
         };
@@ -445,7 +447,7 @@ impl Room {
         let key = self.next_key;
         self.next_key += 1;
         let _ = reply.send(Ok((key, 1)));
-        let entry = Waiting { key, connection: 1, claims, auto_subscribe, signal, since: now_ms() };
+        let entry = Waiting { key, connection: 1, claims, auto_subscribe, delivery, signal, since: now_ms() };
 
         if self.config.waiting_room && !moderator && !entry.claims.grants.skip_waiting_room {
             self.waiting.retain(|w| {
@@ -494,6 +496,14 @@ impl Room {
             self.leave(ctx, old, DisconnectReason::DuplicateIdentity, None);
         }
         let role = grants.role.unwrap_or(Role::default_for(self.config.kind));
+        let permissions = permissions_for(role, &grants);
+        let delivery = match w.delivery {
+            _ if permissions.can_publish => Delivery::Webrtc,
+            Delivery::Webrtc if role == Role::Attendee && self.is_full_for_direct_viewers() => {
+                Delivery::Hls
+            }
+            wanted => wanted,
+        };
         let key = w.key;
         let p = Participant {
             key,
@@ -502,7 +512,7 @@ impl Room {
             metadata,
             attributes,
             role,
-            permissions: permissions_for(role, &grants),
+            permissions,
             grants,
             joined_at: now_ms(),
             hand_raised_at: None,
@@ -513,6 +523,7 @@ impl Room {
             limit: RateLimit::new(40.0, 10.0),
             sees: Default::default(),
             auto_subscribe: w.auto_subscribe,
+            delivery,
             demands: Default::default(),
             subscriber: None,
             publisher: None,
@@ -539,7 +550,9 @@ impl Room {
             .send(&ServerMessage::Joined(Box::new(state)));
 
         self.sync_visibility_of(key);
-        self.start_subscriber(ctx, key);
+        if delivery == Delivery::Webrtc {
+            self.start_subscriber(ctx, key);
+        }
 
         let p = &self.participants[&key];
         if !p.grants.hidden {
@@ -548,6 +561,37 @@ impl Room {
             self.emit(WebhookKind::ParticipantJoined, Some(info), None, None);
         }
         self.start_automatic_recordings();
+    }
+
+    /// Whether more attendees should watch the HLS stream.
+    fn is_full_for_direct_viewers(&self) -> bool {
+        let limit = self.config.hls_after as usize;
+        let direct = |p: &&Participant| {
+            p.role == Role::Attendee && p.delivery == Delivery::Webrtc && !p.grants.hidden
+        };
+        limit > 0
+            && self.shared.recorder.is_some()
+            && self.participants.values().filter(direct).count() >= limit
+    }
+
+    fn set_delivery(&mut self, ctx: &mut Ctx, key: u32, delivery: Delivery) -> Result<(), String> {
+        let p = &self.participants[&key];
+        if p.delivery == delivery {
+            return Ok(());
+        }
+        if delivery == Delivery::Hls && p.permissions.can_publish {
+            return Err("speakers can't watch over HLS".into());
+        }
+        if delivery == Delivery::Webrtc
+            && p.role == Role::Attendee
+            && self.is_full_for_direct_viewers()
+        {
+            return Err("there is no room for more direct viewers".into());
+        }
+        self.participants.get_mut(&key).expect("checked by caller").delivery = delivery;
+        // For HLS this only closes the old connection.
+        self.start_subscriber(ctx, key);
+        Ok(())
     }
 
     fn joined_state(&self, key: u32, resumed: bool) -> JoinedState {
@@ -566,6 +610,7 @@ impl Room {
             participants,
             resume_token: p.resume_token.clone(),
             resumed,
+            delivery: p.delivery,
             ice_servers: (self.shared.ice_servers)(&p.identity),
             codecs: self.config.codecs.clone(),
             ping_interval: PING_INTERVAL,
@@ -663,6 +708,7 @@ impl Room {
             }
             ClientMessage::Answer { offer_id, sdp } => self.on_answer(ctx, key, offer_id, &sdp)?,
             ClientMessage::RestartIce { fresh } => self.restart_subscriber(ctx, key, fresh),
+            ClientMessage::SetDelivery { delivery } => self.set_delivery(ctx, key, delivery)?,
             ClientMessage::Candidate { target, candidate } => {
                 self.on_candidate(ctx, key, target, &candidate)
             }
@@ -1092,14 +1138,14 @@ impl Room {
                 if role.is_stage() {
                     p.hand_raised_at = None;
                 }
-                self.permissions_changed(key);
+                self.permissions_changed(ctx, key);
             }
             A::SetPermissions { identity, can_publish_sources } => {
                 let key = find(self, &identity)?;
                 let p = self.participants.get_mut(&key).expect("found");
                 p.grants.can_publish = Some(!can_publish_sources.is_empty());
                 p.grants.can_publish_sources = Some(can_publish_sources);
-                self.permissions_changed(key);
+                self.permissions_changed(ctx, key);
             }
             A::Admit { identity } => {
                 let w = self.take_waiting(&identity)?;
@@ -1226,7 +1272,7 @@ impl Room {
         self.media.refresh.extend(self.participants.keys());
     }
 
-    fn permissions_changed(&mut self, key: u32) {
+    fn permissions_changed(&mut self, ctx: &mut Ctx, key: u32) {
         let p = self.participants.get_mut(&key).expect("present");
         p.permissions = permissions_for(p.role, &p.grants);
         let allowed = p.permissions.can_publish_sources.clone();
@@ -1244,6 +1290,12 @@ impl Room {
         self.sync_visibility_of(key);
         self.sync_visibility_for(key);
         self.count_changed = true;
+        // Nobody can talk with others while being seconds behind.
+        let p = self.participants.get_mut(&key).expect("present");
+        if p.delivery == Delivery::Hls && p.permissions.can_publish {
+            p.delivery = Delivery::Webrtc;
+            self.start_subscriber(ctx, key);
+        }
         if moderator {
             let waiting = self.waiting_list();
             self.participants

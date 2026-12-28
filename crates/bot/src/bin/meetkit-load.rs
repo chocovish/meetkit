@@ -67,6 +67,7 @@ async fn join(a: &Args, identity: String, options: Options) -> Result<Bot> {
         protocol: PROTOCOL_VERSION,
         resume: None,
         auto_subscribe: AutoSubscribe::All,
+        delivery: Default::default(),
     });
     bot.wait("joining", |s| s.joined.as_ref().map(|_| ())).await?;
     Ok(bot)

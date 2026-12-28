@@ -340,7 +340,7 @@ async fn pausing_layout_changes_and_people_coming_and_going() {
     film.expect(film.len() - 1, &[(0.25, 0.5, Colour::RED), (0.75, 0.5, Colour::BLUE)]);
     let p = probe(&path);
     let ends = [0, 1].map(|i| number(&p["streams"][i]["duration"]));
-    assert!((ends[0] - ends[1]).abs() < 0.06, "{ends:?}");
+    assert!((ends[0] - ends[1]).abs() < 0.025, "{ends:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -437,7 +437,8 @@ async fn source_mode_copies_the_original_video() {
     let known: Vec<_> = layers[0].frames.iter().flat_map(|f| slices(f)).collect();
     let copied = slices(&bits);
     assert!(copied.len() > 60);
-    assert!(copied.iter().all(|c| known.contains(c)));
+    let other: Vec<_> = (0..copied.len()).filter(|i| !known.contains(&copied[*i])).collect();
+    assert!(other.is_empty(), "{other:?} of {} were encoded again", copied.len());
 
     // Players scale the avatar and the camera to one size. So does FFmpeg here.
     let film = Film::sized(&path, 640, 360);
@@ -502,4 +503,45 @@ async fn a_raw_recording_can_be_rendered_in_any_way() {
     // Not even around the pause is there a picture without him.
     (0..film.len()).for_each(|n| film.expect(n, &[(0.5, 0.5, Colour::RED)]));
     check_sync(&dir.join("ann.mp4"), &Film::open(&dir.join("ann.mp4")), 0.5, 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn viewers_can_watch_the_stream_instead_of_connecting() {
+    let server = recording_server(&folder("delivery")).await;
+    let hls = RecordingOptions { file: false, ..small(Layout::Grid) };
+    let config = RoomConfig {
+        kind: RoomKind::Webinar,
+        start_backstage: false,
+        hls: Some(hls),
+        hls_after: 1,
+        ..Default::default()
+    };
+    server.node.create_room("w", config).await.unwrap();
+    let ann = server.join_role("w", "ann", Role::Host, vec![camera(Colour::BLUE)]).await;
+    let bob = server.join_role("w", "bob", Role::Attendee, vec![]).await;
+    sees(&bob, "ann", Colour::BLUE).await;
+    let eve = server.join_role("w", "eve", Role::Attendee, vec![]).await;
+    let how = |b: &Bot| b.state(|s| s.joined.as_ref().map(|j| j.delivery));
+    eve.wait("a place", |s| s.joined.clone()).await.unwrap();
+    assert_eq!((how(&bob), how(&eve)), (Some(Delivery::Webrtc), Some(Delivery::Hls)));
+    let ask = |b: &Bot, delivery| b.send(ClientMessage::SetDelivery { delivery });
+
+    // Full, until bob makes room.
+    ask(&eve, Delivery::Webrtc);
+    pause(1_000).await;
+    assert!(eve.state(|s| s.from("ann", TrackSource::Camera).is_none_or(|t| t.picture.is_none())));
+    ask(&bob, Delivery::Hls);
+    pause(200).await;
+    ask(&eve, Delivery::Webrtc);
+    sees(&eve, "ann", Colour::BLUE).await;
+
+    // Coming on stage brings bob back, whatever the limit says.
+    let role = ModerationAction::SetRole { identity: "bob".into(), role: Role::Speaker };
+    let frames = bob.state(|s| s.from("ann", TrackSource::Camera).map(|t| t.frames));
+    ann.send(ClientMessage::Moderate { action: role });
+    bob.wait("the host again", |s| {
+        (s.from("ann", TrackSource::Camera).map(|t| t.frames) > frames).then_some(())
+    })
+    .await
+    .unwrap();
 }

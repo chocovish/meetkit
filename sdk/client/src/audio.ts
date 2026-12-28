@@ -12,6 +12,8 @@ export class AudioOutput {
   deviceId = "";
 
   private players = new Map<string, HTMLAudioElement>();
+  /** Videos with sound of their own. */
+  private streams = new Map<HTMLMediaElement, () => void>();
 
   update(
     slots: Iterable<{ slot: SlotMapping; receiver: RTCRtpReceiver }>,
@@ -39,16 +41,37 @@ export class AudioOutput {
     }
   }
 
+  /** Look after the sound of a video that isn't one of the slots. */
+  add(el: HTMLMediaElement): void {
+    const play = async () => {
+      await this.play(el);
+      if (!this.blocked) return;
+      // Pictures may play without a click if there is no sound.
+      el.muted = true;
+      await this.play(el);
+    };
+    const onready = () => void play();
+    el.addEventListener("loadedmetadata", onready);
+    this.streams.set(el, () => el.removeEventListener("loadedmetadata", onready));
+    if (this.deviceId) void this.route(el);
+  }
+
+  remove(el: HTMLMediaElement): void {
+    this.streams.get(el)?.();
+    this.streams.delete(el);
+  }
+
   /** Call from a click if `blocked` is true. */
   async start(): Promise<void> {
     this.setBlocked(false);
-    await Promise.all([...this.players.values()].map((el) => this.play(el)));
+    for (const el of this.streams.keys()) el.muted = false;
+    await Promise.all(this.all().map((el) => this.play(el)));
   }
 
   /** Not available in Safari on iOS, where the system decides. */
   async setDevice(deviceId: string): Promise<void> {
     this.deviceId = deviceId;
-    await Promise.all([...this.players.values()].map((el) => this.route(el)));
+    await Promise.all(this.all().map((el) => this.route(el)));
   }
 
   stop(): void {
@@ -56,11 +79,15 @@ export class AudioOutput {
     this.players.clear();
   }
 
-  private async route(el: HTMLAudioElement): Promise<void> {
+  private all(): HTMLMediaElement[] {
+    return [...this.players.values(), ...this.streams.keys()];
+  }
+
+  private async route(el: HTMLMediaElement): Promise<void> {
     await el.setSinkId?.(this.deviceId);
   }
 
-  private async play(el: HTMLAudioElement): Promise<void> {
+  private async play(el: HTMLMediaElement): Promise<void> {
     try {
       await el.play();
     } catch (e) {

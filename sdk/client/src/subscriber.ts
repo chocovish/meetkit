@@ -7,6 +7,7 @@ type Offer = Extract<ServerMessage, { type: "subscriberOffer" }>;
 /** The connection that carries everyone else's media to you. */
 export class Subscriber {
   onfailed: () => void = () => {};
+  onconnected: () => void = () => {};
   /** Slots were reassigned, or a slot's media became available. */
   onslots: () => void = () => {};
 
@@ -25,7 +26,11 @@ export class Subscriber {
   }
 
   onOffer(offer: Offer): Promise<void> {
-    this.busy = this.busy.then(() => this.accept(offer)).catch((e) => {
+    let pc: RTCPeerConnection | undefined;
+    const accept = () => this.accept(offer, () => (pc = this.pc));
+    this.busy = this.busy.then(accept).catch((e) => {
+      // Closed while we were busy.
+      if (this.pc !== pc) return;
       console.error("[meetkit] could not set up receiving", e);
       this.onfailed();
     });
@@ -52,12 +57,14 @@ export class Subscriber {
     this.slots = [];
   }
 
-  private async accept(offer: Offer): Promise<void> {
+  private async accept(offer: Offer, started: () => void): Promise<void> {
     if (offer.fresh || !this.pc) {
       this.pc?.close();
       const pc = (this.pc = new RTCPeerConnection(this.config()));
       pc.onconnectionstatechange = () => {
-        if (this.pc === pc && pc.connectionState === "failed") this.onfailed();
+        if (this.pc !== pc) return;
+        if (pc.connectionState === "failed") this.onfailed();
+        if (pc.connectionState === "connected") this.onconnected();
       };
       pc.onicecandidate = (e) => {
         if (e.candidate?.candidate) {
@@ -67,6 +74,7 @@ export class Subscriber {
       };
     }
     const pc = this.pc;
+    started();
     await pc.setRemoteDescription({ type: "offer", sdp: limitTransport(offer.sdp, this.transport) });
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
