@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use meetkit_bot::media::{Clip, Colour, Tone};
 use meetkit_bot::{Bot, Options, Publish, Signal};
-use meetkit_core::{NetConfig, Node, NodeConfig, SignalOut};
+use meetkit_core::{JoinOptions, NetConfig, Node, NodeConfig, SignalOut};
 use meetkit_protocol::*;
 use tokio::sync::mpsc;
 
@@ -66,8 +66,8 @@ impl Server {
             ..Default::default()
         };
         let (signal, mut from_node) = mpsc::channel(1_000);
-        let session =
-            self.node.join(room, claims, j.resume, AutoSubscribe::All, signal).await?;
+        let how = JoinOptions { resume: j.resume, ..Default::default() };
+        let session = self.node.join(room, claims, how, signal).await?;
         let (tx, mut to_node) = mpsc::unbounded_channel();
         let (texts, rx) = mpsc::channel(1_000);
         tokio::spawn(async move {

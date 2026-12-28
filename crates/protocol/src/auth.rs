@@ -76,7 +76,7 @@ pub struct Claims {
     #[ts(type = "number")]
     pub exp: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(type = "number")]
+    #[ts(optional, type = "number")]
     pub nbf: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,

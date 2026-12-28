@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket};
-use meetkit_core::SignalOut;
+use meetkit_core::{JoinOptions, SignalOut};
 use meetkit_protocol::*;
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -89,8 +89,13 @@ async fn join(
     if protocol != PROTOCOL_VERSION {
         return Err(DisconnectReason::UnsupportedProtocol);
     }
-    let claims = verify_token(&token, now_secs(), |k| app.config.keys.secret(k))
-        .map_err(|_| DisconnectReason::InvalidToken)?;
+    let verify = |now| verify_token(&token, now, |k| app.config.keys.secret(k));
+    // Someone whose token ran out during a long meeting can still resume that session.
+    let (claims, resume_only) = match verify(now_secs()) {
+        Err(TokenError::Expired) if resume.is_some() => (verify(0), true),
+        other => (other, false),
+    };
+    let claims = claims.map_err(|_| DisconnectReason::InvalidToken)?;
     let room = match &claims.grants.room {
         Some(r) if claims.grants.room_join && claims.sha256.is_none() => r.clone(),
         _ => return Err(DisconnectReason::InvalidToken),
@@ -98,7 +103,8 @@ async fn join(
     if app.stopping.load(Relaxed) {
         return Err(DisconnectReason::ServerShutdown);
     }
-    app.node.join(&room, claims, resume, auto_subscribe, signal).await.map(Some)
+    let options = JoinOptions { resume, resume_only, auto_subscribe };
+    app.node.join(&room, claims, options, signal).await.map(Some)
 }
 
 pub fn now_secs() -> u64 {

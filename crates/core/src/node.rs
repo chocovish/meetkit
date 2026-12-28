@@ -63,6 +63,17 @@ pub enum NodeError {
     Closed,
 }
 
+/// How someone joins.
+#[derive(Debug, Clone, Default)]
+pub struct JoinOptions {
+    /// Token from an earlier `joined` message, to take over that session.
+    pub resume: Option<String>,
+    /// Refuse to start a new session when `resume` doesn't match one. For login tokens that have
+    /// expired since the meeting began.
+    pub resume_only: bool,
+    pub auto_subscribe: AutoSubscribe,
+}
+
 /// Something to write to a participant's WebSocket.
 #[derive(Debug, Clone)]
 pub enum SignalOut {
@@ -205,8 +216,7 @@ impl Node {
         &self,
         room: &str,
         claims: Claims,
-        resume: Option<String>,
-        auto_subscribe: AutoSubscribe,
+        options: JoinOptions,
         signal: mpsc::Sender<SignalOut>,
     ) -> Result<Session, DisconnectReason> {
         // A room may close between the lookup and the join, so try once more with a new one.
@@ -214,7 +224,7 @@ impl Node {
             let found = self.0.rooms.read().get(room).cloned();
             let target = match found {
                 Some(r) => r,
-                None if self.0.config.auto_create => match self.create(room, RoomConfig::default()) {
+                None if self.0.config.auto_create && !options.resume_only => match self.create(room, RoomConfig::default()) {
                     Ok(r) => r,
                     Err(NodeError::RoomExists(_)) => continue,
                     Err(_) => return Err(DisconnectReason::RoomEnded),
@@ -224,8 +234,7 @@ impl Node {
             let (reply, rx) = oneshot::channel();
             target.send(RoomMsg::Join(Box::new(JoinRequest {
                 claims: claims.clone(),
-                resume: resume.clone(),
-                auto_subscribe,
+                options: options.clone(),
                 signal: signal.clone(),
                 reply,
             })));

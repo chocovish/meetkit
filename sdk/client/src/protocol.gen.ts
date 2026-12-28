@@ -143,7 +143,7 @@ iss: string,
 /**
  * Participant identity. Unique within a room.
  */
-sub: string, exp: number, nbf: number, name?: string, metadata?: string, attributes?: { [key in string]?: string }, grants: Grants, 
+sub: string, exp: number, nbf?: number, name?: string, metadata?: string, attributes?: { [key in string]?: string }, grants: Grants, 
 /**
  * Base64 SHA-256 of the body. Only set on webhook signatures.
  */

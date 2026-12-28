@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::net::Packet;
-use crate::node::{IceServers, RoomRef, SignalOut};
+use crate::node::{IceServers, JoinOptions, RoomRef, SignalOut};
 use crate::peer::{Ctx, Peer};
 use crate::social::{RateLimit, Social};
 use crate::tap::{self, Recorder, RoomControl, Tap, TapCommand, TapEvent};
@@ -44,8 +44,7 @@ pub(crate) struct RoomShared {
 
 pub(crate) struct JoinRequest {
     pub claims: Claims,
-    pub resume: Option<String>,
-    pub auto_subscribe: AutoSubscribe,
+    pub options: JoinOptions,
     pub signal: mpsc::Sender<SignalOut>,
     pub reply: oneshot::Sender<Result<(u32, u32), DisconnectReason>>,
 }
@@ -397,7 +396,8 @@ impl Room {
     }
 
     fn on_join(&mut self, ctx: &mut Ctx, j: JoinRequest) {
-        let JoinRequest { mut claims, resume, auto_subscribe, signal, reply } = j;
+        let JoinRequest { mut claims, options, signal, reply } = j;
+        let auto_subscribe = options.auto_subscribe;
         let refuse = |reply: Reply<_>, r| {
             let _ = reply.send(Err(r));
         };
@@ -410,11 +410,14 @@ impl Room {
             return refuse(reply, DisconnectReason::InvalidToken);
         }
 
-        if let Some(token) = resume
+        if let Some(token) = options.resume
             && let Some(&key) = self.by_identity.get(&identity)
             && self.participants[&key].resume_token == token
         {
             return self.resume(key, signal, reply);
+        }
+        if options.resume_only {
+            return refuse(reply, DisconnectReason::InvalidToken);
         }
 
         let role = *claims.grants.role.get_or_insert(if claims.grants.room_admin {

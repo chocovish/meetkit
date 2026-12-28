@@ -482,17 +482,20 @@ mod tests {
             Grants, Claims, Layout, PresenterPosition, CustomTile, TileContent, Fit,
             RecordingMode, StorageTarget, RecordingOptions, RecordingStatus, RecordingInfo,
             RecordingFile, WebhookEvent, WebhookKind, ClientEnvelope, ClientMessage, AutoSubscribe,
-            PeerTarget,            PublishTrack, TrackDemand, ModerationAction, ChatMessage, Question, Poll, Speaker,
-            SlotMapping, IceServer, WaitingParticipant, DisconnectReason, JoinedState,
+            PeerTarget, PublishTrack, TrackDemand, ModerationAction, ChatMessage, Question, Poll,
+            Speaker, SlotMapping, IceServer, WaitingParticipant, DisconnectReason, JoinedState,
             ServerMessage, PublishedTrack,
         );
         out.push_str(&format!(
             "\nexport const PROTOCOL_VERSION = {};\n",
             crate::PROTOCOL_VERSION
         ));
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdk/client/src/protocol.gen.ts");
-        if std::fs::read_to_string(path).ok().as_deref() != Some(&out) {
-            std::fs::write(path, out).unwrap();
+        for sdk in ["client", "server"] {
+            let root = env!("CARGO_MANIFEST_DIR");
+            let path = format!("{root}/../../sdk/{sdk}/src/protocol.gen.ts");
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(&out) {
+                std::fs::write(path, &out).unwrap();
+            }
         }
     }
 }

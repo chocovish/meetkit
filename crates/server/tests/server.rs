@@ -54,12 +54,22 @@ async fn join(s: &Server, room: &str, identity: &str, publish: Vec<Publish>) -> 
 }
 
 async fn join_with(s: &Server, identity: &str, token: String, publish: Vec<Publish>) -> Bot {
+    resume_with(s, identity, token, None, publish).await
+}
+
+async fn resume_with(
+    s: &Server,
+    identity: &str,
+    token: String,
+    resume: Option<String>,
+    publish: Vec<Publish>,
+) -> Bot {
     let signal = Signal::connect(&format!("ws://{}/rtc", s.address)).await.unwrap();
     let bot = Bot::start(identity, signal, Options { publish, decode: true, ..Default::default() });
     bot.send(ClientMessage::Join {
         token,
         protocol: PROTOCOL_VERSION,
-        resume: None,
+        resume,
         auto_subscribe: AutoSubscribe::All,
     });
     bot
@@ -194,6 +204,19 @@ async fn tokens_are_enforced() {
     let expired = Claims { iss: "key".into(), sub: "x".into(), exp: 1, grants: room(true), ..Default::default() };
     assert_eq!(reason(sign_token(&expired, SECRET)).await, DisconnectReason::InvalidToken);
 
+    // An expired token can't start a session, but can resume one.
+    let ann = join(&s, "a", "x", vec![]).await;
+    let secret = ann.wait("joined", |s| s.joined.clone()).await.unwrap().resume_token;
+    ann.stop();
+    let old = sign_token(&expired, SECRET);
+    let back = resume_with(&s, "x", old.clone(), Some(secret), vec![]).await;
+    assert!(back.wait("joined", |s| s.joined.clone()).await.unwrap().resumed);
+    let guess = resume_with(&s, "x", old, Some("RT_guess".into()), vec![]).await;
+    let why = guess.wait("a refusal", |s| s.disconnected).await.unwrap();
+    assert_eq!(why, DisconnectReason::InvalidToken);
+    back.send(ClientMessage::Leave);
+    back.wait("goodbye", |s| s.disconnected).await.unwrap();
+
     // An ordinary participant's token can't use the API.
     let api = Api { base: base.clone(), token: token("x", room(true)) };
     assert_eq!(api.call("GET", "/v1/rooms", None).await.0, 403);
@@ -202,7 +225,7 @@ async fn tokens_are_enforced() {
     let own = Grants { room: Some("a".into()), room_admin: true, ..Default::default() };
     let api = Api { base: base.clone(), token: token("x", own) };
     assert_eq!(api.call("GET", "/v1/rooms/b", None).await.0, 403);
-    assert_eq!(api.call("GET", "/v1/rooms/a", None).await.0, 404);
+    assert_eq!(api.call("GET", "/v1/rooms/a", None).await.0, 200);
     let record = json!({ "type": "startRecording", "options": {} });
     assert_eq!(api.call("POST", "/v1/rooms/a/actions", Some(record)).await.0, 403);
     let api = Api { base: base.clone(), token: String::new() };
@@ -210,7 +233,7 @@ async fn tokens_are_enforced() {
 
     let get = |t: &str| reqwest::Client::new().get(format!("{base}/metrics")).bearer_auth(t).send();
     assert_eq!(get("wrong").await.unwrap().status(), 401);
-    assert!(get("m").await.unwrap().text().await.unwrap().contains("meetkit_rooms 0"));
+    assert!(get("m").await.unwrap().text().await.unwrap().contains("meetkit_rooms 1"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
