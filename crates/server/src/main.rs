@@ -14,6 +14,7 @@ const HELP: &str = r#"MeetKit server. Settings come from environment variables; 
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    meetkit_recorder::return_freed_memory();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dev = args.iter().any(|a| a == "--dev");
     let render = args.first().is_some_and(|a| a == "render") && matches!(args.len(), 3 | 4);

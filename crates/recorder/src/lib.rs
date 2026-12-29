@@ -8,6 +8,7 @@ mod canvas;
 mod encode;
 mod hls;
 mod layout;
+mod memory;
 mod mp4;
 mod raw;
 mod scene;
@@ -32,6 +33,7 @@ use parking_lot::Mutex;
 use tokio::runtime::Handle;
 
 pub use hls::Hls;
+pub use memory::return_freed_memory;
 use raw::Feed;
 use session::{Command, Session, Shared};
 use text::Fonts;
@@ -221,6 +223,7 @@ impl RecorderService {
             runtime.spawn(async move {
                 tokio::time::sleep(HLS_LINGER).await;
                 streams.lock().remove(&key);
+                memory::trim();
             });
         })?;
         running.insert(id.clone(), commands);
