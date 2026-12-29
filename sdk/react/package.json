@@ -10,5 +10,6 @@
   "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
   "files": ["dist"],
   "scripts": { "build": "tsc -p .", "dev": "tsc -p . --watch" },
-  "peerDependencies": { "@meetkit/client": "0.1.0", "react": ">=18" }
+  "peerDependencies": { "@meetkit/client": "0.1.0", "react": ">=18" },
+  "devDependencies": { "@meetkit/client": "0.1.0" }
 }
