@@ -15,41 +15,62 @@ no database, no Redis, and no browser for recording. You build the frontend on t
 
 ## Quick start
 
-You need [Rust](https://rustup.rs) 1.91 or newer, Node 20 or newer, a C++ compiler and
-[CMake](https://cmake.org/download/). On Windows, the C++ build tools for Visual Studio have both, but CMake is only
-found from their "Developer PowerShell".
+### 1. Start the server
 
-Recording needs the OpenH264 library. If your system doesn't have it (`libopenh264-8` on Debian), the first start
-downloads Cisco's build, about 1 MB, to `.cache/meetkit` in your home folder.
+With [Docker](https://docs.docker.com/get-started/get-docker/), the
+[prebuilt image](https://hub.docker.com/r/vishalghosh28/meetkit) has everything in it:
 
 ```sh
-cd meetkit
-cargo run --release -p meetkit-server -- --dev
+docker run --rm --name meetkit -p 7880:7880 -p 7881:7881 -p 7882:7882/udp -e MEETKIT_PUBLIC_IP=127.0.0.1 vishalghosh28/meetkit --dev
 ```
 
-In a second terminal:
+The server is ready when <http://localhost:7880/healthz> says `ok`. Ctrl+C stops it. Recordings are deleted with the
+container, unless you add `-v meetkit-recordings:/recordings`.
+
+`--dev` uses a key that everyone knows: `devkey` with the secret `secret`. For anything others can reach, see
+[deployment](docs/deployment.md).
+
+### 2. Try the example pages
+
+You need Node 20 or newer. In a second terminal:
 
 ```sh
+git clone https://github.com/chocovish/meetkit.git
 cd meetkit
-npm install && npm run build
+npm install
+npm run build
 npm run dev -w meetkit-example-web
 ```
 
 Open <http://localhost:5173> in two windows and join the same room, once as host. `/webinar.html` is the webinar.
 
-`--dev` uses a key that everyone knows. For anything others can reach, see [deployment](docs/deployment.md).
+### Without Docker
+
+To build the server yourself, you need [Rust](https://rustup.rs) 1.91 or newer, a C++ compiler and
+[CMake](https://cmake.org/download/). On Windows, the C++ build tools for Visual Studio have both, but CMake is only
+found from their "Developer PowerShell". Then run this in the cloned folder instead of step 1:
+
+```sh
+cargo run --release -p meetkit-server -- --dev
+```
+
+Recording needs the OpenH264 library. If your system doesn't have it (`libopenh264-8` on Debian), the first start
+downloads Cisco's build, about 1 MB, to `.cache/meetkit` in your home folder.
 
 ## Using it in your project
 
-1. **Run the server** from `deploy/Dockerfile`: [on bunny.net](deploy/bunny/README.md),
-   [on Railway](deploy/railway/README.md) or [anywhere else](docs/deployment.md).
-2. **Your backend signs a token** for each person and says what they may do, with `@meetkit/server` or
+1. **Run the server** from the [prebuilt image](https://hub.docker.com/r/vishalghosh28/meetkit) or
+   `deploy/Dockerfile`: [on bunny.net](deploy/bunny/README.md), [on Railway](deploy/railway/README.md) or
+   [anywhere else](docs/deployment.md).
+2. **Your backend signs a token** for each person and says what they may do, with
+   [`@meetkit/server`](https://www.npmjs.com/package/@meetkit/server) or
    [any language](docs/api.md#tokens).
-3. **Your frontend joins** with `@meetkit/react` or `@meetkit/client`.
+3. **Your frontend joins** with [`@meetkit/react`](https://www.npmjs.com/package/@meetkit/react) or
+   [`@meetkit/client`](https://www.npmjs.com/package/@meetkit/client).
 4. **Webhooks** tell your backend who came, who left and when a recording is ready.
 
-The packages are on npm. To release a new version, raise the version of all three together (`@meetkit/react` names the
-exact `@meetkit/client` it needs), run `npm install && npm run build`, then
+The packages are [on npm](https://www.npmjs.com/org/meetkit). To release a new version, raise the version of
+all three together (`@meetkit/react` names the exact `@meetkit/client` it needs), run `npm install && npm run build`, then
 `npm publish -w @meetkit/client -w @meetkit/react -w @meetkit/server`.
 
 In a Rust program you can also skip the separate server: [examples/embed.rs](examples/embed.rs) runs MeetKit inside

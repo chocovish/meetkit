@@ -1,7 +1,7 @@
 # Backend API
 
 Your backend does three things: it signs tokens that let people join, it calls MeetKit's HTTP API, and it
-receives webhooks. In Node, `@meetkit/server` covers all three:
+receives webhooks. In Node, [`@meetkit/server`](https://www.npmjs.com/package/@meetkit/server) covers all three:
 
 ```ts
 import { MeetKitServer } from "@meetkit/server";

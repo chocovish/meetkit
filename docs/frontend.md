@@ -1,6 +1,7 @@
 # Building a frontend
 
-`@meetkit/client` works with any framework. `@meetkit/react` adds hooks and a few unstyled elements.
+[`@meetkit/client`](https://www.npmjs.com/package/@meetkit/client) works with any framework.
+[`@meetkit/react`](https://www.npmjs.com/package/@meetkit/react) adds hooks and a few unstyled elements.
 [examples/web](../examples/web) has a complete meeting page and webinar page.
 
 ## React
