@@ -48,8 +48,9 @@ Open <http://localhost:5173> in two windows and join the same room, once as host
 3. **Your frontend joins** with `@meetkit/react` or `@meetkit/client`.
 4. **Webhooks** tell your backend who came, who left and when a recording is ready.
 
-The packages aren't on npm yet. Until then, run `npm pack -w @meetkit/client` (and the same for the others) after
-`npm run build`, and install the resulting files.
+The packages are on npm. To release a new version, raise the version of all three together (`@meetkit/react` names the
+exact `@meetkit/client` it needs), run `npm install && npm run build`, then
+`npm publish -w @meetkit/client -w @meetkit/react -w @meetkit/server`.
 
 In a Rust program you can also skip the separate server: [examples/embed.rs](examples/embed.rs) runs MeetKit inside
 an existing Axum app.
