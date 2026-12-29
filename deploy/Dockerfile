@@ -11,6 +11,10 @@ COPY . .
 # No cache mounts here: Railway only takes ones that name your service's id.
 RUN cargo build --release --locked -p meetkit-server -p meetkit-bot ${FEATURES:+--features meetkit-server/$FEATURES} \
     && mkdir /out && cp target/release/meetkit-server target/release/meetkit-load /out/
+# Whoever passes the image on has to include these. The AAC encoder's licence insists on it.
+RUN cp LICENSE-* /usr/local/cargo/registry/src/ && cd /usr/local/cargo/registry/src \
+    && find . -maxdepth 5 -type f \( -iname 'LICEN*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \) -print0 \
+    | tar czf /out/licenses.tar.gz --null -T -
 
 # Load generator, for benchmarks only:  --target load
 FROM debian:trixie-slim AS load
@@ -46,6 +50,7 @@ if [ "$(id -u)" = 0 ]; then
 fi
 exec meetkit-server "$@"
 EOF
+COPY --from=build /out/licenses.tar.gz /usr/share/doc/meetkit/
 COPY --from=build /out/meetkit-server /usr/local/bin/
 ENV MEETKIT_RECORDING_DIR=/recordings
 EXPOSE 7880 7881 7882/udp
