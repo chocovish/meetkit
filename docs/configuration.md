@@ -32,7 +32,7 @@ See [deployment.md](deployment.md) for which of these your host needs.
 | Variable | Default | Meaning |
 |---|---|---|
 | `MEETKIT_AUTO_CREATE` | on | Joining a room that doesn't exist creates it. `off` means only your backend can. |
-| `MEETKIT_WEBHOOK_URLS` | none | Where to send [events](api.md#webhooks), separated by commas. |
+| `MEETKIT_WEBHOOK_URLS` | none | Where to send [events](api.md#webhooks) of rooms and recordings that don't name an address, separated by commas. |
 
 ## Recording
 

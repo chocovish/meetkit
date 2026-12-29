@@ -59,7 +59,7 @@ pub async fn watch(app: Arc<App>, mut events: mpsc::UnboundedReceiver<WebhookEve
 }
 
 /// Announce a recording that no room announces.
-pub fn report(app: &App, r: RecordingInfo) {
+pub fn report(app: &App, r: RecordingInfo, webhook_url: Option<String>) {
     app.finished.add(r.clone());
     app.webhooks.send(Arc::new(WebhookEvent {
         id: meetkit_core::new_id("EV"),
@@ -69,6 +69,7 @@ pub fn report(app: &App, r: RecordingInfo) {
         participant: None,
         track: None,
         recording: Some(r),
+        webhook_url,
     }));
 }
 
@@ -76,7 +77,7 @@ pub async fn recover(app: Arc<App>) {
     let Some(recorder) = &app.recorder else { return };
     loop {
         for r in recorder.recover().await {
-            report(&app, r);
+            report(&app, r, None);
         }
         tokio::time::sleep(RECOVERY_INTERVAL).await;
     }

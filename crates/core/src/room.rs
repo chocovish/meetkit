@@ -121,6 +121,8 @@ pub(crate) struct Room {
     banned: FxHashSet<String>,
     social: Social,
     recordings: Vec<RecordingInfo>,
+    /// By recording id, for those that named their own.
+    recording_webhooks: FxHashMap<String, String>,
     next_key: u32,
 
     tracks: FxHashMap<u32, Track>,
@@ -236,6 +238,7 @@ impl Room {
             banned: Default::default(),
             social: Social::default(),
             recordings: vec![],
+            recording_webhooks: Default::default(),
             next_key: 1,
             tracks: Default::default(),
             peers: Default::default(),
@@ -305,7 +308,9 @@ impl Room {
         recording: Option<RecordingInfo>,
     ) {
         let Some(tx) = &self.shared.events else { return };
+        let own = recording.as_ref().and_then(|r| self.recording_webhooks.get(&r.id));
         let _ = tx.send(WebhookEvent {
+            webhook_url: own.or(self.config.webhook_url.as_ref()).cloned(),
             id: new_id("EV"),
             event,
             created_at: now_ms(),
@@ -1221,9 +1226,10 @@ impl Room {
                 self.ending = true;
             }
             A::StartRecording { options } => {
-                // A participant's browser must not choose where files go or what they overwrite.
-                if by.is_some() && (options.storage.is_some() || options.path.is_some()) {
-                    return Err("only your backend can set the storage and path".into());
+                // A participant's browser must not choose where files and events go, or what they overwrite.
+                let RecordingOptions { storage, path, webhook_url, .. } = &options;
+                if by.is_some() && (storage.is_some() || path.is_some() || webhook_url.is_some()) {
+                    return Err("only your backend can set the storage, path and webhookUrl".into());
                 }
                 return self.start_recording(options, false).map(Some);
             }
@@ -1304,7 +1310,11 @@ impl Room {
         state.send(TapEvent::Stage(self.stage));
 
         let tap = Tap { room: self.name.clone(), recording_id: id.clone(), events, control };
+        let webhook_url = options.webhook_url.clone();
         let info = recorder.start(tap, options)?;
+        if let Some(url) = webhook_url {
+            self.recording_webhooks.insert(id.clone(), url);
+        }
         self.taps.push(state);
         self.recordings.push(info.clone());
         self.recording_changed(info, None);

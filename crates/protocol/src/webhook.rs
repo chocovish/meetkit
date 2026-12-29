@@ -24,6 +24,10 @@ pub struct WebhookEvent {
     pub track: Option<TrackInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<RecordingInfo>,
+    /// The address it goes to, if a request named one. Not part of what is sent.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub webhook_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

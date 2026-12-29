@@ -7,12 +7,16 @@ the sizes the picture needs, draws them, and encodes once.
 const id = await meetkit.startRecording("standup", {
   layout: { type: "speaker" },
   path: `videos/${org}/${video}/original.mp4`,
+  // Both are optional. With them, the server needs no settings for storage and webhooks.
+  storage: { type: "s3", endpoint, bucket, region, accessKey, secretKey },
+  webhookUrl: "https://example.com/api/meetkit",
 });
 await meetkit.stopRecording("standup", id); // or let it end with the meeting
 ```
 
 The webhook `recording_ended` says when the file is ready, seconds after the end. People with the
-`roomRecord` grant can start one from the browser too, but only your backend can choose `path` and `storage`.
+`roomRecord` grant can start one from the browser too, but only your backend can choose `path`, `storage` and
+`webhookUrl`.
 
 ## Layouts
 
@@ -46,6 +50,7 @@ over who is talking.
 | `soloAudio` with `identity` | off | Only that person's sound. |
 | `path` | `{room}/{time}-{id}.mp4` | Knows `{room}`, `{time}` and `{id}`. |
 | `storage` | the server's | Another S3 bucket for this recording. |
+| `webhookUrl` | the room's | Where to send [this recording's events](api.md#webhooks). |
 | `hls`, `file` | off, on | Also, or only, a live stream. |
 
 To pause, use the action `pauseRecording`. To record every meeting, use the room setting `autoRecord`.
@@ -84,6 +89,9 @@ a full copy on disk. AWS, R2, MinIO and bunny Storage's S3 preview have what it 
 If the server is killed, the next start finishes the file. At most the last few seconds are missing. With
 S3 this also works from another machine, about five minutes later. A folder has to survive the restart, so
 use a volume.
+
+This doesn't cover recordings that were started with their own `storage`: MeetKit never saves those keys, so
+after a crash it can't get back to the file.
 
 Finished files are ordinary MP4s with the index in front, so they start playing at once. For that, files
 over 8 MB keep up to 4 MB of space. After roughly four hours the index no longer fits there and goes to the

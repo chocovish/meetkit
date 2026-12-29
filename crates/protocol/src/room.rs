@@ -168,6 +168,9 @@ pub struct RoomConfig {
     pub kind: RoomKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<String>,
+    /// Where to send this room's events, instead of the addresses in the server's settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
     /// 0 means no limit.
     #[ts(as = "Option<u32>")]
     pub max_participants: u32,
@@ -213,6 +216,7 @@ impl Default for RoomConfig {
         Self {
             kind: RoomKind::Meeting,
             metadata: None,
+            webhook_url: None,
             max_participants: 0,
             empty_timeout: 300,
             departure_timeout: 20,

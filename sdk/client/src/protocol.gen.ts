@@ -50,6 +50,10 @@ handRaisedAt?: number, tracks: Array<TrackInfo>, };
  */
 export type RoomConfig = { kind?: RoomKind, metadata?: string, 
 /**
+ * Where to send this room's events, instead of the addresses in the server's settings.
+ */
+webhookUrl?: string, 
+/**
  * 0 means no limit.
  */
 maxParticipants?: number, 
@@ -182,7 +186,11 @@ export type RecordingOptions = { mode?: RecordingMode, layout?: Layout,
  * Object key or path, e.g. `videos/org/video/original.mp4`. Placeholders: `{room}`,
  * `{time}`, `{id}`.
  */
-path?: string, storage?: StorageTarget, width?: number, height?: number, fps?: number, 
+path?: string, storage?: StorageTarget, 
+/**
+ * Where to send this recording's events. Without it they go where the room's go.
+ */
+webhookUrl?: string, width?: number, height?: number, fps?: number, 
 /**
  * Bits per second. 0 picks a value for the size and frame rate.
  */

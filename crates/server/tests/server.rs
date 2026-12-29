@@ -252,6 +252,75 @@ async fn stopping_tells_clients_to_reconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn webhooks_go_where_each_request_says() {
+    use WebhookKind::*;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("server-webhooks");
+    let _ = std::fs::remove_dir_all(&dir);
+    let ((usual, mut at_usual), (rooms, mut at_rooms), (own, mut at_own)) =
+        tokio::join!(receiver(), receiver(), receiver());
+    let vars = [("MEETKIT_WEBHOOK_URLS", usual.as_str()), ("MEETKIT_RECORDING_DIR", dir.to_str().unwrap())];
+    let s = start(&vars).await;
+    let api = Api { base: format!("http://{}", s.address), token: admin() };
+
+    let bad = json!({ "name": "r", "config": { "webhookUrl": "file:///etc/passwd" } });
+    assert_eq!(api.call("POST", "/v1/rooms", Some(bad)).await.0, 422);
+    let config = json!({ "name": "r", "config": { "webhookUrl": rooms } });
+    let (status, info) = api.call("POST", "/v1/rooms", Some(config)).await;
+    assert_eq!(status, 200, "{info}");
+    let g = Grants { room: Some("r".into()), room_join: true, room_record: true, ..Default::default() };
+    let ann = join_with(&s, "ann", token("ann", g), vec![]).await;
+    ann.wait("joined", |s| s.joined.clone()).await.unwrap();
+
+    let options = RecordingOptions { webhook_url: Some(own.clone()), ..Default::default() };
+    let refused = ann.moderate(ModerationAction::StartRecording { options }).await;
+    let refused = refused.expect_err("a browser chose where events go").to_string();
+    assert!(refused.contains("only your backend"), "{refused}");
+
+    let record = async |options: Value| {
+        let start = json!({ "type": "startRecording", "options": options });
+        let (status, r) = api.call("POST", "/v1/rooms/r/actions", Some(start)).await;
+        assert_eq!(status, 200, "{r}");
+        r["created"].as_str().unwrap().to_owned()
+    };
+    let with_own = record(json!({ "audioOnly": true, "webhookUrl": own })).await;
+    let without = record(json!({ "audioOnly": true })).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (_, state) = api.call("GET", &format!("/v1/recordings/{with_own}"), None).await;
+    assert_eq!(api.call("DELETE", "/v1/rooms/r", None).await.0, 204);
+    // A room that names no address uses the one in the settings.
+    assert_eq!(api.call("POST", "/v1/rooms", Some(json!({ "name": "plain" }))).await.0, 200);
+
+    // Everything one address gets until `last` has come.
+    let mut texts = vec![info.to_string(), state.to_string()];
+    let mut until = async |hooks: &mut mpsc::UnboundedReceiver<(String, axum::body::Bytes)>, last| {
+        let mut got = vec![];
+        while !got.iter().any(|(k, _)| *k == last) {
+            let next = tokio::time::timeout(Duration::from_secs(10), hooks.recv()).await;
+            let (_, body) = next.expect("another webhook").unwrap();
+            texts.push(String::from_utf8(body.to_vec()).unwrap());
+            let e: WebhookEvent = serde_json::from_slice(&body).unwrap();
+            got.push((e.event, e.recording.map(|r| r.id)));
+        }
+        got
+    };
+    let id = Some(with_own);
+    assert_eq!(
+        until(&mut at_own, RecordingEnded).await,
+        [(RecordingStarted, id.clone()), (RecordingEnded, id)]
+    );
+    let got = until(&mut at_rooms, RecordingEnded).await;
+    let kinds: Vec<_> = got.iter().map(|(k, _)| *k).collect();
+    for k in [RoomStarted, ParticipantJoined, ParticipantLeft, RoomFinished] {
+        assert!(kinds.contains(&k), "{k:?} missing from {kinds:?}");
+    }
+    assert!(got.iter().filter_map(|(_, r)| r.as_ref()).all(|r| *r == without), "{got:?}");
+    assert_eq!(until(&mut at_usual, RoomStarted).await, [(RoomStarted, None)]);
+    // Whoever hears about a room or recording doesn't learn the addresses.
+    assert!(texts.iter().all(|t| !t.contains("/hook") && !t.contains("webhookUrl")), "{texts:?}");
+    assert!(ann.state(|s| s.messages.iter().all(|m| !format!("{m:?}").contains("/hook"))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn recordings_and_live_streams() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("server-recordings");
     let _ = std::fs::remove_dir_all(&dir);

@@ -23,7 +23,8 @@ These steps follow Railway's documentation, but haven't been tried on a real acc
 If you deploy from GitHub instead, set the service's root directory to `meetkit` and add the same variables,
 the TCP proxy and the domain in the dashboard. Set the health check path to `/healthz`.
 
-- **Recordings:** the container's disk is lost with every deployment. Set the `MEETKIT_S3_…` variables
+- **Recordings:** the container's disk is lost with every deployment. Send `storage` with
+  [every recording](../../docs/recording.md#options), set the `MEETKIT_S3_…` variables
   ([configuration](../../docs/configuration.md#recording)), or attach a volume at `/recordings`.
 - **One replica.** A room lives on one server.
 - **Check it:** `https://<your domain>/healthz` answers `ok`. If the log says `no TCP proxy found`, the proxy is

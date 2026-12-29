@@ -299,8 +299,8 @@ async fn render(State(app): Shared, auth: Auth, body: Body<Render>) -> Result<Js
     // It can read and write anywhere in the storage, so a token for one room isn't enough.
     auth.check(auth.0.room_record, None)?;
     let recorder = app.recorder.as_ref().ok_or_else(no_recorder)?;
-    let report = app.clone();
-    let done = move |info| recordings::report(&report, info);
+    let (report, webhook_url) = (app.clone(), r.options.webhook_url.clone());
+    let done = move |info| recordings::report(&report, info, webhook_url);
     let info = recorder
         .render(meetkit_core::new_id("RE"), r.room, &r.source, r.options, done)
         .map_err(|e| Error(StatusCode::UNPROCESSABLE_ENTITY, e))?;

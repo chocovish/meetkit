@@ -166,6 +166,9 @@ impl Node {
         if !ok {
             return Err(NodeError::InvalidName);
         }
+        if let Some(url) = &config.webhook_url {
+            validate_webhook_url(url).map_err(NodeError::Rejected)?;
+        }
         if let Some(auto) = &config.auto_record {
             auto.options.validate().map_err(NodeError::Rejected)?;
         }

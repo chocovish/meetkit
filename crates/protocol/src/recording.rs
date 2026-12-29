@@ -140,6 +140,9 @@ pub struct RecordingOptions {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageTarget>,
+    /// Where to send this recording's events. Without it they go where the room's go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
     #[ts(as = "Option<u32>")]
     pub width: u32,
     #[ts(as = "Option<u32>")]
@@ -198,6 +201,7 @@ impl Default for RecordingOptions {
             layout: Layout::Grid,
             path: None,
             storage: None,
+            webhook_url: None,
             width: 1920,
             height: 1080,
             fps: 30,
@@ -261,6 +265,9 @@ impl RecordingOptions {
         if let Some(path) = &self.path {
             validate_path(path)?;
         }
+        if let Some(url) = &self.webhook_url {
+            validate_webhook_url(url)?;
+        }
         if let Layout::Custom { tiles } = &self.layout {
             if tiles.is_empty() || tiles.len() > 50 {
                 return Err("a custom layout needs 1 to 50 tiles".into());
@@ -299,6 +306,14 @@ pub fn validate_path(path: &str) -> Result<(), String> {
         || path.chars().any(char::is_control)
         || path.split('/').any(|p| p.is_empty() || p == "." || p == "..");
     if bad { Err(format!("invalid path {path:?}")) } else { Ok(()) }
+}
+
+pub fn validate_webhook_url(url: &str) -> Result<(), String> {
+    let host = url.strip_prefix("https://").or(url.strip_prefix("http://"));
+    let good = host.is_some_and(|h| !h.is_empty() && !h.starts_with('/'))
+        && url.len() <= 2_000
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control());
+    if good { Ok(()) } else { Err("webhookUrl must start with https:// or http://".into()) }
 }
 
 pub fn parse_color(s: &str) -> Option<[u8; 3]> {

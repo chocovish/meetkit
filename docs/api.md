@@ -69,6 +69,7 @@ All are optional. Without your backend creating it, a room appears with the defa
 |---|---|---|
 | `kind` | `meeting` | Or [`webinar`](webinars.md). |
 | `metadata` | | Text shown to everyone. |
+| `webhookUrl` | the server's | Where to send this room's [events](#webhooks). |
 | `maxParticipants` | 0, no limit | |
 | `emptyTimeout`, `departureTimeout` | 300, 20 | Seconds to keep a room nobody joined, or everybody left. |
 | `waitingRoom`, `locked` | off | |
@@ -96,7 +97,16 @@ The types in `@meetkit/server` and `@meetkit/client` describe every field.
 
 ## Webhooks
 
-Set `MEETKIT_WEBHOOK_URLS`. Each event is a `POST` with JSON, signed with your first API key:
+Say where to send events in your requests, so the server needs no settings for it:
+
+- `webhookUrl` in the [room settings](#room-settings) gets everything that happens in the room.
+- `webhookUrl` in the [recording options](recording.md#options) gets that recording's events instead of the
+  room's address.
+
+Rooms without one use `MEETKIT_WEBHOOK_URLS`, if it is set. That includes rooms that appear by themselves
+because someone joined, so create the room before you hand out a token. Participants never see the address.
+
+Each event is a `POST` with JSON, signed with your first API key:
 
 ```ts
 export async function POST(request: Request) {
