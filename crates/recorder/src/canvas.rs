@@ -114,13 +114,13 @@ impl Picture {
             for ((u, v), s) in us.iter_mut().zip(vs).zip(&mut shift) {
                 let (a, b) = (*u as i32 - 128, *v as i32 - 128);
                 *s = yu * a + yv * b - yy * black + ROUND + (16 << 14);
-                *u = ((uu * a + uv * b + ROUND >> 14) + 128).clamp(0, 255) as u8;
-                *v = ((vu * a + vv * b + ROUND >> 14) + 128).clamp(0, 255) as u8;
+                *u = (((uu * a + uv * b + ROUND) >> 14) + 128).clamp(0, 255) as u8;
+                *v = (((vu * a + vv * b + ROUND) >> 14) + 128).clamp(0, 255) as u8;
             }
             for row in two.chunks_mut(w) {
                 for (pair, s) in row.chunks_mut(2).zip(&shift) {
                     for y in pair {
-                        *y = (yy * *y as i32 + s >> 14).clamp(0, 255) as u8;
+                        *y = ((yy * *y as i32 + s) >> 14).clamp(0, 255) as u8;
                     }
                 }
             }
@@ -198,9 +198,7 @@ impl Picture {
                         continue;
                     }
                     let a = (outside * 256.0) as u32;
-                    for (px, py) in
-                        [(dx, dy), (w - 1 - dx, dy), (dx, h - 1 - dy), (w - 1 - dx, h - 1 - dy)]
-                    {
+                    for (px, py) in [(dx, dy), (w - 1 - dx, dy), (dx, h - 1 - dy), (w - 1 - dx, h - 1 - dy)] {
                         let d = &mut plane[(y0 + py) * stride + x0 + px];
                         *d = ((*d as u32 * (256 - a) + color as u32 * a) >> 8) as u8;
                     }
@@ -229,7 +227,7 @@ impl Overlay {
         let (mut y, mut a) = (Vec::with_capacity(w * h), Vec::with_capacity(w * h));
         let (mut u, mut v, mut a_half) = (vec![], vec![], vec![]);
         for row in rgba.chunks_exact(stride).take(h) {
-            for p in row.chunks_exact(4).take(w) {
+            for p in row.as_chunks::<4>().0.iter().take(w) {
                 y.push(rgb_to_yuv([p[0], p[1], p[2]])[0]);
                 a.push(p[3]);
             }
@@ -332,8 +330,7 @@ impl Scaler {
             } else {
                 out.extend(columns.iter().map(|&(i, f)| {
                     let i = i as usize;
-                    ((s[i] as u16 as u32 * (256 - f as u32) + s[i + 1] as u32 * f as u32 + 128) >> 8)
-                        as u8
+                    ((s[i] as u16 as u32 * (256 - f as u32) + s[i + 1] as u32 * f as u32 + 128) >> 8) as u8
                 }));
             }
         };
@@ -375,9 +372,13 @@ fn halve(src: &[u8], stride: usize, w: usize, h: usize, out: &mut Vec<u8>) -> (u
     for y in 0..hh {
         let a = &src[y * 2 * stride..][..hw * 2];
         let b = &src[(y * 2 + 1) * stride..][..hw * 2];
-        out.extend(a.chunks_exact(2).zip(b.chunks_exact(2)).map(|(a, b)| {
-            ((a[0] as u16 + a[1] as u16 + b[0] as u16 + b[1] as u16 + 2) >> 2) as u8
-        }));
+        out.extend(
+            a.as_chunks::<2>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<2>().0)
+                .map(|(a, b)| ((a[0] as u16 + a[1] as u16 + b[0] as u16 + b[1] as u16 + 2) >> 2) as u8),
+        );
     }
     (hw, hh)
 }
@@ -420,7 +421,8 @@ mod tests {
         let rgb = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [224, 172, 145]];
         for (matrix, kr, kb) in [(1, 0.2126, 0.0722), (6, 0.299, 0.114), (9, 0.2627, 0.0593)] {
             for full_range in [true, false] {
-                let (black, l, c) = if full_range { (0.0, 1.0, 1.0) } else { (16.0, 219.0 / 255.0, 224.0 / 255.0) };
+                let (black, l, c) =
+                    if full_range { (0.0, 1.0, 1.0) } else { (16.0, 219.0 / 255.0, 224.0 / 255.0) };
                 for colour in rgb {
                     let [r, g, b] = colour.map(|v| v as f64);
                     let y = kr * r + (1.0 - kr - kb) * g + kb * b;

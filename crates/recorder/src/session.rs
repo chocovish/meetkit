@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use meetkit_core::tap::{RoomControl, TapDemand, TapEvent, TapPacket};
 use meetkit_protocol::{
-    Fit, Layout, RecordingFile, RecordingInfo, RecordingMode, RecordingOptions, RecordingStatus,
-    TrackKind, now_ms, parse_color,
+    Fit, Layout, RecordingFile, RecordingInfo, RecordingMode, RecordingOptions, RecordingStatus, TrackKind,
+    now_ms, parse_color,
 };
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
@@ -390,7 +390,10 @@ impl Session {
         self.scene.advance(&self.stage.frame, now, |_| true);
         let shots = if self.options.audio_only { vec![] } else { self.scene.shots(&self.stage.frame) };
         self.demand(self.wanted(&shots, &[]));
-        let missing = shots.iter().filter_map(|s| s.track).any(|t| !self.videos.get(&t).is_some_and(VideoTrack::is_promising));
+        let missing = shots
+            .iter()
+            .filter_map(|s| s.track)
+            .any(|t| !self.videos.get(&t).is_some_and(VideoTrack::is_promising));
         // Someone who has just joined may still be connecting.
         if (missing || (shots.is_empty() && !self.options.audio_only)) && now < since + WARM_UP {
             return;
@@ -452,7 +455,8 @@ impl Session {
         }
 
         let videos = &self.videos;
-        self.scene.advance(&self.stage.frame, t, |key| videos.get(&key).is_some_and(|v| v.picture().is_some()));
+        self.scene
+            .advance(&self.stage.frame, t, |key| videos.get(&key).is_some_and(|v| v.picture().is_some()));
         let shots = self.scene.shots(&self.stage.frame);
         let upcoming = self.scene.upcoming(&self.stage.frame);
         self.demand(self.wanted(&shots, &upcoming));
@@ -646,9 +650,7 @@ impl Stage {
             let old = self.shots.get(i).filter(|_| !moved);
             let glow = glows(highlight, s);
             let glow_changed = old.map_or(glow, |o| glows(self.highlight.as_deref(), o) != glow);
-            dirty[i] |= glow_changed
-                || old != Some(s)
-                || s.track.is_some_and(|t| fresh.contains(&t));
+            dirty[i] |= glow_changed || old != Some(s) || s.track.is_some_and(|t| fresh.contains(&t));
             if glow_changed {
                 self.glow(s.tile.rect, glow);
             }
@@ -724,7 +726,11 @@ impl Stage {
                 self.canvas.fill(r, rgb_to_yuv(TILE_COLOR));
                 let d = (r.w.min(r.h) * 2 / 5) & !1;
                 let avatar = fonts.avatar(&s.identity, &s.name, d);
-                self.canvas.blend(&avatar, r.x + ((r.w - avatar.width) / 2 & !1), r.y + ((r.h - avatar.height) / 2 & !1));
+                self.canvas.blend(
+                    &avatar,
+                    r.x + (((r.w - avatar.width) / 2) & !1),
+                    r.y + (((r.h - avatar.height) / 2) & !1),
+                );
             }
         }
         if s.tile.floating {

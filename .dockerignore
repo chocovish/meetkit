@@ -3,3 +3,10 @@
 **/dist
 recordings
 .git
+# Not needed for the server, so changing them doesn't rebuild it.
+**/*.md
+bench
+deploy
+e2e
+examples/web
+sdk

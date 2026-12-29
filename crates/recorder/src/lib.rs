@@ -239,11 +239,7 @@ impl RecorderService {
 }
 
 /// Render a raw recording from one local file to another.
-pub async fn render_file(
-    from: &Path,
-    to: &Path,
-    options: RecordingOptions,
-) -> Result<RecordingInfo, String> {
+pub async fn render_file(from: &Path, to: &Path, options: RecordingOptions) -> Result<RecordingInfo, String> {
     let absolute = |p: &Path| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
     let (from, to) = (absolute(from)?, absolute(to)?);
     let split = |p: &Path| Some((p.parent()?.to_owned(), p.file_name()?.to_str()?.to_owned()));
@@ -272,8 +268,7 @@ impl Recorder for RecorderService {
             .hls
             .then(|| Arc::new(Hls::new(options.effective_video_bitrate() + options.audio_bitrate)));
         let info = new_info(&tap.recording_id, &tap.room, options.mode);
-        let shared =
-            Shared { info: Arc::new(Mutex::new(info)), control: Some(tap.control.clone()) };
+        let shared = Shared { info: Arc::new(Mutex::new(info)), control: Some(tap.control.clone()) };
         self.launch(options, shared, hls, move || Ok(Feed::Live(tap.events)), || {})
     }
 
@@ -343,8 +338,7 @@ impl Job {
         let on_stream = move || {
             shared.update(|i| i.hls_url = Some(format!("{base}/{}/live.m3u8", i.id)));
         };
-        let sinks =
-            encode::Sinks { file, hls: self.hls.clone(), on_stream: Some(Box::new(on_stream)) };
+        let sinks = encode::Sinks { file, hls: self.hls.clone(), on_stream: Some(Box::new(on_stream)) };
         let output = encode::Output::start(&self.options, &aac, sinks, self.encoder_threads)?;
         Ok((logo, aac, output))
     }

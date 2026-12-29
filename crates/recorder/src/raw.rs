@@ -31,9 +31,16 @@ enum Note {
     Joined(ParticipantInfo),
     Updated(ParticipantInfo),
     Left(String),
-    Published { identity: String, key: u32, info: TrackInfo },
+    Published {
+        identity: String,
+        key: u32,
+        info: TrackInfo,
+    },
     Unpublished(u32),
-    Muted { key: u32, muted: bool },
+    Muted {
+        key: u32,
+        muted: bool,
+    },
     Speakers(Vec<(String, f32)>),
     Spotlight(Option<String>),
     Stage(Stage),
@@ -150,8 +157,7 @@ pub fn record(
                         }
                         pause = on.then(Instant::now);
                         shared.update(|i| {
-                            i.status =
-                                if on { RecordingStatus::Paused } else { RecordingStatus::Active }
+                            i.status = if on { RecordingStatus::Paused } else { RecordingStatus::Active }
                         });
                         if !on {
                             scene.video_tracks().for_each(|t| shared.request_keyframe(t));
@@ -165,9 +171,8 @@ pub fn record(
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            let recorded = start.elapsed()
-                - paused_for
-                - pause.map_or(Duration::ZERO, |since| since.elapsed());
+            let recorded =
+                start.elapsed() - paused_for - pause.map_or(Duration::ZERO, |since| since.elapsed());
             end |= recorded >= limit;
             if end {
                 log.note(&Note::End);
@@ -213,7 +218,7 @@ fn to_note(e: &TapEvent, exclude: &[String]) -> Option<Note> {
 /// Where a session gets its events and its sense of time from.
 pub enum Feed {
     Live(TapReceiver),
-    Replay(Replay),
+    Replay(Box<Replay>),
 }
 
 /// Plays a raw recording back as fast as it is consumed. Time stands still in between.
@@ -224,11 +229,13 @@ pub struct Replay {
     next: Option<(Instant, Item)>,
 }
 
+#[allow(clippy::large_enum_variant)] // one at a time
 enum Item {
     Event(TapEvent),
     Pause(bool),
 }
 
+#[allow(clippy::large_enum_variant)] // one at a time
 pub enum Input {
     Event(TapEvent),
     /// Someone paused or resumed the original recording here.
@@ -247,7 +254,7 @@ impl Feed {
         let start = Instant::now() + Duration::from_secs(60);
         let mut r = Replay { input, start, now: start, next: None };
         r.next = r.read();
-        Ok(Self::Replay(r))
+        Ok(Self::Replay(Box::new(r)))
     }
 
     pub fn now(&self) -> Instant {

@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# See meetkit-recorder.
+x264 = ["meetkit-recorder/x264"]
+
 [dependencies]
 meetkit-core.workspace = true
 meetkit-protocol.workspace = true
@@ -26,3 +30,7 @@ base64.workspace = true
 
 [dev-dependencies]
 meetkit-bot.workspace = true
+
+[[example]]
+name = "embed"
+path = "../../examples/embed.rs"

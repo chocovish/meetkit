@@ -195,8 +195,7 @@ impl Social {
         if !(2..=20).contains(&options.len()) {
             return Err("a poll needs 2 to 20 options".into());
         }
-        let options =
-            options.iter().map(|o| clean(o, 200, "option")).collect::<Result<Vec<_>, _>>()?;
+        let options = options.iter().map(|o| clean(o, 200, "option")).collect::<Result<Vec<_>, _>>()?;
         let id = new_id("PO");
         self.polls.push(StoredPoll {
             poll: Poll {

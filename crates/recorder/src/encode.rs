@@ -27,8 +27,10 @@ pub trait VideoEncoder: Send {
     fn encode(&mut self, p: &Picture, key: bool, out: &mut Vec<u8>) -> Result<(), String>;
 }
 
+#[cfg_attr(feature = "x264", allow(dead_code))]
 struct OpenH264(Encoder);
 
+#[cfg_attr(feature = "x264", allow(dead_code))]
 impl OpenH264 {
     fn new(o: &RecordingOptions, threads: u16) -> Result<Self, String> {
         let config = EncoderConfig::new()
@@ -67,11 +69,128 @@ impl VideoEncoder for OpenH264 {
     }
 }
 
+/// Better pictures at the same size, but only for builds that stay with you: see Cargo.toml.
+#[cfg(feature = "x264")]
+mod x264 {
+    use std::mem::MaybeUninit;
+    use std::ptr;
+
+    use x264_sys::*;
+
+    use super::{Picture, RecordingOptions, VideoEncoder};
+
+    pub struct X264 {
+        encoder: *mut x264_t,
+        frames: i64,
+    }
+
+    // SAFETY: nothing in it is tied to the thread that made it.
+    unsafe impl Send for X264 {}
+
+    impl X264 {
+        pub fn new(o: &RecordingOptions, threads: u16) -> Result<Self, String> {
+            let kbps = (o.effective_video_bitrate() / 1_000) as i32;
+            // SAFETY: the first call fills `p`, and x264 copies what it needs on opening.
+            let encoder = unsafe {
+                let mut p = MaybeUninit::<x264_param_t>::uninit();
+                // One picture in, one frame out: nothing may be held back for later.
+                let ok =
+                    x264_param_default_preset(p.as_mut_ptr(), c"veryfast".as_ptr(), c"zerolatency".as_ptr());
+                if ok < 0 {
+                    return Err("H.264 encoder: no such preset".into());
+                }
+                let mut p = p.assume_init();
+                p.i_log_level = X264_LOG_WARNING as i32;
+                (p.i_width, p.i_height) = (o.width as i32, o.height as i32);
+                p.i_csp = X264_CSP_I420 as i32;
+                (p.i_fps_num, p.i_fps_den) = (o.fps, 1);
+                p.b_vfr_input = 0;
+                p.i_threads = threads.max(1) as i32;
+                // Keyframes are requested by time, since still pictures are skipped.
+                p.i_keyint_max = X264_KEYINT_MAX_INFINITE as i32;
+                p.i_scenecut_threshold = 0;
+                (p.b_repeat_headers, p.b_annexb) = (1, 1);
+                // Constant quality, with the bitrate as a limit.
+                p.rc.i_rc_method = X264_RC_CRF as i32;
+                p.rc.f_rf_constant = 23.0;
+                (p.rc.i_vbv_max_bitrate, p.rc.i_vbv_buffer_size) = (kbps, kbps * 2);
+                (p.vui.i_colorprim, p.vui.i_transfer, p.vui.i_colmatrix) = (6, 6, 6);
+                p.vui.b_fullrange = 0;
+                x264_param_apply_profile(&mut p, c"high".as_ptr());
+                x264_encoder_open(&mut p)
+            };
+            if encoder.is_null() {
+                Err("H.264 encoder: x264 refused to start".into())
+            } else {
+                Ok(Self { encoder, frames: 0 })
+            }
+        }
+    }
+
+    impl VideoEncoder for X264 {
+        fn encode(&mut self, p: &Picture, key: bool, out: &mut Vec<u8>) -> Result<(), String> {
+            // SAFETY: the planes outlive the call and have the sizes given when opening. What is
+            // returned stays valid until the next call.
+            unsafe {
+                let mut picture = MaybeUninit::<x264_picture_t>::uninit();
+                x264_picture_init(picture.as_mut_ptr());
+                let mut picture = picture.assume_init();
+                picture.i_type = if key { X264_TYPE_IDR } else { X264_TYPE_AUTO } as i32;
+                picture.i_pts = self.frames;
+                self.frames += 1;
+                let (w, half) = (p.width as i32, p.width.div_ceil(2) as i32);
+                picture.img.i_csp = X264_CSP_I420 as i32;
+                picture.img.i_plane = 3;
+                for (i, (plane, stride)) in [(&p.y, w), (&p.u, half), (&p.v, half)].into_iter().enumerate() {
+                    picture.img.plane[i] = plane.as_ptr().cast_mut();
+                    picture.img.i_stride[i] = stride;
+                }
+                let (mut nals, mut count) = (ptr::null_mut(), 0);
+                let mut unused = MaybeUninit::uninit();
+                let size = x264_encoder_encode(
+                    self.encoder,
+                    &mut nals,
+                    &mut count,
+                    &mut picture,
+                    unused.as_mut_ptr(),
+                );
+                if size < 0 {
+                    return Err("H.264 encoder: x264 failed".into());
+                }
+                out.clear();
+                // All units of a frame are next to each other in memory.
+                if size > 0 {
+                    out.extend(std::slice::from_raw_parts((*nals).p_payload, size as usize));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for X264 {
+        fn drop(&mut self) {
+            // SAFETY: opened in `new` and not used again.
+            unsafe { x264_encoder_close(self.encoder) }
+        }
+    }
+}
+
+fn new_encoder(o: &RecordingOptions, threads: u16) -> Result<Box<dyn VideoEncoder>, String> {
+    #[cfg(feature = "x264")]
+    return Ok(Box::new(x264::X264::new(o, threads)?));
+    #[cfg(not(feature = "x264"))]
+    Ok(Box::new(OpenH264::new(o, threads)?))
+}
+
 enum Job {
     /// With its number on the output timeline.
     Picture(Picture, u64),
     /// A frame that is kept as it was sent, and when to show it on the video track's clock.
-    Encoded { data: Vec<u8>, at: u64, key: bool },
+    Encoded {
+        data: Vec<u8>,
+        at: u64,
+        key: bool,
+    },
     Audio(Vec<u8>),
     /// The length of the recording in pictures.
     Finish(u64),
@@ -94,14 +213,11 @@ pub struct Sinks {
 
 impl Output {
     pub fn start(o: &RecordingOptions, aac: &AacEncoder, sinks: Sinks, threads: u16) -> Result<Self, String> {
-        let make = |o: &RecordingOptions| {
-            OpenH264::new(o, threads).map(|e| Box::new(e) as Box<dyn VideoEncoder>)
-        };
         // Copying video needs no encoder, except for moments when there is nothing to copy.
         let video = match o.mode {
             _ if o.audio_only => None,
             RecordingMode::Source => None,
-            _ => Some(make(o)?),
+            _ => Some(new_encoder(o, threads)?),
         };
         let audio = Format::Aac {
             rate: RATE,
@@ -207,7 +323,7 @@ impl Worker {
                     let at = number * self.tick as u64;
                     let key = self.held.is_none() || self.copied || at >= self.last_key + self.interval;
                     if self.video.is_none() {
-                        self.video = Some(Box::new(OpenH264::new(&self.options, self.threads)?));
+                        self.video = Some(new_encoder(&self.options, self.threads)?);
                     }
                     let encoder = self.video.as_mut().expect("made above");
                     let result = encoder.encode(&p, key, &mut bits);

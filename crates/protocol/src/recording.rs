@@ -68,11 +68,15 @@ pub struct CustomTile {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 pub enum TileContent {
-    Participant { identity: String },
+    Participant {
+        identity: String,
+    },
     ActiveSpeaker,
     ScreenShare,
     /// The nth participant (from 0) not already shown in another tile.
-    Index { index: u32 },
+    Index {
+        index: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]

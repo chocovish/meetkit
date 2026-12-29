@@ -5,9 +5,7 @@ use std::time::Instant;
 
 use fdk_aac::enc::{AudioObjectType, BitRate, ChannelMode, Encoder, EncoderParams, Transport};
 use meetkit_core::tap::TapPacket;
-use unsafe_libopus::{
-    OpusDecoder, opus_decode_float, opus_decoder_create, opus_decoder_destroy,
-};
+use opusic_sys::{OpusDecoder, opus_decode_float, opus_decoder_create, opus_decoder_destroy};
 
 pub const RATE: u32 = 48_000;
 /// Samples per channel in one AAC frame.
@@ -226,19 +224,25 @@ impl AacEncoder {
 mod tests {
     use super::*;
     use meetkit_core::Codec;
+    use opusic_sys::*;
     use std::time::Duration;
-    use unsafe_libopus::*;
 
-    /// 20 ms packets of a tone.
-    fn tone(packets: usize) -> Vec<Vec<u8>> {
+    /// 20 ms packets, encoded the way browsers do: mono, with DTX and copies against loss.
+    fn encode(packets: usize, application: i32, sample: impl Fn(usize) -> f32) -> Vec<Vec<u8>> {
         let mut err = 0;
         let mut out = vec![];
         unsafe {
-            let enc = opus_encoder_create(48_000, 1, OPUS_APPLICATION_AUDIO, &mut err);
+            let enc = opus_encoder_create(48_000, 1, application, &mut err);
+            for (request, value) in [
+                (OPUS_SET_BITRATE_REQUEST, 32_000),
+                (OPUS_SET_DTX_REQUEST, 1),
+                (OPUS_SET_INBAND_FEC_REQUEST, 1),
+                (OPUS_SET_PACKET_LOSS_PERC_REQUEST, 10),
+            ] {
+                assert_eq!(opus_encoder_ctl(enc, request, value), OPUS_OK);
+            }
             for p in 0..packets {
-                let pcm: Vec<i16> = (0..960)
-                    .map(|i| (((p * 960 + i) as f32 * 0.0576).sin() * 16_000.0) as i16)
-                    .collect();
+                let pcm: Vec<i16> = (0..960).map(|i| (sample(p * 960 + i) * 32_767.0) as i16).collect();
                 let mut buf = vec![0u8; 1_500];
                 let n = opus_encode(enc, pcm.as_ptr(), 960, buf.as_mut_ptr(), 1_500);
                 buf.truncate(n as usize);
@@ -249,16 +253,24 @@ mod tests {
         out
     }
 
+    fn sine(i: usize) -> f32 {
+        (i as f32 * 0.0576).sin() * 0.49
+    }
+
     fn rms(s: &[i16]) -> f32 {
         (s.iter().map(|v| (*v as f32 / 32_768.0).powi(2)).sum::<f32>() / s.len() as f32).sqrt()
     }
 
-    /// Plays packets, leaving out `lost`, and returns loudness per AAC frame.
+    /// Plays a second of tone without the packets in `lost`. Returns the loudness of each AAC frame.
     fn play(lost: &[usize], late_by: i64) -> Vec<f32> {
+        play_packets(&encode(50, OPUS_APPLICATION_AUDIO, sine), |i| !lost.contains(&i), late_by)
+    }
+
+    fn play_packets(packets: &[Vec<u8>], arrives: impl Fn(usize) -> bool, late_by: i64) -> Vec<f32> {
         let t0 = Instant::now();
         let at = |i: usize| t0 + Duration::from_millis(100 + i as u64 * 20);
         let mut track = AudioTrack::new().unwrap();
-        for (i, payload) in tone(50).iter().enumerate().filter(|(i, _)| !lost.contains(i)) {
+        for (i, payload) in packets.iter().enumerate().filter(|(i, _)| arrives(*i)) {
             track.push(TapPacket {
                 track: 1,
                 codec: Codec::Opus,
@@ -273,7 +285,7 @@ mod tests {
         let mut mix = Mixer::new();
         let sample = |t: Instant| (t - t0).as_micros() as i64 * 48 / 1_000 + late_by;
         let mut out = [0i16; AAC_FRAME * 2];
-        (1..=60)
+        (1..=packets.len() as i64 * 960 / AAC_FRAME as i64 + 13)
             .map(|i| {
                 track.advance(i * AAC_FRAME as i64, sample, &mut mix);
                 mix.take(&mut out);
@@ -294,11 +306,32 @@ mod tests {
     #[test]
     fn short_losses_are_filled_and_long_ones_stay_in_place() {
         let loud = play(&[20, 21], 0);
-        assert!(loud[6..51].iter().all(|v| *v > 0.15), "{loud:?}");
+        assert!(loud[6..51].iter().all(|v| (0.15..0.4).contains(v)), "{loud:?}");
         let gap: Vec<usize> = (10..30).collect();
         let loud = play(&gap, 0);
         assert!(loud[16..32].iter().all(|v| *v < 0.05), "{loud:?}");
         assert!(loud[36..51].iter().all(|v| *v > 0.3), "{loud:?}");
+    }
+
+    /// Pauses are where decoders make sound up. That must fade out, not crack.
+    #[test]
+    fn pauses_and_losses_in_speech_stay_quiet() {
+        // A fifth of a second of sound at the start of each second.
+        let speech = |i: usize| if i % 48_000 < 9_600 { sine(i) } else { 0.0 };
+        let packets = encode(200, OPUS_APPLICATION_VOIP, speech);
+        let dtx = |i: usize| packets[i].len() <= 2;
+        assert!((0..200).filter(|i| dtx(*i)).count() > 50);
+        // Senders leave out all but the first of a run of empty packets.
+        let sent = |i: usize| !dtx(i) || i == 0 || !dtx(i - 1);
+        for every in [usize::MAX, 7, 3] {
+            let loud = play_packets(&packets, |i| sent(i) && i % every != every - 1, 0);
+            assert!(loud.iter().all(|v| *v < 0.42), "{every}: {loud:.2?}");
+            for second in 0..4 {
+                // The sound is over after 300 ms. Leave the decoder 100 ms to fade.
+                let quiet = 19 + second * 47..49 + second * 47;
+                assert!(loud[quiet].iter().all(|v| *v < 0.02), "{every}, {second}: {loud:.2?}");
+            }
+        }
     }
 
     #[test]

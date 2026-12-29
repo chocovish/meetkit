@@ -112,9 +112,8 @@ impl Config {
             (Some(domain), Some(port)) => Some(format!("{domain}:{port}")),
             _ => None,
         };
-        let tcp_advertise_host = get("MEETKIT_TCP_ADVERTISE")
-            .or(railway_proxy)
-            .or_else(|| with_public_ip(tcp).pop());
+        let tcp_advertise_host =
+            get("MEETKIT_TCP_ADVERTISE").or(railway_proxy).or_else(|| with_public_ip(tcp).pop());
         if on_railway && tcp_advertise_host.is_none() {
             tracing::warn!("no TCP proxy found: add one to this service or browsers can't connect");
         }
@@ -245,8 +244,7 @@ mod tests {
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
     fn read(vars: &[(&str, &str)], dev: bool) -> Result<Config> {
-        let vars: Vec<(String, String)> =
-            vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Config::from_env(|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()), dev)
     }
 
@@ -287,8 +285,11 @@ mod tests {
         assert_eq!(c.udp_advertise_hosts, ["1.2.3.4:7882"]);
         assert_eq!(c.tcp_advertise_host.as_deref(), Some("1.2.3.4:7881"));
         assert!(c.net.stun_server.is_none());
-        let vars =
-            [("MEETKIT_PUBLIC_IP", "1.2.3.4"), ("MEETKIT_UDP_PORT", "off"), ("MEETKIT_TCP_ADVERTISE", "1.2.3.4:443")];
+        let vars = [
+            ("MEETKIT_PUBLIC_IP", "1.2.3.4"),
+            ("MEETKIT_UDP_PORT", "off"),
+            ("MEETKIT_TCP_ADVERTISE", "1.2.3.4:443"),
+        ];
         let c = read(&vars, true).unwrap();
         assert!(c.net.udp_bind.is_none() && c.udp_advertise_hosts.is_empty());
         assert_eq!(c.tcp_advertise_host.as_deref(), Some("1.2.3.4:443"));

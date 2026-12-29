@@ -12,8 +12,7 @@ use openh264::formats::YUVSource;
 use parking_lot::Mutex;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::media::{
-    Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Rid, Simulcast,
-    SimulcastLayer,
+    Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Rid, Simulcast, SimulcastLayer,
 };
 use str0m::net::{Protocol, Receive, TcpType};
 use str0m::{Candidate, Event, Input, Output, Rtc};
@@ -47,15 +46,8 @@ impl Drop for Conn {
 }
 
 impl Conn {
-    async fn open(
-        publisher: bool,
-        options: &Options,
-        incoming: mpsc::Sender<Incoming>,
-    ) -> io::Result<Self> {
-        let mut rtc = Rtc::builder()
-            .set_stats_interval(None)
-            .enable_bwe(None)
-            .build(Instant::now());
+    async fn open(publisher: bool, options: &Options, incoming: mpsc::Sender<Incoming>) -> io::Result<Self> {
+        let mut rtc = Rtc::builder().set_stats_interval(None).enable_bwe(None).build(Instant::now());
         let (socket, local, reader) = if let Some(server) = options.tcp {
             let stream = TcpStream::connect(server).await?;
             stream.set_nodelay(true)?;
@@ -150,6 +142,8 @@ pub(crate) struct Runner {
     subscriber: Option<Conn>,
     pending: Option<SdpPendingOffer>,
     senders: Vec<Sender>,
+    /// How many layers of each video there is bandwidth for.
+    keep_layers: usize,
     decoders: HashMap<Mid, Decoder>,
     incoming: mpsc::Sender<Incoming>,
     incoming_rx: Option<mpsc::Receiver<Incoming>>,
@@ -178,6 +172,7 @@ impl Runner {
             subscriber: None,
             pending: None,
             senders: vec![],
+            keep_layers: usize::MAX,
             decoders: Default::default(),
             incoming,
             incoming_rx: Some(incoming_rx),
@@ -202,6 +197,7 @@ impl Runner {
                 c = commands.recv() => match c {
                     None | Some(Command::Stop) => return,
                     Some(Command::Restart { fresh }) => self.restart(fresh).await,
+                    Some(Command::KeepLayers(n)) => self.keep_layers = n,
                 },
                 m = self.signal.rx.recv() => match m {
                     Some(text) => {
@@ -309,8 +305,7 @@ impl Runner {
                         s
                     });
                     let many = simulcast.is_some();
-                    let mid =
-                        api.add_media(MediaKind::Video, Direction::SendOnly, None, None, simulcast);
+                    let mid = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, simulcast);
                     let rid = |i: usize| many.then(|| Rid::from(names[i]));
                     let info = layers.iter().enumerate().map(|(i, c)| Layer {
                         rid: if many { names[i].into() } else { String::new() },
@@ -418,8 +413,7 @@ impl Runner {
                 if !self.options.decode || d.params.spec().codec != str0m::format::Codec::H264 {
                     return;
                 }
-                let decoder =
-                    self.decoders.entry(d.mid).or_insert_with(|| Decoder::new().expect("decoder"));
+                let decoder = self.decoders.entry(d.mid).or_insert_with(|| Decoder::new().expect("decoder"));
                 match decoder.decode(&d.data) {
                     Ok(Some(p)) => {
                         let (w, h) = p.dimensions();
@@ -471,8 +465,8 @@ impl Runner {
         let second = (self.video_ticks % FPS as u64) as usize;
         for s in self.senders.iter_mut().filter(|s| !s.muted) {
             let Publish::Video { layers, .. } = &s.media else { continue };
-            for (clip, (rid, next, wanted)) in layers.iter().zip(&mut s.layers) {
-                if !*wanted {
+            for (n, (clip, (rid, next, wanted))) in layers.iter().zip(&mut s.layers).enumerate() {
+                if !*wanted || n >= self.keep_layers {
                     // Resume at the next keyframe.
                     *next = next_keyframe(clip, second);
                     continue;
@@ -482,9 +476,7 @@ impl Runner {
                 let i = i % clip.frames.len();
                 *next = i + 1;
                 let Some(mut w) = c.rtc.writer(s.mid) else { continue };
-                let pt = w.payload_params().find(|p| {
-                    p.spec().codec == str0m::format::Codec::H264
-                });
+                let pt = w.payload_params().find(|p| p.spec().codec == str0m::format::Codec::H264);
                 let Some(pt) = pt.map(|p| p.pt()) else { continue };
                 if let Some(rid) = rid {
                     w = w.rid(*rid);

@@ -144,8 +144,17 @@ fn check_sync(path: &Path, film: &Film, x: f32, at_least: usize) {
     let f = path.to_str().unwrap();
     let pcm = run("ffmpeg", &["-v", "warning", "-i", f, "-ac", "1", "-ar", "48000", "-f", "s16le", "-"]);
     let level: Vec<i32> = pcm
-        .chunks_exact(2 * 48)
-        .map(|ms| ms.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() as i32).max().unwrap())
+        .as_chunks::<{ 2 * 48 }>()
+        .0
+        .iter()
+        .map(|ms| {
+            ms.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() as i32)
+                .max()
+                .unwrap()
+        })
         .collect();
     let beeps: Vec<f64> = (300..level.len())
         .filter(|&n| level[n] > 3_000 && level[n - 300..n].iter().all(|l| *l < 3_000))
@@ -333,7 +342,8 @@ async fn pausing_layout_changes_and_people_coming_and_going() {
     assert!((9.0..11.0).contains(&(film.len() as f64 / 30.0)), "{}", film.len());
     film.expect(20, &[(0.5, 0.5, Colour::RED)]);
     // Nobody turns into an avatar around the pause.
-    let blank = |n: &usize| [Colour::RED, Colour::GREEN].iter().all(|c| !is_colour(film.at(*n, 0.25, 0.3), *c));
+    let blank =
+        |n: &usize| [Colour::RED, Colour::GREEN].iter().all(|c| !is_colour(film.at(*n, 0.25, 0.3), *c));
     assert_eq!((0..150).filter(blank).collect::<Vec<_>>(), [0usize; 0]);
     film.expect(80, &[(0.5, 0.5, Colour::GREEN)]);
     // Bob left without a word, so he counts as gone after three seconds.
@@ -427,7 +437,23 @@ async fn source_mode_copies_the_original_video() {
 
     // Exactly what the browser sent, bit by bit.
     let f = path.to_str().unwrap();
-    let args = ["-v", "error", "-i", f, "-map", "0:v", "-c", "copy", "-t", "3", "-bsf:v", "h264_mp4toannexb", "-f", "h264", "-"];
+    let args = [
+        "-v",
+        "error",
+        "-i",
+        f,
+        "-map",
+        "0:v",
+        "-c",
+        "copy",
+        "-t",
+        "3",
+        "-bsf:v",
+        "h264_mp4toannexb",
+        "-f",
+        "h264",
+        "-",
+    ];
     let bits = run("ffmpeg", &args);
     let Publish::Video { layers, .. } = &flashing()[0] else { unreachable!() };
     let slices = |data: &[u8]| -> Vec<Vec<u8>> {
@@ -461,7 +487,8 @@ async fn a_raw_recording_can_be_rendered_in_any_way() {
     hears(&b, "ann").await;
     sees(&a, "bob", Colour::RED).await;
     let room = server.node.room("r").unwrap();
-    let options = RecordingOptions { mode: RecordingMode::Raw, path: Some("talk.mkraw".into()), ..Default::default() };
+    let options =
+        RecordingOptions { mode: RecordingMode::Raw, path: Some("talk.mkraw".into()), ..Default::default() };
     let id = start(&room, options).await;
     pause(3_500).await;
     let hold = |paused| ModerationAction::PauseRecording { recording_id: id.clone(), paused };

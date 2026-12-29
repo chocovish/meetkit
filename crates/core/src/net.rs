@@ -325,12 +325,7 @@ impl Net {
         }
     }
 
-    async fn serve_tcp(
-        self: Arc<Self>,
-        stream: TcpStream,
-        source: SocketAddr,
-        pending: Arc<AtomicUsize>,
-    ) {
+    async fn serve_tcp(self: Arc<Self>, stream: TcpStream, source: SocketAddr, pending: Arc<AtomicUsize>) {
         let (mut read, mut write) = stream.into_split();
         let mut buf = vec![0u8; MAX_PACKET];
 

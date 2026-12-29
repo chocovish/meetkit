@@ -234,11 +234,13 @@ impl Node {
             let found = self.0.rooms.read().get(room).cloned();
             let target = match found {
                 Some(r) => r,
-                None if self.0.config.auto_create && !options.resume_only => match self.create(room, RoomConfig::default()) {
-                    Ok(r) => r,
-                    Err(NodeError::RoomExists(_)) => continue,
-                    Err(_) => return Err(DisconnectReason::RoomEnded),
-                },
+                None if self.0.config.auto_create && !options.resume_only => {
+                    match self.create(room, RoomConfig::default()) {
+                        Ok(r) => r,
+                        Err(NodeError::RoomExists(_)) => continue,
+                        Err(_) => return Err(DisconnectReason::RoomEnded),
+                    }
+                }
                 None => return Err(DisconnectReason::RoomEnded),
             };
             let (reply, rx) = oneshot::channel();
@@ -340,9 +342,6 @@ impl Session {
 
     /// The WebSocket closed. The participant has a grace period to come back.
     pub fn signal_lost(&self) {
-        self.room.send(RoomMsg::SignalLost {
-            participant: self.participant,
-            connection: self.connection,
-        });
+        self.room.send(RoomMsg::SignalLost { participant: self.participant, connection: self.connection });
     }
 }

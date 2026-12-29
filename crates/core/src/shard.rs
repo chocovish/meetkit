@@ -61,9 +61,7 @@ pub(crate) fn spawn(
         timers: BinaryHeap::new(),
         next_peer,
     };
-    std::thread::Builder::new()
-        .name(format!("meetkit-media-{index}"))
-        .spawn(move || run(ctx, rx))?;
+    std::thread::Builder::new().name(format!("meetkit-media-{index}")).spawn(move || run(ctx, rx))?;
     Ok(sender)
 }
 

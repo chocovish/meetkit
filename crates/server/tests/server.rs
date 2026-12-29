@@ -15,13 +15,15 @@ use tokio::sync::mpsc;
 const SECRET: &str = "a-secret-that-is-long-enough-to-be-accepted";
 
 async fn start(extra: &[(&str, &str)]) -> Server {
-    let free = |_| std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let tcp = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Asked for separately: Windows reserves different ranges for UDP.
+    let udp = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut vars = vec![
         ("MEETKIT_KEYS".to_string(), format!("key:{SECRET}")),
         ("MEETKIT_BIND_IP".into(), "127.0.0.1".into()),
-        ("PORT".into(), free(0).to_string()),
-        ("MEETKIT_TCP_PORT".into(), free(1).to_string()),
-        ("MEETKIT_UDP_PORT".into(), free(2).to_string()),
+        ("PORT".into(), tcp().to_string()),
+        ("MEETKIT_TCP_PORT".into(), tcp().to_string()),
+        ("MEETKIT_UDP_PORT".into(), udp().to_string()),
     ];
     vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     let get = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
@@ -30,8 +32,7 @@ async fn start(extra: &[(&str, &str)]) -> Server {
 
 fn token(identity: &str, grants: Grants) -> String {
     let exp = now_ms() / 1_000 + 600;
-    let claims =
-        Claims { iss: "key".into(), sub: identity.into(), exp, grants, ..Default::default() };
+    let claims = Claims { iss: "key".into(), sub: identity.into(), exp, grants, ..Default::default() };
     sign_token(&claims, SECRET)
 }
 
@@ -84,14 +85,14 @@ struct Api {
 impl Api {
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         let method = method.parse().unwrap();
-        let mut r = reqwest::Client::new()
-            .request(method, format!("{}{path}", self.base))
-            .bearer_auth(&self.token);
+        let mut r =
+            reqwest::Client::new().request(method, format!("{}{path}", self.base)).bearer_auth(&self.token);
         if let Some(b) = body {
             r = r.header("content-type", "application/json").body(b.to_string());
         }
         let r = r.send().await.unwrap();
         let status = r.status().as_u16();
+        assert_eq!(r.headers()["cache-control"], "no-store", "a CDN may keep {path}");
         let text = r.text().await.unwrap();
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
@@ -153,11 +154,9 @@ async fn a_backend_runs_a_meeting() {
 
     let mute = json!({ "type": "mute", "identity": "ann", "source": "microphone" });
     assert_eq!(api.call("POST", "/v1/rooms/standup/actions", Some(mute)).await.0, 200);
-    ann.wait("the mute", |s| {
-        (s.count(|m| matches!(m, ServerMessage::ForceMuted { .. })) == 1).then_some(())
-    })
-    .await
-    .unwrap();
+    ann.wait("the mute", |s| (s.count(|m| matches!(m, ServerMessage::ForceMuted { .. })) == 1).then_some(()))
+        .await
+        .unwrap();
     let data = json!({ "topic": "note", "payload": "aGk=", "to": ["bob"] });
     assert_eq!(api.call("POST", "/v1/rooms/standup/data", Some(data)).await.0, 204);
     bob.wait("the data", |s| {
@@ -206,7 +205,8 @@ async fn tokens_are_enforced() {
     assert_eq!(reason(token("x", room(false))).await, DisconnectReason::InvalidToken);
     let no_room = Grants { room_join: true, ..Default::default() };
     assert_eq!(reason(token("x", no_room)).await, DisconnectReason::InvalidToken);
-    let expired = Claims { iss: "key".into(), sub: "x".into(), exp: 1, grants: room(true), ..Default::default() };
+    let expired =
+        Claims { iss: "key".into(), sub: "x".into(), exp: 1, grants: room(true), ..Default::default() };
     assert_eq!(reason(sign_token(&expired, SECRET)).await, DisconnectReason::InvalidToken);
 
     // An expired token can't start a session, but can resume one.
@@ -286,6 +286,7 @@ async fn recordings_and_live_streams() {
         let r = get(url.into()).await.unwrap();
         if r.status() == 200 {
             assert_eq!(r.headers()["access-control-allow-origin"], "*");
+            assert_eq!(r.headers()["cache-control"], "public, max-age=1");
             playlist = r.text().await.unwrap();
             if playlist.contains("1.m4s") {
                 break;
@@ -297,11 +298,23 @@ async fn recordings_and_live_streams() {
     for file in ["init.mp4", "0.m4s", "1.m4s"] {
         joined.extend(get(format!("{stream}{file}")).await.unwrap().bytes().await.unwrap());
     }
-    assert_eq!(get(format!("{stream}99.m4s")).await.unwrap().status(), 404);
+    let early = get(format!("{stream}99.m4s")).await.unwrap();
+    assert_eq!(
+        (early.status().as_u16(), &early.headers()["cache-control"]),
+        (404, &"no-store".parse().unwrap())
+    );
     let copy = dir.join("stream.mp4");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&copy, joined).unwrap();
-    let args = ["-v", "warning", "-show_entries", "stream=codec_name,nb_read_frames", "-count_frames", "-of", "json"];
+    let args = [
+        "-v",
+        "warning",
+        "-show_entries",
+        "stream=codec_name,nb_read_frames",
+        "-count_frames",
+        "-of",
+        "json",
+    ];
     let out = std::process::Command::new("ffprobe").args(args).arg(&copy).output().unwrap();
     assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();

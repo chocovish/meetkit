@@ -55,8 +55,14 @@ impl Signal {
 #[derive(Clone)]
 pub enum Publish {
     /// Simulcast layers, smallest first.
-    Video { source: TrackSource, layers: Vec<Arc<Clip>> },
-    Audio { source: TrackSource, tone: Tone },
+    Video {
+        source: TrackSource,
+        layers: Vec<Arc<Clip>>,
+    },
+    Audio {
+        source: TrackSource,
+        tone: Tone,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -117,8 +123,7 @@ impl State {
     fn apply(&mut self, m: &ServerMessage) {
         match m {
             ServerMessage::Joined(j) => {
-                self.participants =
-                    j.participants.iter().map(|p| (p.identity.clone(), p.clone())).collect();
+                self.participants = j.participants.iter().map(|p| (p.identity.clone(), p.clone())).collect();
                 self.joined = Some((**j).clone());
             }
             ServerMessage::ParticipantJoined { participant }
@@ -158,6 +163,7 @@ impl State {
 
 enum Command {
     Restart { fresh: bool },
+    KeepLayers(usize),
     Stop,
 }
 
@@ -180,14 +186,7 @@ impl Bot {
         let tx = signal.tx.clone();
         let runner = rtc::Runner::new(identity.to_owned(), signal, options, state.clone(), notify);
         tokio::spawn(runner.run(command_rx));
-        Self {
-            identity: identity.to_owned(),
-            state,
-            changed,
-            signal: tx,
-            commands,
-            next_id: 1.into(),
-        }
+        Self { identity: identity.to_owned(), state, changed, signal: tx, commands, next_id: 1.into() }
     }
 
     pub fn send(&self, message: ClientMessage) {
@@ -249,7 +248,11 @@ impl Bot {
                 let s = self.state.lock();
                 bail!(
                     "{} waited {limit:?} for {what}. connected: pub {} sub {}, received: {:?}, slots: {:?}",
-                    self.identity, s.publisher_connected, s.subscriber_connected, s.received, s.slots
+                    self.identity,
+                    s.publisher_connected,
+                    s.subscriber_connected,
+                    s.received,
+                    s.slots
                 );
             }
         }
@@ -258,6 +261,11 @@ impl Bot {
     /// Rebuild the connections, as after a network change.
     pub fn restart(&self, fresh: bool) {
         let _ = self.commands.send(Command::Restart { fresh });
+    }
+
+    /// Send only the smallest `n` sizes of each video, as browsers do when short of bandwidth.
+    pub fn keep_layers(&self, n: usize) {
+        let _ = self.commands.send(Command::KeepLayers(n));
     }
 
     /// Vanish without a goodbye.

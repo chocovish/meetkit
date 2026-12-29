@@ -91,6 +91,8 @@ function checkSync(file, crop = "64:64:320:180") {
   console.log(path(file).split(/[\\/]/).pop(), "beeps after flashes, in ms:", pairs.join(" "));
   assert.ok(pairs.length >= 5 && pairs.length >= flashes.length - 2, `${flashes} / ${beeps}`);
   assert.ok(pairs.every((ms) => Math.abs(ms) < 80), pairs.join(" "));
+  // The rest must be silent. A bad decoder cracks when a sender pauses.
+  assert.ok(beeps.length <= flashes.length + 1, `stray sounds: ${flashes} / ${beeps}`);
   // Not the first ones, which browsers send in low quality.
   return seen.filter(([, g]) => g < 100).at(-10);
 }

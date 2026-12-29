@@ -29,8 +29,7 @@ impl Colour {
     pub const MAGENTA: Self = Self(106, 202, 222);
     pub const CYAN: Self = Self(170, 166, 16);
     pub const WHITE: Self = Self(235, 128, 128);
-    pub const ALL: [Self; 6] =
-        [Self::RED, Self::GREEN, Self::BLUE, Self::YELLOW, Self::MAGENTA, Self::CYAN];
+    pub const ALL: [Self; 6] = [Self::RED, Self::GREEN, Self::BLUE, Self::YELLOW, Self::MAGENTA, Self::CYAN];
 }
 
 /// One second of encoded H.264, starting with a keyframe.
@@ -58,8 +57,7 @@ impl Clip {
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
             .skip_frames(false)
             .num_threads(1);
-        let mut encoder =
-            Encoder::with_api_config(OpenH264API::from_source(), config).expect("encoder");
+        let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), config).expect("encoder");
         let mut y = vec![0u8; w * h];
         let mut u = vec![0u8; w * h / 4];
         let mut v = vec![0u8; w * h / 4];
@@ -128,7 +126,7 @@ impl Tone {
     }
 
     fn encode(sample: impl Fn(f32) -> f32) -> Self {
-        use unsafe_libopus::*;
+        use opusic_sys::*;
         const FRAME: usize = 960;
         let mut packets = vec![];
         // SAFETY: the encoder is created, used and destroyed here with buffers of the stated size.

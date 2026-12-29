@@ -55,8 +55,9 @@ impl Hls {
     pub fn file(&self, name: &str) -> Option<(Bytes, &'static str)> {
         let s = self.state.lock();
         match name {
-            "live.m3u8" => (!s.segments.is_empty())
-                .then(|| (s.playlist().into(), "application/vnd.apple.mpegurl")),
+            "live.m3u8" => {
+                (!s.segments.is_empty()).then(|| (s.playlist().into(), "application/vnd.apple.mpegurl"))
+            }
             "init.mp4" => (!s.init.is_empty()).then(|| (s.init.clone(), "video/mp4")),
             _ => {
                 let number: u64 = name.strip_suffix(".m4s")?.parse().ok()?;

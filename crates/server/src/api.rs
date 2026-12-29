@@ -6,7 +6,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequestParts, Path, State, WebSocketUpgrade};
 use axum::http::request::Parts;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -39,7 +40,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/recordings/{id}/stop", post(stop_recording))
         .route("/v1/render", post(render))
         .route("/hls/{id}/{file}", get(hls))
+        .layer(map_response(no_store))
         .with_state(app)
+}
+
+/// Answers depend on who asks and when, so a CDN in front of us must not keep them. Only the HLS
+/// files say otherwise.
+async fn no_store(mut r: Response) -> Response {
+    r.headers_mut().entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    r
 }
 
 pub struct Error(StatusCode, String);
@@ -167,20 +176,12 @@ async fn list_rooms(State(app): Shared, auth: Auth) -> Result<Json<Vec<RoomInfo>
     Ok(Json(app.node.rooms().await))
 }
 
-async fn get_room(
-    State(app): Shared,
-    auth: Auth,
-    Path(room): Path<String>,
-) -> Result<Json<RoomInfo>, Error> {
+async fn get_room(State(app): Shared, auth: Auth, Path(room): Path<String>) -> Result<Json<RoomInfo>, Error> {
     auth.check(auth.0.room_list || auth.0.room_admin, Some(&room))?;
     Ok(Json(app.node.room(&room)?.info().await?))
 }
 
-async fn end_room(
-    State(app): Shared,
-    auth: Auth,
-    Path(room): Path<String>,
-) -> Result<StatusCode, Error> {
+async fn end_room(State(app): Shared, auth: Auth, Path(room): Path<String>) -> Result<StatusCode, Error> {
     auth.check(auth.0.room_create || auth.0.room_admin, Some(&room))?;
     app.node.room(&room)?.moderate(ModerationAction::End).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -269,11 +270,7 @@ async fn get_recording(
     found.map(Json).ok_or(Error(StatusCode::NOT_FOUND, "no such recording".into()))
 }
 
-async fn stop_recording(
-    State(app): Shared,
-    auth: Auth,
-    Path(id): Path<String>,
-) -> Result<StatusCode, Error> {
+async fn stop_recording(State(app): Shared, auth: Auth, Path(id): Path<String>) -> Result<StatusCode, Error> {
     let found = recordings::find(&app, &id).await;
     auth.check(auth.0.room_record, Some(found.as_ref().map_or("", |r| &r.room)))?;
     let recorder = app.recorder.as_ref().ok_or_else(no_recorder)?;
@@ -297,11 +294,7 @@ struct Render {
     options: RecordingOptions,
 }
 
-async fn render(
-    State(app): Shared,
-    auth: Auth,
-    body: Body<Render>,
-) -> Result<Json<RecordingInfo>, Error> {
+async fn render(State(app): Shared, auth: Auth, body: Body<Render>) -> Result<Json<RecordingInfo>, Error> {
     let Json(r) = body?;
     // It can read and write anywhere in the storage, so a token for one room isn't enough.
     auth.check(auth.0.room_record, None)?;
@@ -321,10 +314,6 @@ async fn hls(State(app): Shared, Path((id, file)): Path<(String, String)>) -> Re
     let Some((data, kind)) = found else { return (StatusCode::NOT_FOUND, [open]).into_response() };
     // The playlist changes with every segment, everything else never.
     let cache = if file.ends_with(".m3u8") { "public, max-age=1" } else { "public, max-age=3600" };
-    let headers = [
-        (header::CONTENT_TYPE, kind),
-        (header::CACHE_CONTROL, cache),
-        open,
-    ];
+    let headers = [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, cache), open];
     (headers, data).into_response()
 }

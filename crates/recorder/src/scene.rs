@@ -124,12 +124,9 @@ impl Scene {
         }
         match self.members.iter_mut().find(|m| m.identity == p.identity) {
             Some(m) => (m.name, m.role) = (p.name, p.role),
-            None => self.members.push(Member {
-                identity: p.identity,
-                name: p.name,
-                role: p.role,
-                tracks: vec![],
-            }),
+            None => {
+                self.members.push(Member { identity: p.identity, name: p.name, role: p.role, tracks: vec![] })
+            }
         }
     }
 
@@ -178,7 +175,9 @@ impl Scene {
     pub fn audio_tracks(&self) -> impl Iterator<Item = u32> {
         self.on_stage()
             .filter(|m| self.solo.as_ref().is_none_or(|s| *s == m.identity))
-            .flat_map(|m| &m.tracks).filter(|t| t.kind == TrackKind::Audio).map(|t| t.key)
+            .flat_map(|m| &m.tracks)
+            .filter(|t| t.kind == TrackKind::Audio)
+            .map(|t| t.key)
     }
 
     pub fn video_tracks(&self) -> impl Iterator<Item = u32> {
@@ -278,9 +277,7 @@ impl Scene {
         let shown: Vec<&Member> = self
             .on_stage()
             .filter(|m| {
-                self.show_camera_off
-                    || m.video(What::Camera).is_some()
-                    || m.video(What::Screen).is_some()
+                self.show_camera_off || m.video(What::Camera).is_some() || m.video(What::Screen).is_some()
             })
             .collect();
         let people: Vec<Person> = shown
@@ -292,13 +289,7 @@ impl Scene {
             })
             .collect();
         let find = |id: Option<&str>| shown.iter().position(|m| Some(m.identity.as_str()) == id);
-        let tiles = arrange(
-            layout,
-            frame,
-            &people,
-            find(active),
-            find(self.spotlight.as_deref()),
-        );
+        let tiles = arrange(layout, frame, &people, find(active), find(self.spotlight.as_deref()));
         tiles
             .into_iter()
             .map(|tile| {

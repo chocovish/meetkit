@@ -98,6 +98,21 @@ async fn video_size_follows_the_viewer_and_unused_layers_stop() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_size_that_the_sender_drops_is_replaced_quickly() {
+    let s = server().await;
+    let a = s.join("r", "ann", vec![camera(Colour::RED)]).await;
+    let b = s.join("r", "bob", vec![]).await;
+    waits_for_size(&b, "ann", (640, 360)).await;
+    a.keep_layers(1);
+    let stopped = std::time::Instant::now();
+    waits_for_size(&b, "ann", (320, 180)).await;
+    let gap = stopped.elapsed().as_millis();
+    assert!(gap < 800, "the picture stood still for {gap} ms");
+    a.keep_layers(3);
+    waits_for_size(&b, "ann", (640, 360)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_the_loudest_are_forwarded_and_slots_move() {
     let s = server().await;
     let mut talkers = vec![];
@@ -112,11 +127,9 @@ async fn only_the_loudest_are_forwarded_and_slots_move() {
             names.filter(on).map(|n| n.to_string()).collect()
         })
     };
-    l.wait("three voices", |s| {
-        (s.received.values().filter(|r| r.frames > 20).count() >= 3).then_some(())
-    })
-    .await
-    .unwrap();
+    l.wait("three voices", |s| (s.received.values().filter(|r| r.frames > 20).count() >= 3).then_some(()))
+        .await
+        .unwrap();
     pause(1_000).await;
     let first = heard(&l);
     assert_eq!(first.len(), 3, "{first:?}");

@@ -46,8 +46,7 @@ fn args() -> Result<Args> {
             _ => plain.push(x),
         }
     }
-    let [url, key, secret] =
-        plain.try_into().ok().context("usage: meetkit-load URL KEY SECRET [options]")?;
+    let [url, key, secret] = plain.try_into().ok().context("usage: meetkit-load URL KEY SECRET [options]")?;
     (a.url, a.key, a.secret) = (url, key, secret);
     Ok(a)
 }

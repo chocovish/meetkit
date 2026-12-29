@@ -20,6 +20,7 @@ pub struct ClientEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[ts(optional_fields)]
+#[allow(clippy::large_enum_variant)] // rare and short-lived
 pub enum ClientMessage {
     /// Must be the first message. The token travels here so it never appears in a URL or log.
     Join {
@@ -36,7 +37,9 @@ pub enum ClientMessage {
         delivery: Delivery,
     },
     /// Change how you watch. Only for those who can't publish.
-    SetDelivery { delivery: Delivery },
+    SetDelivery {
+        delivery: Delivery,
+    },
     /// New SDP offer for the publishing connection. `tracks` lists what this offer adds.
     Publish {
         sdp: String,
@@ -46,10 +49,18 @@ pub enum ClientMessage {
         #[ts(as = "Option<bool>")]
         fresh: bool,
     },
-    Unpublish { sid: String },
-    SetMuted { sid: String, muted: bool },
+    Unpublish {
+        sid: String,
+    },
+    SetMuted {
+        sid: String,
+        muted: bool,
+    },
     /// Answer to `subscriberOffer`.
-    Answer { offer_id: u32, sdp: String },
+    Answer {
+        offer_id: u32,
+        sdp: String,
+    },
     /// Repair the subscriber connection after a network change. The server answers with a
     /// `subscriberOffer`.
     RestartIce {
@@ -58,9 +69,14 @@ pub enum ClientMessage {
         #[ts(as = "Option<bool>")]
         fresh: bool,
     },
-    Candidate { target: PeerTarget, candidate: String },
+    Candidate {
+        target: PeerTarget,
+        candidate: String,
+    },
     /// What each video element needs right now.
-    Subscriptions { tracks: Vec<TrackDemand> },
+    Subscriptions {
+        tracks: Vec<TrackDemand>,
+    },
     SendData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         topic: Option<String>,
@@ -77,11 +93,26 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
     },
-    React { emoji: String },
-    RaiseHand { raised: bool },
-    AskQuestion { text: String, #[serde(default)] #[ts(as = "Option<bool>")] anonymous: bool },
-    UpvoteQuestion { question_id: String, upvoted: bool },
-    VotePoll { poll_id: String, choices: Vec<u32> },
+    React {
+        emoji: String,
+    },
+    RaiseHand {
+        raised: bool,
+    },
+    AskQuestion {
+        text: String,
+        #[serde(default)]
+        #[ts(as = "Option<bool>")]
+        anonymous: bool,
+    },
+    UpvoteQuestion {
+        question_id: String,
+        upvoted: bool,
+    },
+    VotePoll {
+        poll_id: String,
+        choices: Vec<u32>,
+    },
     UpdateSelf {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
@@ -91,8 +122,12 @@ pub enum ClientMessage {
         attributes: Option<BTreeMap<String, String>>,
     },
     /// Needs moderation rights. The HTTP API accepts the same actions.
-    Moderate { action: ModerationAction },
-    Ping { t: f64 },
+    Moderate {
+        action: ModerationAction,
+    },
+    Ping {
+        t: f64,
+    },
     Leave,
 }
 
@@ -159,6 +194,7 @@ pub struct TrackDemand {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[ts(optional_fields)]
+#[allow(clippy::large_enum_variant)] // rare and short-lived
 pub enum ModerationAction {
     /// Mutes one track, or every track of `source` when `sid` is unset.
     Mute {
@@ -171,7 +207,10 @@ pub enum ModerationAction {
     /// Mutes everyone's microphone except moderators'.
     MuteAll,
     /// Asks someone to turn a device on. They decide.
-    RequestUnmute { identity: String, source: TrackSource },
+    RequestUnmute {
+        identity: String,
+        source: TrackSource,
+    },
     Remove {
         identity: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,33 +220,55 @@ pub enum ModerationAction {
         #[ts(as = "Option<bool>")]
         ban: bool,
     },
-    SetRole { identity: String, role: Role },
-    SetPermissions { identity: String, can_publish_sources: Vec<TrackSource> },
-    Admit { identity: String },
+    SetRole {
+        identity: String,
+        role: Role,
+    },
+    SetPermissions {
+        identity: String,
+        can_publish_sources: Vec<TrackSource>,
+    },
+    Admit {
+        identity: String,
+    },
     AdmitAll,
-    Deny { identity: String },
-    SetLocked { locked: bool },
-    SetWaitingRoom { enabled: bool },
+    Deny {
+        identity: String,
+    },
+    SetLocked {
+        locked: bool,
+    },
+    SetWaitingRoom {
+        enabled: bool,
+    },
     Spotlight {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<String>,
     },
-    LowerHand { identity: String },
+    LowerHand {
+        identity: String,
+    },
     SetChat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         slow_mode: Option<u32>,
     },
-    DeleteChat { message_id: String },
-    SetMetadata { metadata: String },
+    DeleteChat {
+        message_id: String,
+    },
+    SetMetadata {
+        metadata: String,
+    },
     /// `answer` is optional: leave it out when it was answered aloud.
     AnswerQuestion {
         question_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answer: Option<String>,
     },
-    DismissQuestion { question_id: String },
+    DismissQuestion {
+        question_id: String,
+    },
     CreatePoll {
         question: String,
         options: Vec<String>,
@@ -219,15 +280,27 @@ pub enum ModerationAction {
         #[ts(as = "Option<bool>")]
         live_results: bool,
     },
-    ClosePoll { poll_id: String },
+    ClosePoll {
+        poll_id: String,
+    },
     /// Bring a webinar on air.
     GoLive,
     /// End the room for everyone.
     End,
-    StartRecording { options: RecordingOptions },
-    StopRecording { recording_id: String },
-    PauseRecording { recording_id: String, paused: bool },
-    SetRecordingLayout { recording_id: String, layout: Layout },
+    StartRecording {
+        options: RecordingOptions,
+    },
+    StopRecording {
+        recording_id: String,
+    },
+    PauseRecording {
+        recording_id: String,
+        paused: bool,
+    },
+    SetRecordingLayout {
+        recording_id: String,
+        layout: Layout,
+    },
 }
 
 impl ModerationAction {
@@ -402,30 +475,67 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         created: Option<String>,
     },
-    Pong { t: f64 },
+    Pong {
+        t: f64,
+    },
 
-    PublisherAnswer { sdp: String, tracks: Vec<PublishedTrack> },
+    PublisherAnswer {
+        sdp: String,
+        tracks: Vec<PublishedTrack>,
+    },
     SubscriberOffer {
         offer_id: u32,
         sdp: String,
         /// Build a new connection for this offer and drop the old one.
         fresh: bool,
     },
-    Slots { slots: Vec<SlotMapping> },
+    Slots {
+        slots: Vec<SlotMapping>,
+    },
     /// Simulcast layers someone is watching. Pause the others to save upload.
-    WantedLayers { sid: String, rids: Vec<String> },
+    WantedLayers {
+        sid: String,
+        rids: Vec<String>,
+    },
     /// Sent when bandwidth forces a video to stop, and again when it resumes.
-    TrackPaused { sid: String, paused: bool },
+    TrackPaused {
+        sid: String,
+        paused: bool,
+    },
 
-    ParticipantJoined { participant: ParticipantInfo },
-    ParticipantUpdated { participant: ParticipantInfo },
-    ParticipantLeft { identity: String },
-    ParticipantCount { participants: u32, attendees: u32 },
-    TrackPublished { identity: String, track: TrackInfo },
-    TrackUnpublished { identity: String, sid: String },
-    TrackMuted { identity: String, sid: String, muted: bool },
-    ActiveSpeakers { speakers: Vec<Speaker> },
-    ConnectionQuality { identity: String, quality: ConnectionQuality },
+    ParticipantJoined {
+        participant: ParticipantInfo,
+    },
+    ParticipantUpdated {
+        participant: ParticipantInfo,
+    },
+    ParticipantLeft {
+        identity: String,
+    },
+    ParticipantCount {
+        participants: u32,
+        attendees: u32,
+    },
+    TrackPublished {
+        identity: String,
+        track: TrackInfo,
+    },
+    TrackUnpublished {
+        identity: String,
+        sid: String,
+    },
+    TrackMuted {
+        identity: String,
+        sid: String,
+        muted: bool,
+    },
+    ActiveSpeakers {
+        speakers: Vec<Speaker>,
+    },
+    ConnectionQuality {
+        identity: String,
+        quality: ConnectionQuality,
+    },
 
     Data {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -434,19 +544,44 @@ pub enum ServerMessage {
         topic: Option<String>,
         payload: String,
     },
-    Chat { message: ChatMessage },
-    ChatDeleted { message_id: String },
-    Reaction { from: String, emoji: String },
-    Question { question: Question },
-    QuestionRemoved { question_id: String },
-    Poll { poll: Poll },
+    Chat {
+        message: ChatMessage,
+    },
+    ChatDeleted {
+        message_id: String,
+    },
+    Reaction {
+        from: String,
+        emoji: String,
+    },
+    Question {
+        question: Question,
+    },
+    QuestionRemoved {
+        question_id: String,
+    },
+    Poll {
+        poll: Poll,
+    },
 
-    RoomUpdated { room: RoomInfo },
-    WaitingRoom { waiting: Vec<WaitingParticipant> },
-    Recording { recording: RecordingInfo },
+    RoomUpdated {
+        room: RoomInfo,
+    },
+    WaitingRoom {
+        waiting: Vec<WaitingParticipant>,
+    },
+    Recording {
+        recording: RecordingInfo,
+    },
     /// A moderator muted you. Turn the device off locally too.
-    ForceMuted { sid: String, by: Option<String> },
-    UnmuteRequested { source: TrackSource, by: Option<String> },
+    ForceMuted {
+        sid: String,
+        by: Option<String>,
+    },
+    UnmuteRequested {
+        source: TrackSource,
+        by: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -462,8 +597,7 @@ mod tests {
 
     #[test]
     fn envelope_with_and_without_id() {
-        let e: ClientEnvelope =
-            serde_json::from_str(r#"{"id":4,"type":"raiseHand","raised":true}"#).unwrap();
+        let e: ClientEnvelope = serde_json::from_str(r#"{"id":4,"type":"raiseHand","raised":true}"#).unwrap();
         assert_eq!(e.id, Some(4));
         assert!(matches!(e.message, ClientMessage::RaiseHand { raised: true }));
         let e: ClientEnvelope = serde_json::from_str(r#"{"type":"leave"}"#).unwrap();
@@ -497,19 +631,56 @@ mod tests {
             )*};
         }
         export!(
-            RoomKind, Role, Stage, TrackKind, TrackSource, VideoCodec, Layer, TrackInfo,
-            Permissions, ConnectionQuality, ParticipantInfo, RoomConfig, AutoRecord, RoomInfo,
-            Grants, Claims, Layout, PresenterPosition, CustomTile, TileContent, Fit,
-            RecordingMode, StorageTarget, RecordingOptions, RecordingStatus, RecordingInfo,
-            RecordingFile, WebhookEvent, WebhookKind, ClientEnvelope, ClientMessage, AutoSubscribe, Delivery,
-            PeerTarget, PublishTrack, TrackDemand, ModerationAction, ChatMessage, Question, Poll,
-            Speaker, SlotMapping, IceServer, WaitingParticipant, DisconnectReason, JoinedState,
-            ServerMessage, PublishedTrack,
+            RoomKind,
+            Role,
+            Stage,
+            TrackKind,
+            TrackSource,
+            VideoCodec,
+            Layer,
+            TrackInfo,
+            Permissions,
+            ConnectionQuality,
+            ParticipantInfo,
+            RoomConfig,
+            AutoRecord,
+            RoomInfo,
+            Grants,
+            Claims,
+            Layout,
+            PresenterPosition,
+            CustomTile,
+            TileContent,
+            Fit,
+            RecordingMode,
+            StorageTarget,
+            RecordingOptions,
+            RecordingStatus,
+            RecordingInfo,
+            RecordingFile,
+            WebhookEvent,
+            WebhookKind,
+            ClientEnvelope,
+            ClientMessage,
+            AutoSubscribe,
+            Delivery,
+            PeerTarget,
+            PublishTrack,
+            TrackDemand,
+            ModerationAction,
+            ChatMessage,
+            Question,
+            Poll,
+            Speaker,
+            SlotMapping,
+            IceServer,
+            WaitingParticipant,
+            DisconnectReason,
+            JoinedState,
+            ServerMessage,
+            PublishedTrack,
         );
-        out.push_str(&format!(
-            "\nexport const PROTOCOL_VERSION = {};\n",
-            crate::PROTOCOL_VERSION
-        ));
+        out.push_str(&format!("\nexport const PROTOCOL_VERSION = {};\n", crate::PROTOCOL_VERSION));
         for sdk in ["client", "server"] {
             let root = env!("CARGO_MANIFEST_DIR");
             let path = format!("{root}/../../sdk/{sdk}/src/protocol.gen.ts");

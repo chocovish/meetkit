@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -35,7 +35,7 @@ libc = "0.2"
 openh264 = "0.9"
 vp8-decoder = "0.1"
 fdk-aac = "0.8"
-unsafe-libopus = "0.2"
+opusic-sys = "0.7"
 cosmic-text = "0.14"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 parking_lot = "0.12"

@@ -81,9 +81,7 @@ pub fn allocate(budget: u64, requests: &[Request]) -> Allocation {
 /// Smallest layer that still looks sharp at the given size.
 pub fn layer_for_size(layers: &[Layer], width: u32, height: u32) -> usize {
     // A tile a little larger than the layer is fine; scaling up by 20% is hard to notice.
-    let enough = |l: &Layer| {
-        l.width as f32 * 1.2 >= width as f32 || l.height as f32 * 1.2 >= height as f32
-    };
+    let enough = |l: &Layer| l.width as f32 * 1.2 >= width as f32 || l.height as f32 * 1.2 >= height as f32;
     layers.iter().position(enough).unwrap_or(layers.len().saturating_sub(1))
 }
 

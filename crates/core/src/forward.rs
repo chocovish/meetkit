@@ -84,6 +84,25 @@ pub fn vp8_payload_offset(p: &[u8]) -> Option<usize> {
     (i < p.len()).then_some(i)
 }
 
+/// Finds the packets at which someone can start to receive a stream.
+#[derive(Debug, Default)]
+pub struct Entrance {
+    newest: Option<u64>,
+}
+
+impl Entrance {
+    /// Call for every packet of the stream.
+    pub fn opens(&mut self, codec: Codec, seq: u64, payload: &[u8]) -> bool {
+        // When a keyframe's first packet was lost and comes late, the packets after it are already gone.
+        // Starting there would leave a hole that can't be filled. The next keyframe will do.
+        let late = self.newest.is_some_and(|n| seq <= n);
+        if !late {
+            self.newest = Some(seq);
+        }
+        !late && is_keyframe_start(codec, payload)
+    }
+}
+
 /// Maps one or more source streams onto a single outgoing one.
 #[derive(Debug)]
 pub struct Munger {
@@ -229,6 +248,18 @@ mod tests {
     }
 
     #[test]
+    fn a_keyframe_whose_start_comes_late_is_not_an_entrance() {
+        let (key, delta) = ([0x67, 1, 2], [0x41, 1, 2]);
+        let mut e = Entrance::default();
+        assert!(e.opens(Codec::H264, 10, &key));
+        assert!(!e.opens(Codec::H264, 11, &delta));
+        // 12 starts a keyframe, but got lost and is sent again after 13.
+        assert!(!e.opens(Codec::H264, 13, &delta));
+        assert!(!e.opens(Codec::H264, 12, &key));
+        assert!(e.opens(Codec::H264, 14, &key));
+    }
+
+    #[test]
     fn detects_vp8_keyframes() {
         assert!(is_keyframe_start(Codec::Vp8, &[0x10, 0x00, 0, 0]));
         assert!(!is_keyframe_start(Codec::Vp8, &[0x10, 0x01, 0, 0]), "inter frame");
@@ -270,9 +301,8 @@ mod tests {
 
     #[test]
     fn vp8_picture_ids_continue_across_a_switch() {
-        let packet = |pic: u16, tl0: u8| {
-            vec![0x90, 0xe0, 0x80 | (pic >> 8) as u8, pic as u8, tl0, 0, 0x00, 0]
-        };
+        let packet =
+            |pic: u16, tl0: u8| vec![0x90, 0xe0, 0x80 | (pic >> 8) as u8, pic as u8, tl0, 0, 0x00, 0];
         let t = Instant::now();
         let mut m = Munger::new(90_000, 1);
         let first = packet(300, 9);

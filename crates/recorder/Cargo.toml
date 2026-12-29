@@ -12,7 +12,7 @@ meetkit-protocol.workspace = true
 openh264.workspace = true
 vp8-decoder.workspace = true
 fdk-aac.workspace = true
-unsafe-libopus.workspace = true
+opusic-sys.workspace = true
 cosmic-text.workspace = true
 image.workspace = true
 rusty-s3.workspace = true
@@ -24,6 +24,12 @@ serde_json.workspace = true
 parking_lot.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+x264-sys = { version = "0.2", optional = true }
+
+[features]
+# Better pictures at the same size. Needs libx264 to build. For your own servers only: x264's GPL and
+# the licence of the AAC encoder contradict each other, so you may not hand the result to others.
+x264 = ["dep:x264-sys"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

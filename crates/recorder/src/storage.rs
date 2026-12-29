@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 use meetkit_protocol::{RecordingFile, RecordingInfo, RecordingStatus, StorageTarget, now_ms};
 use parking_lot::Mutex;
 use reqwest::{Method, StatusCode, header};
-use rusty_s3::actions::{
-    CreateMultipartUpload, ListObjectsV2, ListParts, S3Action,
-};
+use rusty_s3::actions::{CreateMultipartUpload, ListObjectsV2, ListParts, S3Action};
 use rusty_s3::{Bucket, Credentials, UrlStyle};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
@@ -80,8 +78,8 @@ impl Storage {
         };
         let url = endpoint.parse().map_err(|e| format!("storage endpoint: {e}"))?;
         let style = if *path_style { UrlStyle::Path } else { UrlStyle::VirtualHost };
-        let bucket = Bucket::new(url, style, bucket.clone(), region.clone())
-            .map_err(|e| format!("storage: {e}"))?;
+        let bucket =
+            Bucket::new(url, style, bucket.clone(), region.clone()).map_err(|e| format!("storage: {e}"))?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
@@ -229,12 +227,8 @@ impl S3 {
 
     async fn complete(&self, path: &str, id: &str, etags: &[String]) -> Result<(), String> {
         let tags = etags.iter().map(String::as_str);
-        let action =
-            self.bucket.complete_multipart_upload(Some(&self.credentials), path, id, tags.clone());
-        let body = self
-            .bucket
-            .complete_multipart_upload(Some(&self.credentials), path, id, tags)
-            .body();
+        let action = self.bucket.complete_multipart_upload(Some(&self.credentials), path, id, tags.clone());
+        let body = self.bucket.complete_multipart_upload(Some(&self.credentials), path, id, tags).body();
         let r = self.send(Method::POST, action, body.into_bytes(), None).await?;
         // This one request can fail with status 200.
         let text = String::from_utf8_lossy(&r.body);
@@ -310,8 +304,8 @@ impl S3 {
                 action.set_part_number_marker(m);
             }
             let r = self.send(Method::GET, action, vec![], None).await?;
-            let page = ListParts::parse_response(&String::from_utf8_lossy(&r.body))
-                .map_err(|e| e.to_string())?;
+            let page =
+                ListParts::parse_response(&String::from_utf8_lossy(&r.body)).map_err(|e| e.to_string())?;
             for p in &page.parts {
                 // Parts upload in order, but stop at a gap to be sure.
                 if p.number as usize == etags.len() + 1 {
@@ -344,8 +338,7 @@ fn recovered(mut info: RecordingInfo, path: &str, result: Result<u64, String>) -
         Ok(size) => {
             info!(id = info.id, path, "recovered an interrupted recording");
             info.status = RecordingStatus::Complete;
-            info.files =
-                vec![RecordingFile { path: path.into(), size, duration_ms: info.duration_ms }];
+            info.files = vec![RecordingFile { path: path.into(), size, duration_ms: info.duration_ms }];
             info.error = Some("interrupted: up to a minute at the end may be missing".into());
         }
         Err(e) => {
@@ -372,9 +365,10 @@ fn recover_folder(root: &Path, active: &HashSet<String>, quiet: Duration) -> Vec
             }
             // The journal is beside it, with one more extension.
             let journal = path.with_added_extension("json");
-            let Ok(info) = fs::read(&journal).map_err(drop).and_then(|b| {
-                serde_json::from_slice::<RecordingInfo>(&b).map_err(drop)
-            }) else {
+            let Ok(info) = fs::read(&journal)
+                .map_err(drop)
+                .and_then(|b| serde_json::from_slice::<RecordingInfo>(&b).map_err(drop))
+            else {
                 continue;
             };
             let modified = fs::metadata(&path).and_then(|m| m.modified());
@@ -446,7 +440,16 @@ impl Writer {
             }
             Storage::S3(s3) => Target::S3(Upload::start(s3.clone(), path.clone(), info.clone(), rt)),
         };
-        Ok(Self { path, info, target, first: head, started: false, buffer: vec![], tail_stored: Instant::now(), written: 0 })
+        Ok(Self {
+            path,
+            info,
+            target,
+            first: head,
+            started: false,
+            buffer: vec![],
+            tail_stored: Instant::now(),
+            written: 0,
+        })
     }
 
     /// `length_ms` is how long the recording is with this, in case the server dies.

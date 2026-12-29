@@ -17,10 +17,12 @@ mod social;
 mod speakers;
 pub mod tap;
 
-pub use forward::{is_keyframe_start, Codec};
-pub use net::NetConfig;
-pub use node::{IceServers, JoinOptions, Node, NodeConfig, NodeError, NodeStats, RoomRef, Session, SignalOut};
+pub use forward::{Codec, is_keyframe_start};
 pub use meetkit_protocol as protocol;
+pub use net::NetConfig;
+pub use node::{
+    IceServers, JoinOptions, Node, NodeConfig, NodeError, NodeStats, RoomRef, Session, SignalOut,
+};
 pub use tap::Recorder;
 
 pub(crate) type FxHashMap<K, V> = rustc_hash::FxHashMap<K, V>;

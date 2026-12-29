@@ -281,10 +281,7 @@ impl Room {
             chat_enabled: self.config.chat_enabled,
             chat_slow_mode: self.config.chat_slow_mode,
             // HLS delivery is not something participants need a recording notice for.
-            recording: self
-                .recordings
-                .iter()
-                .any(|r| !r.status.is_finished() && !self.is_hls_only(&r.id)),
+            recording: self.recordings.iter().any(|r| !r.status.is_finished() && !self.is_hls_only(&r.id)),
             spotlight: self.spotlight.clone(),
             hls_url: self.hls_url.clone(),
         }
@@ -330,7 +327,7 @@ impl Room {
         }
     }
 
-    fn to_moderators(&mut self, m: &ServerMessage) {
+    fn tell_moderators(&mut self, m: &ServerMessage) {
         let text = encode(m);
         for p in self.participants.values_mut().filter(|p| p.permissions.can_moderate) {
             p.send_text(&text);
@@ -377,8 +374,7 @@ impl Room {
                 let _ = reply.send(self.info());
             }
             RoomMsg::Participants(reply) => {
-                let mut all: Vec<_> =
-                    self.participants.values().map(|p| p.info(&self.tracks)).collect();
+                let mut all: Vec<_> = self.participants.values().map(|p| p.info(&self.tracks)).collect();
                 all.sort_by_key(|p| p.joined_at);
                 let _ = reply.send(all);
             }
@@ -499,9 +495,7 @@ impl Room {
         let permissions = permissions_for(role, &grants);
         let delivery = match w.delivery {
             _ if permissions.can_publish => Delivery::Webrtc,
-            Delivery::Webrtc if role == Role::Attendee && self.is_full_for_direct_viewers() => {
-                Delivery::Hls
-            }
+            Delivery::Webrtc if role == Role::Attendee && self.is_full_for_direct_viewers() => Delivery::Hls,
             wanted => wanted,
         };
         let key = w.key;
@@ -544,10 +538,7 @@ impl Room {
             self.participants.keys().copied().filter(|t| self.can_see(key, *t)).collect();
         self.participants.get_mut(&key).expect("just added").sees = seen;
         let state = self.joined_state(key, false);
-        self.participants
-            .get_mut(&key)
-            .expect("just added")
-            .send(&ServerMessage::Joined(Box::new(state)));
+        self.participants.get_mut(&key).expect("just added").send(&ServerMessage::Joined(Box::new(state)));
 
         self.sync_visibility_of(key);
         if delivery == Delivery::Webrtc {
@@ -566,9 +557,8 @@ impl Room {
     /// Whether more attendees should watch the HLS stream.
     fn is_full_for_direct_viewers(&self) -> bool {
         let limit = self.config.hls_after as usize;
-        let direct = |p: &&Participant| {
-            p.role == Role::Attendee && p.delivery == Delivery::Webrtc && !p.grants.hidden
-        };
+        let direct =
+            |p: &&Participant| p.role == Role::Attendee && p.delivery == Delivery::Webrtc && !p.grants.hidden;
         limit > 0
             && self.shared.recorder.is_some()
             && self.participants.values().filter(direct).count() >= limit
@@ -582,10 +572,7 @@ impl Room {
         if delivery == Delivery::Hls && p.permissions.can_publish {
             return Err("speakers can't watch over HLS".into());
         }
-        if delivery == Delivery::Webrtc
-            && p.role == Role::Attendee
-            && self.is_full_for_direct_viewers()
-        {
+        if delivery == Delivery::Webrtc && p.role == Role::Attendee && self.is_full_for_direct_viewers() {
             return Err("there is no room for more direct viewers".into());
         }
         self.participants.get_mut(&key).expect("checked by caller").delivery = delivery;
@@ -597,12 +584,8 @@ impl Room {
     fn joined_state(&self, key: u32, resumed: bool) -> JoinedState {
         let p = &self.participants[&key];
         let moderator = p.permissions.can_moderate;
-        let mut participants: Vec<_> = p
-            .sees
-            .iter()
-            .filter_map(|k| self.participants.get(k))
-            .map(|o| o.info(&self.tracks))
-            .collect();
+        let mut participants: Vec<_> =
+            p.sees.iter().filter_map(|k| self.participants.get(k)).map(|o| o.info(&self.tracks)).collect();
         participants.sort_by_key(|o| o.joined_at);
         JoinedState {
             room: self.info(),
@@ -618,12 +601,7 @@ impl Room {
             chat: self.social.chat_for(&p.identity),
             questions: self.social.questions(moderator),
             polls: self.social.polls(moderator),
-            recordings: self
-                .recordings
-                .iter()
-                .filter(|r| !r.status.is_finished())
-                .cloned()
-                .collect(),
+            recordings: self.recordings.iter().filter(|r| !r.status.is_finished()).cloned().collect(),
             waiting: if moderator { self.waiting_list() } else { vec![] },
         }
     }
@@ -668,12 +646,7 @@ impl Room {
         }
     }
 
-    fn handle(
-        &mut self,
-        ctx: &mut Ctx,
-        key: u32,
-        m: ClientMessage,
-    ) -> Result<Option<String>, String> {
+    fn handle(&mut self, ctx: &mut Ctx, key: u32, m: ClientMessage) -> Result<Option<String>, String> {
         let now = Instant::now();
         let p = self.participants.get_mut(&key).expect("checked by caller");
         let chatty = matches!(
@@ -709,9 +682,7 @@ impl Room {
             ClientMessage::Answer { offer_id, sdp } => self.on_answer(ctx, key, offer_id, &sdp)?,
             ClientMessage::RestartIce { fresh } => self.restart_subscriber(ctx, key, fresh),
             ClientMessage::SetDelivery { delivery } => self.set_delivery(ctx, key, delivery)?,
-            ClientMessage::Candidate { target, candidate } => {
-                self.on_candidate(ctx, key, target, &candidate)
-            }
+            ClientMessage::Candidate { target, candidate } => self.on_candidate(ctx, key, target, &candidate),
             ClientMessage::Subscriptions { tracks } => self.on_subscriptions(key, tracks),
             ClientMessage::SendData { topic, payload, to } => {
                 if !p.permissions.can_publish_data {
@@ -837,8 +808,8 @@ impl Room {
     }
 
     fn poll_changed(&mut self, id: &str) {
-        let views = [false, true]
-            .map(|m| self.social.poll(id, m).map(|poll| encode(&ServerMessage::Poll { poll })));
+        let views =
+            [false, true].map(|m| self.social.poll(id, m).map(|poll| encode(&ServerMessage::Poll { poll })));
         self.send_views(views);
     }
 
@@ -856,8 +827,7 @@ impl Room {
         if viewer == target {
             return false;
         }
-        let (Some(v), Some(t)) = (self.participants.get(&viewer), self.participants.get(&target))
-        else {
+        let (Some(v), Some(t)) = (self.participants.get(&viewer), self.participants.get(&target)) else {
             return false;
         };
         if t.grants.hidden {
@@ -872,9 +842,10 @@ impl Room {
 
     fn sync_visibility_of(&mut self, target: u32) {
         let viewers: Vec<u32> = self.participants.keys().copied().collect();
-        let joined = self.participants.get(&target).map(|t| {
-            encode(&ServerMessage::ParticipantJoined { participant: t.info(&self.tracks) })
-        });
+        let joined = self
+            .participants
+            .get(&target)
+            .map(|t| encode(&ServerMessage::ParticipantJoined { participant: t.info(&self.tracks) }));
         for v in viewers {
             self.sync_pair(v, target, joined.as_ref());
         }
@@ -1022,7 +993,7 @@ impl Room {
 
     fn waiting_changed(&mut self) {
         let waiting = self.waiting_list();
-        self.to_moderators(&ServerMessage::WaitingRoom { waiting });
+        self.tell_moderators(&ServerMessage::WaitingRoom { waiting });
     }
 
     fn take_waiting(&mut self, identity: &str) -> Result<Waiting, String> {
@@ -1044,8 +1015,7 @@ impl Room {
         let by_name = by.map(|k| self.participants[&k].name.clone());
         if let Some(k) = by {
             let perms = &self.participants[&k].permissions;
-            let ok =
-                if action.needs_record_grant() { perms.can_record } else { perms.can_moderate };
+            let ok = if action.needs_record_grant() { perms.can_record } else { perms.can_moderate };
             if !ok {
                 return Err("you may not do that".into());
             }
@@ -1111,8 +1081,7 @@ impl Room {
                 }
                 match (key, self.take_waiting(&identity)) {
                     (Ok(key), _) => {
-                        let why =
-                            if ban { DisconnectReason::Banned } else { DisconnectReason::Removed };
+                        let why = if ban { DisconnectReason::Banned } else { DisconnectReason::Removed };
                         self.leave(ctx, key, why, reason);
                     }
                     (Err(_), Ok(w)) => {
@@ -1254,9 +1223,7 @@ impl Room {
                 return self.start_recording(options, false).map(Some);
             }
             A::StopRecording { recording_id } => self.recorder()?.stop(&recording_id)?,
-            A::PauseRecording { recording_id, paused } => {
-                self.recorder()?.pause(&recording_id, paused)?
-            }
+            A::PauseRecording { recording_id, paused } => self.recorder()?.pause(&recording_id, paused)?,
             A::SetRecordingLayout { recording_id, layout } => {
                 RecordingOptions { layout: layout.clone(), ..Default::default() }.validate()?;
                 self.recorder()?.set_layout(&recording_id, layout)?
@@ -1277,12 +1244,8 @@ impl Room {
         p.permissions = permissions_for(p.role, &p.grants);
         let allowed = p.permissions.can_publish_sources.clone();
         let moderator = p.permissions.can_moderate;
-        let revoked: Vec<u32> = p
-            .tracks
-            .iter()
-            .copied()
-            .filter(|t| !allowed.contains(&self.tracks[t].source))
-            .collect();
+        let revoked: Vec<u32> =
+            p.tracks.iter().copied().filter(|t| !allowed.contains(&self.tracks[t].source)).collect();
         for t in revoked {
             self.unpublish(t);
         }
@@ -1298,10 +1261,7 @@ impl Room {
         }
         if moderator {
             let waiting = self.waiting_list();
-            self.participants
-                .get_mut(&key)
-                .expect("present")
-                .send(&ServerMessage::WaitingRoom { waiting });
+            self.participants.get_mut(&key).expect("present").send(&ServerMessage::WaitingRoom { waiting });
         }
     }
 
@@ -1323,8 +1283,7 @@ impl Room {
         let mut state = TapState::new(id.clone(), tx, hls_only);
 
         // Bring the recorder up to date before live events follow.
-        let mut people: Vec<&Participant> =
-            self.participants.values().filter(|p| !p.grants.hidden).collect();
+        let mut people: Vec<&Participant> = self.participants.values().filter(|p| !p.grants.hidden).collect();
         people.sort_by_key(|p| p.joined_at);
         for p in people {
             state.send(TapEvent::ParticipantJoined(p.info(&self.tracks)));
@@ -1403,8 +1362,7 @@ impl Room {
     }
 
     fn fail_dead_taps(&mut self) {
-        let dead: Vec<String> =
-            self.taps.iter().filter(|t| t.dead).map(|t| t.id.clone()).collect();
+        let dead: Vec<String> = self.taps.iter().filter(|t| t.dead).map(|t| t.id.clone()).collect();
         for id in dead {
             let Some(mut info) = self.recordings.iter().find(|r| r.id == id).cloned() else {
                 continue;

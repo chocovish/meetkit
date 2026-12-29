@@ -127,11 +127,7 @@ pub struct Muxer {
 impl Muxer {
     /// Returns the muxer and the first bytes to write.
     pub fn new(formats: Vec<Format>) -> (Self, Vec<u8>) {
-        let mut m = Self {
-            tracks: formats.into_iter().map(Track::new).collect(),
-            fragments: 0,
-            written: 0,
-        };
+        let mut m = Self { tracks: formats.into_iter().map(Track::new).collect(), fragments: 0, written: 0 };
         let head = m.moov(None);
         m.written = head.len() as u64;
         (m, head)
@@ -672,7 +668,13 @@ mod tests {
 
     fn formats() -> Vec<Format> {
         vec![
-            Format::H264 { width: 64, height: 64, colours: BT601, sps: vec![0x67, 66, 0, 10], pps: vec![0x68, 1] },
+            Format::H264 {
+                width: 64,
+                height: 64,
+                colours: BT601,
+                sps: vec![0x67, 66, 0, 10],
+                pps: vec![0x68, 1],
+            },
             Format::Aac { rate: 48_000, config: vec![0x11, 0x90], delay: 2_048, bitrate: 128_000 },
         ]
     }
@@ -681,9 +683,7 @@ mod tests {
     fn boxes(data: &[u8]) -> Vec<(String, usize, usize)> {
         let (mut out, mut at) = (vec![], 0);
         while at < data.len() {
-            let n = |r: std::ops::Range<usize>| {
-                data[r].iter().fold(0u64, |v, b| v << 8 | *b as u64) as usize
-            };
+            let n = |r: std::ops::Range<usize>| data[r].iter().fold(0u64, |v, b| v << 8 | *b as u64) as usize;
             let kind = String::from_utf8(data[at + 4..at + 8].to_vec()).unwrap();
             let len = if n(at..at + 4) == 1 { n(at + 8..at + 16) } else { n(at..at + 4) };
             assert!(len >= 8 && at + len <= data.len(), "{kind} at {at} has length {len}");

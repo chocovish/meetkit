@@ -27,10 +27,21 @@ pub trait Recorder: Send + Sync {
 pub enum TapEvent {
     ParticipantJoined(ParticipantInfo),
     ParticipantUpdated(ParticipantInfo),
-    ParticipantLeft { identity: String },
-    TrackPublished { identity: String, key: u32, info: TrackInfo },
-    TrackUnpublished { key: u32 },
-    TrackMuted { key: u32, muted: bool },
+    ParticipantLeft {
+        identity: String,
+    },
+    TrackPublished {
+        identity: String,
+        key: u32,
+        info: TrackInfo,
+    },
+    TrackUnpublished {
+        key: u32,
+    },
+    TrackMuted {
+        key: u32,
+        muted: bool,
+    },
     Media(TapPacket),
     /// Who is talking, loudest first, with levels from 0 to 1.
     Speakers(Vec<(String, f32)>),

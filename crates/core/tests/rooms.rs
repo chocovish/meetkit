@@ -62,9 +62,7 @@ async fn webinar_from_backstage_to_the_end() {
     sees(&bob, "speaker", Colour::BLUE).await;
     let count = |s: &State| {
         s.messages.iter().rev().find_map(|m| match m {
-            ServerMessage::ParticipantCount { participants, attendees } => {
-                Some((*participants, *attendees))
-            }
+            ServerMessage::ParticipantCount { participants, attendees } => Some((*participants, *attendees)),
             _ => None,
         })
     };
@@ -162,9 +160,7 @@ async fn revoking_permission_stops_the_track() {
     let _ann = s.join("m", "ann", vec![camera(Colour::GREEN), mic()]).await;
     sees(&host, "ann", Colour::GREEN).await;
     let only_mic = vec![TrackSource::Microphone];
-    host.moderate(A::SetPermissions { identity: "ann".into(), can_publish_sources: only_mic })
-        .await
-        .unwrap();
+    host.moderate(A::SetPermissions { identity: "ann".into(), can_publish_sources: only_mic }).await.unwrap();
     host.wait("the camera to go", |s| {
         let t = &s.participants["ann"].tracks;
         (t.len() == 1 && t[0].source == TrackSource::Microphone).then_some(())
@@ -182,10 +178,8 @@ async fn chat_questions_and_polls() {
     let ann = s.join("m", "ann", vec![]).await;
     let bob = s.join("m", "bob", vec![]).await;
     joined(&bob).await;
-    let say = |text: &str, to: Option<&str>| ClientMessage::Chat {
-        text: text.into(),
-        to: to.map(Into::into),
-    };
+    let say =
+        |text: &str, to: Option<&str>| ClientMessage::Chat { text: text.into(), to: to.map(Into::into) };
     let id = ann.request(say("hello", None)).await.unwrap().unwrap();
     ann.request(say("secret", Some("host"))).await.unwrap();
     let texts = |s: &State| -> Vec<String> {
@@ -206,14 +200,10 @@ async fn chat_questions_and_polls() {
 
     let q = ClientMessage::AskQuestion { text: "why?".into(), anonymous: true };
     let q = ann.request(q).await.unwrap().unwrap();
-    bob.request(ClientMessage::UpvoteQuestion { question_id: q.clone(), upvoted: true })
-        .await
-        .unwrap();
+    bob.request(ClientMessage::UpvoteQuestion { question_id: q.clone(), upvoted: true }).await.unwrap();
     let asked = |s: &State| {
         s.messages.iter().rev().find_map(|m| match m {
-            ServerMessage::Question { question } if question.upvotes == 1 => {
-                Some(question.from.clone())
-            }
+            ServerMessage::Question { question } if question.upvotes == 1 => Some(question.from.clone()),
             _ => None,
         })
     };
@@ -234,9 +224,7 @@ async fn chat_questions_and_polls() {
     host.moderate(A::ClosePoll { poll_id: poll.clone() }).await.unwrap();
     bob.wait("the result", |s| {
         s.messages.iter().find_map(|m| match m {
-            ServerMessage::Poll { poll } if !poll.open => {
-                (poll.results == Some(vec![1, 0])).then_some(())
-            }
+            ServerMessage::Poll { poll } if !poll.open => (poll.results == Some(vec![1, 0])).then_some(()),
             _ => None,
         })
     })
@@ -266,9 +254,7 @@ async fn sessions_resume_and_duplicates_replace() {
 
     // Gone for longer than the grace period.
     other.stop();
-    host.wait("ann to time out", |s| (!s.participants.contains_key("ann")).then_some(()))
-        .await
-        .unwrap();
+    host.wait("ann to time out", |s| (!s.participants.contains_key("ann")).then_some(())).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

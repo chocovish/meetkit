@@ -78,9 +78,7 @@ pub fn arrange(
 ) -> Vec<Tile> {
     let main = spotlight.or(active).or_else(|| people.iter().position(|p| p.camera));
     let main = main.or(if people.is_empty() { None } else { Some(0) });
-    let sharing = spotlight
-        .filter(|&i| people[i].screen)
-        .or_else(|| people.iter().position(|p| p.screen));
+    let sharing = spotlight.filter(|&i| people[i].screen).or_else(|| people.iter().position(|p| p.screen));
     let find = |id: &str| people.iter().position(|p| p.identity == id);
     let camera = |person, rect| tile(person, What::Camera, rect, Fit::Cover);
     let screen = |person, rect| tile(person, What::Screen, rect, Fit::Contain);
@@ -102,9 +100,7 @@ pub fn arrange(
             (None, Some(m)) => vec![camera(m, frame.full())],
             _ => vec![],
         },
-        Layout::Pinned { identity } => {
-            find(identity).map(|p| camera(p, frame.full())).into_iter().collect()
-        }
+        Layout::Pinned { identity } => find(identity).map(|p| camera(p, frame.full())).into_iter().collect(),
         Layout::Presentation { presenter } => match (sharing, main) {
             (Some(s), _) => {
                 // The one who shares is presenting, unless someone is in the spotlight.
@@ -162,9 +158,7 @@ pub fn arrange(
                     TileContent::Participant { identity } => find(identity).map(|p| (p, What::Camera)),
                     TileContent::ActiveSpeaker => main.map(|p| (p, What::Camera)),
                     TileContent::ScreenShare => sharing.map(|p| (p, What::Screen)),
-                    TileContent::Index { index } => {
-                        rest.get(*index as usize).map(|p| (*p, What::Camera))
-                    }
+                    TileContent::Index { index } => rest.get(*index as usize).map(|p| (*p, What::Camera)),
                 };
                 if let Some((person, what)) = who {
                     let floating = out.iter().any(|o| o.rect.overlaps(&rect));
@@ -308,20 +302,17 @@ pub fn place(src: (u32, u32), rect: Rect, fit: Fit) -> (Rect, Rect) {
     if fit == Fit::Cover && visible >= 0.55 {
         let part = if wide > tall {
             let w = (sh * dw / dh) as u32 & !1;
-            Rect::new((src.0 - w) / 2 & !1, 0, w, src.1)
+            Rect::new(((src.0 - w) / 2) & !1, 0, w, src.1)
         } else {
             let h = (sw * dh / dw) as u32 & !1;
-            Rect::new(0, (src.1 - h) / 2 & !1, src.0, h)
+            Rect::new(0, ((src.1 - h) / 2) & !1, src.0, h)
         };
         return (part, rect);
     }
-    let (w, h) = if wide > tall {
-        (rect.w, (dw * sh / sw) as u32 & !1)
-    } else {
-        ((dh * sw / sh) as u32 & !1, rect.h)
-    };
+    let (w, h) =
+        if wide > tall { (rect.w, (dw * sh / sw) as u32 & !1) } else { ((dh * sw / sh) as u32 & !1, rect.h) };
     let (w, h) = (w.max(2), h.max(2));
-    let target = Rect::new(rect.x + ((rect.w - w) / 2 & !1), rect.y + ((rect.h - h) / 2 & !1), w, h);
+    let target = Rect::new(rect.x + (((rect.w - w) / 2) & !1), rect.y + (((rect.h - h) / 2) & !1), w, h);
     (Rect::new(0, 0, src.0, src.1), target)
 }
 
@@ -333,9 +324,7 @@ mod tests {
     const HD: Frame = Frame { width: 1920, height: 1080 };
 
     fn people(n: usize) -> Vec<Person> {
-        (0..n)
-            .map(|i| Person { identity: format!("p{i}"), camera: true, screen: false })
-            .collect()
+        (0..n).map(|i| Person { identity: format!("p{i}"), camera: true, screen: false }).collect()
     }
 
     fn check(tiles: &[Tile], frame: &Frame) {

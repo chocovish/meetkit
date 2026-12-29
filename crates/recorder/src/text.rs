@@ -2,9 +2,7 @@
 
 use std::path::Path;
 
-use cosmic_text::{
-    Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap, fontdb,
-};
+use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap, fontdb};
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
@@ -52,7 +50,16 @@ impl Fonts {
         let mut buffer = Buffer::new(system, Metrics::relative(size, 1.35));
         buffer.set_wrap(system, Wrap::None);
         let attrs = Attrs::new().weight(if bold { Weight::BOLD } else { Weight::MEDIUM });
-        let mut shown = text.to_owned();
+        // Leave out what no font has, such as emoji, rather than draw empty boxes.
+        buffer.set_text(system, text, &attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(system, false);
+        let glyphs = buffer.layout_runs().flat_map(|r| r.glyphs.iter());
+        let missing: Vec<_> = glyphs.filter(|g| g.glyph_id == 0).map(|g| g.start..g.end).collect();
+        let known = text.char_indices().filter(|(i, _)| !missing.iter().any(|m| m.contains(i)));
+        let known: String = known.map(|(_, c)| c).collect();
+        let text = known.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        let mut shown = text.clone();
         let width = loop {
             buffer.set_text(system, &shown, &attrs, Shaping::Advanced);
             buffer.shape_until_scroll(system, false);
@@ -82,9 +89,8 @@ impl Fonts {
 
     /// A name on a dark pill.
     pub fn label(&self, name: &str, size: f32, max_width: f32) -> Option<Overlay> {
-        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
         let pad = (size * 0.55) as u32;
-        let (tw, th, alpha) = self.draw(&name, size, max_width - 2.0 * pad as f32, false)?;
+        let (tw, th, alpha) = self.draw(name, size, max_width - 2.0 * pad as f32, false)?;
         let (w, h) = ((tw + pad * 2 + 1) & !1, (th + pad / 2 + 1) & !1);
         let radius = h as f32 * 0.3;
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
@@ -143,8 +149,14 @@ fn initials(name: &str) -> String {
 /// The same person always gets the same colour.
 fn color_for(identity: &str) -> [u8; 3] {
     const COLORS: [[u8; 3]; 8] = [
-        [0x3b, 0x6e, 0xa8], [0x2f, 0x7d, 0x6b], [0x8a, 0x5a, 0x2b], [0x7a, 0x4a, 0x8f],
-        [0xa0, 0x45, 0x55], [0x4d, 0x74, 0x35], [0x55, 0x5f, 0xa5], [0x8c, 0x4f, 0x74],
+        [0x3b, 0x6e, 0xa8],
+        [0x2f, 0x7d, 0x6b],
+        [0x8a, 0x5a, 0x2b],
+        [0x7a, 0x4a, 0x8f],
+        [0xa0, 0x45, 0x55],
+        [0x4d, 0x74, 0x35],
+        [0x55, 0x5f, 0xa5],
+        [0x8c, 0x4f, 0x74],
     ];
     let hash = identity.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
     COLORS[(hash % 8) as usize]
@@ -169,11 +181,16 @@ mod tests {
             return; // a machine without fonts
         }
         let long = "A very long name indeed ".repeat(20);
-        for name in ["Ann", "অনিল কুমার দাস", "अनिल कुमार", "李小龍", "👩‍💻 Dev", long.as_str()] {
+        for name in ["Ann", "অনিল কুমার দাস", "अनिल कुमार", "李小龍", "👩‍💻 Dev", long.as_str()]
+        {
             let l = fonts.label(name, 28.0, 400.0).unwrap_or_else(|| panic!("no label for {name:?}"));
             assert!(l.width <= 402 && l.height >= 28, "{name:?}: {}x{}", l.width, l.height);
         }
         assert!(fonts.label("   ", 28.0, 400.0).is_none());
+        // No font has this one.
+        let size = |name| fonts.label(name, 28.0, 400.0).map(|l| (l.width, l.height));
+        assert_eq!(size("Ann \u{10fffd} Lee"), size("Ann Lee"));
+        assert_eq!(size("\u{10fffd}"), None);
         fonts.avatar("ann", "", 200);
     }
 }

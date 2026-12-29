@@ -1,7 +1,7 @@
 //! One WebRTC connection.
 
-use std::collections::BinaryHeap;
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -16,10 +16,10 @@ use str0m::rtp::{Extension, ExtensionMap};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 use tracing::debug;
 
+use crate::FxHashMap;
 use crate::forward::Codec;
 use crate::net::{Net, Packet, Route};
 use crate::shard::ShardSender;
-use crate::FxHashMap;
 
 /// First guess at a viewer's bandwidth. Probing corrects it within a second or two.
 pub const INITIAL_BITRATE: u64 = 1_500_000;
@@ -122,8 +122,7 @@ impl Peer {
         }
         let id = ctx.next_peer.fetch_add(1, Relaxed);
         ctx.peer_rooms.insert(id, room);
-        let route =
-            Route { peer: id, shard: ctx.shard.clone(), alive: Arc::new(AtomicBool::new(true)) };
+        let route = Route { peer: id, shard: ctx.shard.clone(), alive: Arc::new(AtomicBool::new(true)) };
         let mut peer = Self {
             id,
             rtc,

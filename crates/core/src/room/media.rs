@@ -14,11 +14,11 @@ use str0m::{Candidate, Event};
 use tracing::{debug, warn};
 
 use super::{MAX_TRACKS_PER_PERSON, Participant, Room};
-use crate::red::{self, History};
 use crate::allocate::{Request, allocate, layer_for_size};
 use crate::clock::TrackClock;
-use crate::forward::{Codec, Munger, is_keyframe_start};
+use crate::forward::{Codec, Entrance, Munger};
 use crate::peer::{Ctx, Direction, INITIAL_BITRATE, Peer};
+use crate::red::{self, History};
 use crate::speakers::{self, Loudness};
 use crate::tap::{TapCommand, TapEvent, TapPacket, TapSender};
 use crate::{FxHashMap, FxHashSet, new_id};
@@ -30,6 +30,9 @@ const AUDIO_BITRATE: u64 = 40_000;
 const KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
 /// A layer without packets for this long has been stopped by the sender.
 const LAYER_TIMEOUT: Duration = Duration::from_millis(1_000);
+/// It has also been stopped when the other layers sent this many frames without it for this long, since
+/// all are made from the same pictures.
+const LAYER_SKIPPED: (u32, Duration) = (4, Duration::from_millis(300));
 /// Longer than any gap between frames of a running layer.
 const LAYER_PAUSE: Duration = Duration::from_millis(250);
 /// How long a sender gets to start a layer we asked for.
@@ -42,6 +45,14 @@ const VIDEO_FLOOR: u64 = 180_000;
 /// long to remember them. The first is reason for smaller video, the second for none at all.
 const STRAINED: (f32, Duration, Duration) = (0.02, Duration::from_millis(80), Duration::from_secs(5));
 const CONGESTED: (f32, Duration, Duration) = (0.08, Duration::from_millis(300), Duration::from_secs(20));
+/// Looking for more bandwidth fills the connection with padding. When it gets this bad while we look, the
+/// padding is probably the reason: share of lost packets, and extra delay.
+const JAMMED: (f32, Duration) = (0.15, Duration::from_millis(80));
+/// How long to leave it at that. Doubles each time it happens again soon.
+const PROBE_REST: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(60));
+/// The share of repeated packets above which a stream stops repeating. The usual 15% is quickly reached by
+/// small pictures on a bad network, and then they stand still.
+const RESENT_AT_MOST: Option<f32> = Some(0.5);
 /// A connection that has been silent this long is given up on.
 const PEER_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -81,9 +92,12 @@ pub(super) struct LayerState {
     info: Layer,
     ssrc: Option<u32>,
     clock: TrackClock,
+    entrance: Entrance,
     bytes: u64,
     bitrate: f64,
     last_packet: Option<Instant>,
+    /// Frames of other layers since then, and when the first one came.
+    skipped: Option<(u32, Instant)>,
     wanted_since: Option<Instant>,
     keyframe_asked: Option<Instant>,
     keyframe_owed: bool,
@@ -95,9 +109,11 @@ impl LayerState {
             info,
             ssrc: None,
             clock: Default::default(),
+            entrance: Default::default(),
             bytes: 0,
             bitrate: 0.0,
             last_packet: None,
+            skipped: None,
             wanted_since: Some(now),
             keyframe_asked: None,
             keyframe_owed: false,
@@ -105,7 +121,9 @@ impl LayerState {
     }
 
     fn is_active(&self, now: Instant) -> bool {
-        self.last_packet.is_some_and(|t| now.saturating_duration_since(t) < LAYER_TIMEOUT)
+        let since = |t| now.saturating_duration_since(t);
+        self.last_packet.is_some_and(|t| since(t) < LAYER_TIMEOUT)
+            && !self.skipped.is_some_and(|(n, t)| n >= LAYER_SKIPPED.0 && since(t) >= LAYER_SKIPPED.1)
     }
 
     /// Whether asking for this layer makes sense. A sender short of bandwidth or CPU drops its
@@ -238,6 +256,8 @@ pub(super) struct Subscriber {
     bwe: (u64, u64),
     strained: Option<Instant>,
     congested: Option<Instant>,
+    /// Until when not to look for more bandwidth, and how long that rest is.
+    rest: Option<(Instant, Duration)>,
 }
 
 impl Subscriber {
@@ -262,6 +282,19 @@ impl Subscriber {
                 *seen = Some(now);
             }
         }
+        let looking = self.bwe.0 > 0 && !self.is_resting(now);
+        if looking && (loss > JAMMED.0 || delay > JAMMED.1) {
+            let (first, most) = PROBE_REST;
+            let hold = match self.rest {
+                Some((end, hold)) if now.saturating_duration_since(end) < most => (hold * 2).min(most),
+                _ => first,
+            };
+            self.rest = Some((now + hold, hold));
+        }
+    }
+
+    fn is_resting(&self, now: Instant) -> bool {
+        self.rest.is_some_and(|(end, _)| now < end)
     }
 
     pub fn pending_offer(&self) -> Option<ServerMessage> {
@@ -443,15 +476,8 @@ impl Room {
         }
         let identity = self.participants[&owner].identity.clone();
         debug!(room = self.name, identity, source = ?info.source, "track published");
-        self.tap_event(|| TapEvent::TrackPublished {
-            identity: identity.clone(),
-            key,
-            info: info.clone(),
-        });
-        self.broadcast_about(
-            owner,
-            &ServerMessage::TrackPublished { identity, track: info.clone() },
-        );
+        self.tap_event(|| TapEvent::TrackPublished { identity: identity.clone(), key, info: info.clone() });
+        self.broadcast_about(owner, &ServerMessage::TrackPublished { identity, track: info.clone() });
         for v in self.participants.values().filter(|v| v.sees.contains(&owner)) {
             self.media.refresh.insert(v.key);
         }
@@ -485,10 +511,7 @@ impl Room {
         p.tracks.retain(|k| *k != key);
         let identity = p.identity.clone();
         let participant = p.info(&self.tracks);
-        self.broadcast_about(
-            t.owner,
-            &ServerMessage::TrackUnpublished { identity, sid: t.sid.clone() },
-        );
+        self.broadcast_about(t.owner, &ServerMessage::TrackUnpublished { identity, sid: t.sid.clone() });
         self.emit(WebhookKind::TrackUnpublished, Some(participant), Some(t.info()), None);
     }
 
@@ -533,8 +556,7 @@ impl Room {
             }
             return;
         }
-        let peer =
-            Peer::new(ctx, self.shared.this.key, key, Direction::Subscriber, &self.config.codecs, now);
+        let peer = Peer::new(ctx, self.shared.this.key, key, Direction::Subscriber, &self.config.codecs, now);
         p.subscriber = Some(Subscriber {
             peer: peer.id,
             audio: vec![],
@@ -546,6 +568,7 @@ impl Room {
             bwe: (0, 0),
             strained: None,
             congested: None,
+            rest: None,
         });
         self.peers.insert(peer.id, peer);
         if let Some(old) = old {
@@ -609,12 +632,8 @@ impl Room {
         }
         let Some((offer, change)) = api.apply() else { return };
         self.media.next_offer += 1;
-        s.pending = Some(PendingOffer {
-            id: self.media.next_offer,
-            sdp: offer.to_sdp_string(),
-            fresh,
-            change,
-        });
+        s.pending =
+            Some(PendingOffer { id: self.media.next_offer, sdp: offer.to_sdp_string(), fresh, change });
         peer.refresh_ufrag(ctx);
         let id = s.peer;
         let offer = s.pending_offer().expect("just set");
@@ -643,8 +662,12 @@ impl Room {
             self.start_subscriber(ctx, key);
             return Err(e);
         }
-        for slot in s.audio.iter_mut().chain(&mut s.video) {
+        let mut api = peer.rtc.direct_api();
+        for slot in s.audio.iter_mut().chain(&mut s.video).filter(|s| !s.ready) {
             slot.ready = true;
+            if let Some(tx) = api.stream_tx_by_mid(slot.mid, None) {
+                tx.set_rtx_cache(1_024, Duration::from_secs(3), RESENT_AT_MOST);
+            }
         }
         peer.renegotiated();
         // An accepted restart switches to the credentials from the offer.
@@ -658,13 +681,7 @@ impl Room {
         Ok(())
     }
 
-    pub(super) fn on_candidate(
-        &mut self,
-        ctx: &mut Ctx,
-        key: u32,
-        target: PeerTarget,
-        candidate: &str,
-    ) {
+    pub(super) fn on_candidate(&mut self, ctx: &mut Ctx, key: u32, target: PeerTarget, candidate: &str) {
         let p = &self.participants[&key];
         let id = match target {
             PeerTarget::Publisher => p.publisher,
@@ -684,11 +701,8 @@ impl Room {
         let p = self.participants.get_mut(&key).expect("checked by caller");
         for d in demands {
             let Some(t) = self.tracks.values().find(|t| t.sid == d.sid) else { continue };
-            let demand = Demand {
-                subscribed: d.subscribed,
-                width: d.width.min(7_680),
-                height: d.height.min(7_680),
-            };
+            let demand =
+                Demand { subscribed: d.subscribed, width: d.width.min(7_680), height: d.height.min(7_680) };
             p.demands.insert(t.key, demand);
         }
         self.media.refresh.insert(key);
@@ -866,17 +880,13 @@ impl Room {
                 choices.push((i, vec![]));
                 continue;
             };
-            let usable: Vec<usize> =
-                (0..t.layers.len()).filter(|l| t.layers[*l].is_usable(now)).collect();
+            let usable: Vec<usize> = (0..t.layers.len()).filter(|l| t.layers[*l].is_usable(now)).collect();
             let best = t.layer_for(size, now).unwrap_or(0) as usize;
             requests.push(Request {
                 priority: self.priority(t, size),
                 rates: t.rates(&usable, now),
                 max_layer: usable.iter().rposition(|l| *l <= best).unwrap_or(0),
-                current: slot
-                    .pick
-                    .current
-                    .and_then(|c| usable.iter().position(|l| *l == c as usize)),
+                current: slot.pick.current.and_then(|c| usable.iter().position(|l| *l == c as usize)),
             });
             choices.push((i, usable));
         }
@@ -884,6 +894,9 @@ impl Room {
         let used = requests.iter().filter_map(|r| r.rates.get(r.current?)).sum();
         let result = allocate(s.video_budget(audio, used, now), &requests);
 
+        let picked = requests.iter().zip(&result.layers);
+        let chosen: u64 = picked.filter_map(|(r, l)| r.rates.get((*l)?)).sum();
+        let all_shown = result.layers.iter().all(Option::is_some);
         let mut layers = result.layers.into_iter();
         let mut notices = vec![];
         let v = self.participants.get_mut(&viewer).expect("present");
@@ -906,8 +919,13 @@ impl Room {
 
         // Let the estimator look for more bandwidth only while there is a use for it.
         let satisfied = result.next_step >= result.ideal && s.estimate >= result.ideal + audio;
-        let minimum = if satisfied { 0 } else { result.next_step + audio };
-        let desired = result.ideal + audio + result.ideal / 5;
+        // Someone who is missing a video altogether can't afford a rest.
+        let (minimum, desired) = if s.is_resting(now) && all_shown {
+            (0, chosen + audio)
+        } else {
+            let minimum = if satisfied { 0 } else { result.next_step + audio };
+            (minimum, result.ideal + audio + result.ideal / 5)
+        };
         let moved = |a: u64, b: u64| a.abs_diff(b) > b / 10;
         if moved(minimum, s.bwe.0) || moved(desired, s.bwe.1) {
             s.bwe = (minimum, desired);
@@ -937,8 +955,7 @@ impl Room {
         for tap in &mut self.taps {
             for (key, want) in &mut tap.demands {
                 let Some(t) = self.tracks.get(key) else { continue };
-                want.pick.goal =
-                    if t.muted { None } else { t.layer_for(want.size, now) };
+                want.pick.goal = if t.muted { None } else { t.layer_for(want.size, now) };
                 if let Some(l) = want.pick.aim(&t.layers, now).filter(|_| t.is_video()) {
                     self.keyframes.push((*key, l));
                 }
@@ -1106,6 +1123,7 @@ impl Room {
             self.ssrcs.remove(&(peer, old));
         }
         l.clock = TrackClock::default();
+        l.entrance = Entrance::default();
         self.ssrcs.insert((peer, ssrc), (track, layer as u8));
         Some((track, layer as u8))
     }
@@ -1120,9 +1138,16 @@ impl Room {
         let l = &mut t.layers[layer as usize];
         l.bytes += p.payload.len() as u64;
         l.last_packet = Some(now);
+        l.skipped = None;
         let (seq, ts) = (*p.seq_no, p.header.timestamp);
         let sender = &self.participants[&t.owner].clock;
         let captured = l.clock.wallclock(sender, ctx.epoch, ts, codec.clock_rate(), now);
+        let starts = l.entrance.opens(codec, seq, &p.payload);
+        if p.header.marker {
+            for (_, l) in t.layers.iter_mut().enumerate().filter(|(i, _)| *i != layer as usize) {
+                l.skipped = Some(l.skipped.map_or((1, now), |(n, t)| (n + 1, t)));
+            }
+        }
         if t.muted {
             return;
         }
@@ -1134,8 +1159,6 @@ impl Room {
             t.loudness.update(level, ext.voice_activity, now);
             t.history.push(seq, ts, p.payload.clone());
         }
-        let starts = is_keyframe_start(codec, &p.payload);
-
         for tap in &mut self.taps {
             let Some(want) = tap.demands.get_mut(&key) else { continue };
             if want.pick.current != Some(layer) {
@@ -1171,10 +1194,8 @@ impl Room {
             let Some(slot) = slots.get_mut(*index as usize) else { continue };
             let mut copies = peer.copies;
             if slot.pick.current != Some(layer) {
-                let can_start = slot.pick.target == Some(layer)
-                    && starts
-                    && slot.ready
-                    && peer.rtc.is_connected();
+                let can_start =
+                    slot.pick.target == Some(layer) && starts && slot.ready && peer.rtc.is_connected();
                 if !can_start {
                     continue;
                 }
@@ -1249,7 +1270,7 @@ impl Room {
 
     pub(super) fn media_tick(&mut self, ctx: &mut Ctx, now: Instant) {
         self.media.ticks += 1;
-        let every = |n: u64| self.media.ticks % n == 0;
+        let every = |n: u64| self.media.ticks.is_multiple_of(n);
         let (twice_a_second, each_second) = (every(5), every(10));
 
         self.update_speakers(now);
@@ -1312,8 +1333,7 @@ impl Room {
         before.sort_unstable();
         let changed = sorted != before;
         if changed || !names.is_empty() {
-            let levels: Vec<_> =
-                names.iter().cloned().zip(speaking.iter().map(|s| s.1)).collect();
+            let levels: Vec<_> = names.iter().cloned().zip(speaking.iter().map(|s| s.1)).collect();
             self.tap_event(|| TapEvent::Speakers(levels.clone()));
         }
         // Level meters are for small rooms. Large ones only hear about changes.
@@ -1323,10 +1343,10 @@ impl Room {
             return;
         }
         let message = |visible: &dyn Fn(u32) -> bool| {
-            let speakers = speaking.iter().filter(|(k, _)| visible(*k)).map(|(k, level)| Speaker {
-                identity: self.participants[k].identity.clone(),
-                level: *level,
-            });
+            let speakers = speaking
+                .iter()
+                .filter(|(k, _)| visible(*k))
+                .map(|(k, level)| Speaker { identity: self.participants[k].identity.clone(), level: *level });
             super::encode(&ServerMessage::ActiveSpeakers { speakers: speakers.collect() })
         };
         let everyone = message(&|_| true);

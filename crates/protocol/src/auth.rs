@@ -197,10 +197,7 @@ mod tests {
         let t = sign_token(&claims(), "secret");
         let parts: Vec<_> = t.split('.').collect();
         let none = B64.encode(br#"{"alg":"none"}"#);
-        assert_eq!(
-            verify_token(&format!("{none}.{}.", parts[1]), 900, secret),
-            Err(TokenError::Algorithm)
-        );
+        assert_eq!(verify_token(&format!("{none}.{}.", parts[1]), 900, secret), Err(TokenError::Algorithm));
         let mut admin = claims();
         admin.grants.room_admin = true;
         let body = B64.encode(serde_json::to_vec(&admin).unwrap());
