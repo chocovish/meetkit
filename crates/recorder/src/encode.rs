@@ -293,7 +293,7 @@ impl Worker {
             hls.set_init([mp4::file_type(), head.clone()].concat());
         }
         if let Some(f) = &mut self.sinks.file {
-            f.write(&head)?;
+            f.write(&head, 0)?;
         }
         for frame in std::mem::take(&mut self.early_audio) {
             self.on_audio(frame)?;
@@ -310,7 +310,7 @@ impl Worker {
             return Ok(());
         }
         if let Some(f) = &mut self.sinks.file {
-            f.write(&data)?;
+            f.write(&data, at * 1_000 / VIDEO_SCALE as u64)?;
         }
         if let Some(hls) = &self.sinks.hls {
             hls.push(data, length as f64 / VIDEO_SCALE as f64);
@@ -338,6 +338,6 @@ impl Worker {
 
 fn h264_format(key_frame: &[u8]) -> Option<Format> {
     let (sps, pps) = mp4::parameter_sets(key_frame)?;
-    let (width, height) = mp4::picture_size(&sps)?;
-    Some(Format::H264 { width, height, sps, pps })
+    let (width, height, colours) = mp4::picture_info(&sps)?;
+    Some(Format::H264 { width, height, colours, sps, pps })
 }

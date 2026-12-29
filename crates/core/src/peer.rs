@@ -60,7 +60,13 @@ pub(crate) struct Peer {
     /// Has media written since the last flush.
     pub dirty: bool,
     pub loss: f32,
+    /// Payload type for sound with copies of earlier packets, if the other side takes it.
+    pub red: Option<Pt>,
+    /// How many earlier packets to repeat with each sound packet.
+    pub copies: u8,
     pub rtt: Option<Duration>,
+    /// The lowest seen, so without any queues on the way.
+    pub best_rtt: Option<Duration>,
     pts: Vec<(Codec, Pt)>,
 }
 
@@ -88,9 +94,13 @@ impl Peer {
             // per connection. Hosts without incoming UDP must send checks to open a path.
             .set_ice_lite(!ctx.net.sends_checks)
             .set_dtls_cert(ctx.cert.clone())
-            .set_stats_interval(Some(Duration::from_secs(3)))
+            .set_stats_interval(Some(Duration::from_secs(1)))
             .clear_codecs()
-            .enable_opus(true, false);
+            .enable_opus(true, direction == Direction::Subscriber);
+        if direction == Direction::Publisher {
+            // Ask again for lost sound, if the browser agrees to it.
+            config.codec_config().iter_mut().for_each(|p| p.set_fb_nack(true));
+        }
         for codec in codecs {
             let c = config.codec_config();
             match codec {
@@ -129,7 +139,10 @@ impl Peer {
             dirty: false,
             loss: 0.0,
             rtt: None,
+            best_rtt: None,
             pts: vec![],
+            red: None,
+            copies: 0,
         };
         peer.refresh_ufrag(ctx);
         peer
@@ -263,6 +276,7 @@ impl Peer {
                     _ => continue,
                 };
                 self.pts.push((c, p.pt()));
+                self.red = self.red.or(p.red());
             }
         }
         self.pts.iter().find(|(c, _)| *c == codec).map(|(_, pt)| *pt)
@@ -276,5 +290,6 @@ impl Peer {
     /// Forget cached payload types after a negotiation.
     pub fn renegotiated(&mut self) {
         self.pts.clear();
+        self.red = None;
     }
 }

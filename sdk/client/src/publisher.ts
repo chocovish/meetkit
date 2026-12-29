@@ -1,5 +1,6 @@
+import { watchConnection } from "./connection.js";
 import type { Layer, PublishTrack, ServerMessage, VideoCodec } from "./protocol.gen.js";
-import { enableSilenceSuppression, limitTransport, preferCodecs, type Transport } from "./sdp.js";
+import { enableAudioRepair, enableSilenceSuppression, limitTransport, preferCodecs, type Transport } from "./sdp.js";
 import type { SignalClient } from "./signal.js";
 import type { LocalTrack } from "./tracks.js";
 
@@ -178,9 +179,7 @@ export class Publisher {
 
   private open(): RTCPeerConnection {
     const pc = new RTCPeerConnection(this.config());
-    pc.onconnectionstatechange = () => {
-      if (this.pc === pc && pc.connectionState === "failed") this.onfailed();
-    };
+    watchConnection(pc, () => this.pc === pc, { lost: () => this.onfailed() });
     pc.onicecandidate = (e) => {
       if (e.candidate?.candidate) {
         const { candidate } = e.candidate;
@@ -227,7 +226,8 @@ export class Publisher {
 
   private async negotiate(added: Published[], iceRestart = false): Promise<void> {
     const pc = this.pc!;
-    const offer = await pc.createOffer({ iceRestart });
+    const { sdp } = await pc.createOffer({ iceRestart });
+    const offer = { type: "offer", sdp: enableAudioRepair(sdp!) } as const;
     await pc.setLocalDescription(offer);
     const tracks = added.map((p): PublishTrack => ({
       mid: p.transceiver.mid!,
@@ -239,11 +239,11 @@ export class Publisher {
     const answered = new Promise<Answer>((resolve) => (this.answer = resolve));
     try {
       const fresh = this.fresh;
-      await this.signal().request({ type: "publish", sdp: offer.sdp!, tracks, fresh });
+      await this.signal().request({ type: "publish", sdp: offer.sdp, tracks, fresh });
       const answer = await answered;
       if (this.pc !== pc) return;
-      const sdp = limitTransport(enableSilenceSuppression(answer.sdp), this.transport);
-      await pc.setRemoteDescription({ type: "answer", sdp });
+      const reply = limitTransport(enableSilenceSuppression(answer.sdp), this.transport);
+      await pc.setRemoteDescription({ type: "answer", sdp: reply });
       this.fresh = false;
       for (const t of answer.tracks) {
         const p = added.find((p) => p.transceiver.mid === t.mid);

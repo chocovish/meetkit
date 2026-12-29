@@ -14,6 +14,7 @@ use str0m::{Candidate, Event};
 use tracing::{debug, warn};
 
 use super::{MAX_TRACKS_PER_PERSON, Participant, Room};
+use crate::red::{self, History};
 use crate::allocate::{Request, allocate, layer_for_size};
 use crate::clock::TrackClock;
 use crate::forward::{Codec, Munger, is_keyframe_start};
@@ -29,10 +30,18 @@ const AUDIO_BITRATE: u64 = 40_000;
 const KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
 /// A layer without packets for this long has been stopped by the sender.
 const LAYER_TIMEOUT: Duration = Duration::from_millis(1_000);
+/// Longer than any gap between frames of a running layer.
+const LAYER_PAUSE: Duration = Duration::from_millis(250);
 /// How long a sender gets to start a layer we asked for.
 const LAYER_START: Duration = Duration::from_millis(2_500);
 /// Keep an unwatched layer running this long, in case someone wants it again.
 const LAYER_LINGER: Duration = Duration::from_secs(3);
+/// Room for one small video. Only real congestion makes a viewer do without it.
+const VIDEO_FLOOR: u64 = 180_000;
+/// Signs that a connection has more to carry than it can: lost packets and extra delay, and how
+/// long to remember them. The first is reason for smaller video, the second for none at all.
+const STRAINED: (f32, Duration, Duration) = (0.02, Duration::from_millis(80), Duration::from_secs(5));
+const CONGESTED: (f32, Duration, Duration) = (0.08, Duration::from_millis(300), Duration::from_secs(20));
 /// A connection that has been silent this long is given up on.
 const PEER_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -106,8 +115,9 @@ impl LayerState {
             || self.wanted_since.is_none_or(|t| now.saturating_duration_since(t) < LAYER_START)
     }
 
-    fn rate(&self, now: Instant) -> u64 {
-        if self.bitrate > 0.0 && self.is_active(now) {
+    fn rate(&self) -> u64 {
+        // For a layer that is off, what it took before says more than what it may take.
+        if self.bitrate > 0.0 {
             return self.bitrate as u64;
         }
         if self.info.max_bitrate > 0 {
@@ -128,6 +138,7 @@ pub(super) struct Track {
     mid: Mid,
     layers: Vec<LayerState>,
     loudness: Loudness,
+    history: History,
     /// Participant and slot index of everyone receiving this.
     pub viewers: Vec<(u32, u16)>,
     /// Layers the sender has been told to send, as bits.
@@ -154,6 +165,18 @@ impl Track {
 
     fn sizes(&self) -> Vec<Layer> {
         self.layers.iter().map(|l| l.info.clone()).collect()
+    }
+
+    /// Expected bits per second of some of the layers. One that is off is judged by the running
+    /// ones above it, since a still picture needs far less than the most it may use.
+    fn rates(&self, layers: &[usize], now: Instant) -> Vec<u64> {
+        let mut rates: Vec<u64> = layers.iter().map(|l| self.layers[*l].rate()).collect();
+        for i in (1..rates.len()).rev() {
+            if !self.layers[layers[i - 1]].is_active(now) {
+                rates[i - 1] = rates[i - 1].min(rates[i]);
+            }
+        }
+        rates
     }
 
     /// Largest usable layer worth sending for a tile of this size.
@@ -213,9 +236,34 @@ pub(super) struct Subscriber {
     renegotiate: bool,
     estimate: u64,
     bwe: (u64, u64),
+    strained: Option<Instant>,
+    congested: Option<Instant>,
 }
 
 impl Subscriber {
+    /// Bits per second there are for video, of which `used` are being sent. Estimates follow what
+    /// is sent and one bad measurement can halve them, so after a still picture or a burst of
+    /// jitter they are far below what the network can do. Don't act on that without other signs.
+    fn video_budget(&self, audio: u64, used: u64, now: Instant) -> u64 {
+        let lately = |t: Option<Instant>, d| t.is_some_and(|t| now.duration_since(t) < d);
+        let mut budget = self.estimate.saturating_sub(audio);
+        if !lately(self.congested, CONGESTED.2) {
+            budget = budget.max(VIDEO_FLOOR);
+        }
+        if !lately(self.strained, STRAINED.2) {
+            budget = budget.max(used);
+        }
+        budget
+    }
+
+    fn note_network(&mut self, loss: f32, delay: Duration, now: Instant) {
+        for (limit, seen) in [(STRAINED, &mut self.strained), (CONGESTED, &mut self.congested)] {
+            if loss > limit.0 || delay > limit.1 {
+                *seen = Some(now);
+            }
+        }
+    }
+
     pub fn pending_offer(&self) -> Option<ServerMessage> {
         self.pending.as_ref().map(|p| ServerMessage::SubscriberOffer {
             offer_id: p.id,
@@ -376,6 +424,7 @@ impl Room {
             mid: Mid::from(t.mid.as_str()),
             layers: layers.into_iter().map(|l| LayerState::new(l, now)).collect(),
             loudness: Loudness::new(),
+            history: History::default(),
             viewers: vec![],
             wanted: (1u8 << count) - 1,
             unwanted_since: None,
@@ -495,6 +544,8 @@ impl Room {
             renegotiate: false,
             estimate: INITIAL_BITRATE,
             bwe: (0, 0),
+            strained: None,
+            congested: None,
         });
         self.peers.insert(peer.id, peer);
         if let Some(old) = old {
@@ -820,7 +871,7 @@ impl Room {
             let best = t.layer_for(size, now).unwrap_or(0) as usize;
             requests.push(Request {
                 priority: self.priority(t, size),
-                rates: usable.iter().map(|l| t.layers[*l].rate(now)).collect(),
+                rates: t.rates(&usable, now),
                 max_layer: usable.iter().rposition(|l| *l <= best).unwrap_or(0),
                 current: slot
                     .pick
@@ -830,7 +881,8 @@ impl Room {
             choices.push((i, usable));
         }
         let audio = s.audio.iter().filter(|s| s.track.is_some()).count() as u64 * AUDIO_BITRATE;
-        let result = allocate(s.estimate.saturating_sub(audio), &requests);
+        let used = requests.iter().filter_map(|r| r.rates.get(r.current?)).sum();
+        let result = allocate(s.video_budget(audio, used, now), &requests);
 
         let mut layers = result.layers.into_iter();
         let mut notices = vec![];
@@ -1012,7 +1064,15 @@ impl Room {
                             Direction::Subscriber => stats.egress_loss_fraction,
                         };
                         p.loss = loss.unwrap_or(0.0);
+                        p.copies = red::copies_for(p.loss, p.copies);
                         p.rtt = stats.rtt.or(p.rtt);
+                        p.best_rtt = p.rtt.min(p.best_rtt.or(p.rtt));
+                        let delay = p.rtt.zip(p.best_rtt).map_or(Duration::ZERO, |(r, b)| r - b);
+                        let owner = self.participants.get_mut(&p.owner);
+                        let s = owner.and_then(|o| o.subscriber.as_mut());
+                        if let Some(s) = s.filter(|s| s.peer == id) {
+                            s.note_network(p.loss, delay, now);
+                        }
                     }
                 }
                 _ => {}
@@ -1038,6 +1098,8 @@ impl Room {
         let mut api = self.peers.get_mut(&peer)?.rtc.direct_api();
         let rx = api.stream_rx(&ssrc.into())?;
         let (mid, rid) = (rx.mid(), rx.rid());
+        // The library only asks again for streams with a separate repair stream. Sound has none.
+        rx.suppress_nack(false);
         let (track, layer) = self.find_layer(peer, mid, rid)?;
         let l = &mut self.tracks.get_mut(&track)?.layers[layer];
         if let Some(old) = l.ssrc.replace(ssrc) {
@@ -1070,6 +1132,7 @@ impl Room {
             // Without the level extension, tell speech from silence by packet size.
             let level = ext.audio_level.unwrap_or(if p.payload.len() > 20 { -30 } else { -127 });
             t.loudness.update(level, ext.voice_activity, now);
+            t.history.push(seq, ts, p.payload.clone());
         }
         let starts = is_keyframe_start(codec, &p.payload);
 
@@ -1106,6 +1169,7 @@ impl Room {
             let Some(peer) = self.peers.get_mut(&s.peer) else { continue };
             let slots = if audio { &mut s.audio } else { &mut s.video };
             let Some(slot) = slots.get_mut(*index as usize) else { continue };
+            let mut copies = peer.copies;
             if slot.pick.current != Some(layer) {
                 let can_start = slot.pick.target == Some(layer)
                     && starts
@@ -1116,13 +1180,17 @@ impl Room {
                 }
                 slot.munger.switch(codec, seq, ts, captured, &p.payload);
                 slot.pick.current = Some(layer);
+                copies = 0;
             }
             let Some(m) = slot.munger.map(codec, seq, ts, captured, &p.payload) else { continue };
             let Some(pt) = peer.pt(codec) else { continue };
+            let red = peer.red.filter(|_| audio && copies > 0);
+            let packed = red.and_then(|red| Some((red, t.history.with_copies(copies, *pt)?)));
+            let (pt, payload) = packed.unwrap_or_else(|| (pt, p.payload.clone()));
             {
                 let mut api = peer.rtc.direct_api();
                 let Some(tx) = api.stream_tx_by_mid(slot.mid, None) else { continue };
-                let mut w = RtpWrite::new(pt, m.seq.into(), m.ts, captured, p.payload.clone())
+                let mut w = RtpWrite::new(pt, m.seq.into(), m.ts, captured, payload)
                     .marker(p.header.marker)
                     .nackable(!audio)
                     .ext_vals(ext_vals.clone());
@@ -1188,6 +1256,9 @@ impl Room {
         if twice_a_second {
             for l in self.tracks.values_mut().flat_map(|t| &mut t.layers) {
                 let rate = std::mem::take(&mut l.bytes) as f64 * 8.0 * 2.0;
+                if l.last_packet.is_none_or(|t| now.saturating_duration_since(t) > LAYER_PAUSE) {
+                    continue;
+                }
                 l.bitrate = if l.bitrate == 0.0 { rate } else { l.bitrate * 0.7 + rate * 0.3 };
             }
         }

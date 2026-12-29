@@ -10,6 +10,8 @@
 //! finished:   ftyp  moov(full)  free   mdat{ moov(empty) moof mdat moof mdat … }
 //! ```
 
+use crate::canvas::{BT601, ColourSpace};
+
 pub const VIDEO_SCALE: u32 = 90_000;
 /// Bytes kept free for the index. Enough for about four hours at 30 frames a second. Longer
 /// recordings get their index at the end, which every player also accepts.
@@ -17,7 +19,7 @@ pub const RESERVED: usize = 4 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Format {
-    H264 { width: u32, height: u32, sps: Vec<u8>, pps: Vec<u8> },
+    H264 { width: u32, height: u32, colours: ColourSpace, sps: Vec<u8>, pps: Vec<u8> },
     Aac { rate: u32, config: Vec<u8>, delay: u32, bitrate: u32 },
 }
 
@@ -461,7 +463,7 @@ fn sample_table(b: &mut Vec<u8>, t: &Track, index_at: Option<u64>) {
 
 fn sample_entry(b: &mut Vec<u8>, format: &Format) {
     match format {
-        Format::H264 { width, height, sps, pps } => put(b, b"avc1", |b| {
+        Format::H264 { width, height, colours, sps, pps } => put(b, b"avc1", |b| {
             b.extend([0, 0, 0, 0, 0, 0, 0, 1]);
             b.extend([0; 16]);
             u16_(b, *width as u16);
@@ -485,11 +487,11 @@ fn sample_entry(b: &mut Vec<u8>, format: &Format) {
                     b.extend([0xfd, 0xf8, 0xf8, 0]);
                 }
             });
-            // BT.601, limited range: what browsers send and what the encoder is told.
             put(b, b"colr", |b| {
                 b.extend(b"nclx");
-                [6, 6, 6].iter().for_each(|v| u16_(b, *v));
-                b.push(0);
+                let c = colours;
+                [c.primaries, c.transfer, c.matrix].iter().for_each(|v| u16_(b, *v as u16));
+                b.push((c.full_range as u8) << 7);
             });
         }),
         Format::Aac { rate, config, bitrate, .. } => put(b, b"mp4a", |b| {
@@ -545,8 +547,8 @@ pub fn parameter_sets(annex_b: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((find(7).filter(|s| s.len() > 3)?.to_vec(), find(8)?.to_vec()))
 }
 
-/// Picture size from a sequence parameter set, after cropping.
-pub fn picture_size(sps: &[u8]) -> Option<(u32, u32)> {
+/// Picture size, after cropping, and colours from a sequence parameter set.
+pub fn picture_info(sps: &[u8]) -> Option<(u32, u32, ColourSpace)> {
     // Undo the escaping of start codes.
     let mut data = Vec::with_capacity(sps.len());
     for (i, b) in sps.iter().enumerate() {
@@ -606,7 +608,8 @@ pub fn picture_size(sps: &[u8]) -> Option<(u32, u32)> {
         crop_x = left.checked_add(right)?.checked_mul(unit_x)?;
         crop_y = top.checked_add(bottom)?.checked_mul(unit_y * (2 - frames_only))?;
     }
-    Some((width.checked_sub(crop_x)?, height.checked_sub(crop_y)?))
+    let colours = r.colours().unwrap_or(BT601);
+    Some((width.checked_sub(crop_x)?, height.checked_sub(crop_y)?, colours))
 }
 
 /// Reads the variable-length numbers in H.264 headers.
@@ -616,6 +619,31 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    /// The start of the part about usability. `None` if it leaves the colours open.
+    fn colours(&mut self) -> Option<ColourSpace> {
+        if self.bit()? == 0 {
+            return None;
+        }
+        if self.bit()? == 1 && self.byte()? == 255 {
+            self.at += 32; // shape of the pixels
+        }
+        if self.bit()? == 1 {
+            self.bit()?; // overscan
+        }
+        if self.bit()? == 0 {
+            return None;
+        }
+        self.at += 3;
+        let full_range = self.bit()? == 1;
+        if self.bit()? == 0 {
+            return Some(ColourSpace { full_range, ..BT601 });
+        }
+        let (primaries, transfer, matrix) = (self.byte()?, self.byte()?, self.byte()?);
+        Some(ColourSpace { primaries, transfer, matrix, full_range })
+    }
+    fn byte(&mut self) -> Option<u8> {
+        (0..8).try_fold(0, |v, _| Some(v << 1 | self.bit()? as u8))
+    }
     fn bit(&mut self) -> Option<u32> {
         let b = *self.data.get(self.at / 8)? >> (7 - self.at % 8) & 1;
         self.at += 1;
@@ -644,7 +672,7 @@ mod tests {
 
     fn formats() -> Vec<Format> {
         vec![
-            Format::H264 { width: 64, height: 64, sps: vec![0x67, 66, 0, 10], pps: vec![0x68, 1] },
+            Format::H264 { width: 64, height: 64, colours: BT601, sps: vec![0x67, 66, 0, 10], pps: vec![0x68, 1] },
             Format::Aac { rate: 48_000, config: vec![0x11, 0x90], delay: 2_048, bitrate: 128_000 },
         ]
     }
@@ -757,9 +785,9 @@ mod tests {
                 let (y, c) = (vec![128u8; w * h], vec![128u8; w * h / 4]);
                 let p = YUVSlices::new((&y, &c, &c), (w, h), (w, w / 2, w / 2));
                 let (sps, _) = parameter_sets(&e.encode(&p).unwrap().to_vec()).unwrap();
-                assert_eq!(picture_size(&sps), Some((w as u32, h as u32)));
+                assert_eq!(picture_info(&sps), Some((w as u32, h as u32, BT601)));
             }
         }
-        assert_eq!(picture_size(&[0x67, 0x42]), None);
+        assert_eq!(picture_info(&[0x67, 0x42]), None);
     }
 }

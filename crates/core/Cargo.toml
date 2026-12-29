@@ -23,3 +23,6 @@ base64.workspace = true
 tokio = { workspace = true, features = ["full"] }
 meetkit-bot.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Media"] }

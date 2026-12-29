@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join as path } from "node:path";
 import { after, before, test } from "node:test";
-import { join, startApp, startBrowser, startServer, until } from "./harness.mjs";
+import { join, startApp, startBrowser, startServer, temporaryFolder, until } from "./harness.mjs";
 
 let server, app, chrome, edge;
 before(async () => {
-  const dir = await mkdtemp(path(tmpdir(), "meetkit-"));
+  const dir = temporaryFolder();
   server = await startServer({ MEETKIT_RECORDING: "on", MEETKIT_RECORDING_DIR: dir });
   [app, chrome, edge] = await Promise.all([startApp(server), startBrowser("chrome"), startBrowser("msedge")]);
 });

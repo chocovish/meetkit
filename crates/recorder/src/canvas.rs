@@ -26,6 +26,52 @@ pub fn rgb_to_yuv(c: [u8; 3]) -> Yuv {
     ]
 }
 
+/// How numbers stand for colours, with the codes that H.264 and MP4 share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColourSpace {
+    pub primaries: u8,
+    pub transfer: u8,
+    pub matrix: u8,
+    /// Brightness goes from 0 to 255 instead of 16 to 235.
+    pub full_range: bool,
+}
+
+/// What everything is drawn in, and what pictures without a label are in.
+pub const BT601: ColourSpace = ColourSpace { primaries: 6, transfer: 6, matrix: 6, full_range: false };
+
+impl ColourSpace {
+    /// Factors in 1/16384ths that turn (y, u, v) into BT.601, limited range: y from all three,
+    /// then u and v from the last two. `None` if they are the same already.
+    fn to_bt601(self) -> Option<[i32; 7]> {
+        let (kr, kb) = match self.matrix {
+            1 => (0.2126, 0.0722),
+            9 | 10 => (0.2627, 0.0593),
+            _ => (0.299, 0.114),
+        };
+        if kr == 0.299 && !self.full_range {
+            return None;
+        }
+        let (luma, chroma) = if self.full_range { (255.0, 255.0) } else { (219.0, 224.0) };
+        // Red, green and blue minus brightness, for one unit of u and v.
+        let (b_u, r_v) = (2.0 * (1.0 - kb), 2.0 * (1.0 - kr));
+        let kg = 1.0 - kr - kb;
+        let (g_u, g_v) = (-kb * b_u / kg, -kr * r_v / kg);
+        let y_u: f64 = 0.587 * g_u + 0.114 * b_u;
+        let y_v: f64 = 0.299 * r_v + 0.587 * g_v;
+        let (c, u, v) = (224.0 / chroma, 1.0 / (2.0 * 0.886), 1.0 / (2.0 * 0.701));
+        let factors = [
+            219.0 / luma,
+            219.0 / chroma * y_u,
+            219.0 / chroma * y_v,
+            c * u * (b_u - y_u),
+            c * u * -y_v,
+            c * v * -y_u,
+            c * v * (r_v - y_v),
+        ];
+        Some(factors.map(|f| (f * 16_384.0).round() as i32))
+    }
+}
+
 /// A borrowed picture, straight from a decoder.
 pub struct PictureRef<'a> {
     pub width: u32,
@@ -53,6 +99,31 @@ impl Picture {
                 dst.extend_from_slice(&row[..w]);
             }
             dst.resize(w * h, 128);
+        }
+    }
+
+    /// Change the numbers so that they mean the same colours in [`BT601`].
+    pub fn convert_from(&mut self, space: ColourSpace) {
+        let Some([yy, yu, yv, uu, uv, vu, vv]) = space.to_bt601() else { return };
+        let black = if space.full_range { 0 } else { 16 };
+        let (w, half) = (self.width as usize, self.width.div_ceil(2) as usize);
+        const ROUND: i32 = 1 << 13;
+        let mut shift = vec![0i32; half];
+        let chroma = self.u.chunks_mut(half).zip(self.v.chunks_mut(half));
+        for (two, (us, vs)) in self.y.chunks_mut(w * 2).zip(chroma) {
+            for ((u, v), s) in us.iter_mut().zip(vs).zip(&mut shift) {
+                let (a, b) = (*u as i32 - 128, *v as i32 - 128);
+                *s = yu * a + yv * b - yy * black + ROUND + (16 << 14);
+                *u = ((uu * a + uv * b + ROUND >> 14) + 128).clamp(0, 255) as u8;
+                *v = ((vu * a + vv * b + ROUND >> 14) + 128).clamp(0, 255) as u8;
+            }
+            for row in two.chunks_mut(w) {
+                for (pair, s) in row.chunks_mut(2).zip(&shift) {
+                    for y in pair {
+                        *y = (yy * *y as i32 + s >> 14).clamp(0, 255) as u8;
+                    }
+                }
+            }
         }
     }
 
@@ -340,6 +411,31 @@ mod tests {
                 }
             }
             assert!(out.u.iter().all(|v| *v == 100) && out.v.iter().all(|v| *v == 150));
+        }
+    }
+
+    #[test]
+    fn colours_survive_a_change_of_space() {
+        // Red, green, blue, white, black, skin, as a browser labels them: (space, y, u, v).
+        let rgb = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [224, 172, 145]];
+        for (matrix, kr, kb) in [(1, 0.2126, 0.0722), (6, 0.299, 0.114), (9, 0.2627, 0.0593)] {
+            for full_range in [true, false] {
+                let (black, l, c) = if full_range { (0.0, 1.0, 1.0) } else { (16.0, 219.0 / 255.0, 224.0 / 255.0) };
+                for colour in rgb {
+                    let [r, g, b] = colour.map(|v| v as f64);
+                    let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+                    let u = 128.0 + c * (b - y) / (2.0 * (1.0 - kb));
+                    let v = 128.0 + c * (r - y) / (2.0 * (1.0 - kr));
+                    let byte = |x: f64| x.round().clamp(0.0, 255.0) as u8;
+                    let mut p = Picture::new(6, 3, [byte(black + l * y), byte(u), byte(v)]);
+                    p.convert_from(ColourSpace { primaries: matrix, transfer: 1, matrix, full_range });
+                    let want = rgb_to_yuv(colour);
+                    for (plane, want) in [&p.y, &p.u, &p.v].into_iter().zip(want) {
+                        let close = plane.iter().all(|x| x.abs_diff(want) <= 2);
+                        assert!(close, "{colour:?} in {matrix}, {full_range}: {plane:?} not {want}");
+                    }
+                }
+            }
         }
     }
 

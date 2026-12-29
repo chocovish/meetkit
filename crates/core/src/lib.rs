@@ -10,6 +10,7 @@ mod forward;
 mod net;
 mod node;
 mod peer;
+mod red;
 mod room;
 mod shard;
 mod social;

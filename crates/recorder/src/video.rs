@@ -7,7 +7,8 @@ use meetkit_core::{Codec, is_keyframe_start};
 use meetkit_core::tap::TapPacket;
 use openh264::formats::YUVSource;
 
-use crate::canvas::{Picture, PictureRef};
+use crate::canvas::{BT601, ColourSpace, Picture, PictureRef};
+use crate::mp4;
 
 /// Turns one complete frame into a picture.
 trait Decoder: Send {
@@ -15,11 +16,21 @@ trait Decoder: Send {
     fn decode(&mut self, frame: &[u8], keep: Option<&mut Picture>) -> Result<bool, String>;
 }
 
-struct H264(openh264::decoder::Decoder);
+struct H264 {
+    decoder: openh264::decoder::Decoder,
+    colours: ColourSpace,
+}
 
 impl Decoder for H264 {
     fn decode(&mut self, frame: &[u8], keep: Option<&mut Picture>) -> Result<bool, String> {
-        let Some(yuv) = self.0.decode(frame).map_err(|e| e.to_string())? else { return Ok(false) };
+        // Only look through frames that start with more than a picture.
+        if frame.get(4).is_some_and(|b| matches!(b & 31, 6..=9))
+            && let Some((sps, _)) = mp4::parameter_sets(frame)
+            && let Some((_, _, colours)) = mp4::picture_info(&sps)
+        {
+            self.colours = colours;
+        }
+        let Some(yuv) = self.decoder.decode(frame).map_err(|e| e.to_string())? else { return Ok(false) };
         if let Some(out) = keep {
             let ((w, h), (sy, su, sv)) = (yuv.dimensions(), yuv.strides());
             out.copy_from(&PictureRef {
@@ -28,6 +39,7 @@ impl Decoder for H264 {
                 planes: [yuv.y(), yuv.u(), yuv.v()],
                 strides: [sy, su, sv],
             });
+            out.convert_from(self.colours);
         }
         Ok(true)
     }
@@ -59,7 +71,10 @@ impl Decoder for Vp8 {
 
 fn decoder_for(codec: Codec) -> Result<Box<dyn Decoder>, String> {
     Ok(match codec {
-        Codec::H264 => Box::new(H264(openh264::decoder::Decoder::new().map_err(|e| e.to_string())?)),
+        Codec::H264 => Box::new(H264 {
+            decoder: openh264::decoder::Decoder::new().map_err(|e| e.to_string())?,
+            colours: BT601,
+        }),
         Codec::Vp8 => Box::new(Vp8(vp8_decoder::Decoder::new())),
         Codec::Opus => return Err("not a video codec".into()),
     })

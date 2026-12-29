@@ -127,6 +127,12 @@ pub struct Session {
 impl Node {
     /// Opens the media ports and starts the workers. Needs a Tokio runtime.
     pub async fn start(config: NodeConfig) -> Result<Self, NodeError> {
+        // Timers are 15 ms late otherwise, too coarse to space packets well.
+        #[cfg(windows)]
+        // SAFETY: only changes how precise this process's timers are.
+        unsafe {
+            windows_sys::Win32::Media::timeBeginPeriod(1);
+        }
         let net = Net::start(&config.net).await?;
         let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
         let workers = if config.workers == 0 { cpus.clamp(1, 8) } else { config.workers };

@@ -173,10 +173,9 @@ pub fn record(
                 log.note(&Note::End);
             }
             if end || log.buffer.len() > FLUSH_BYTES || flushed.elapsed() > FLUSH_TIME {
-                writer.write(&log.buffer)?;
+                writer.write(&log.buffer, recorded.as_millis() as u64)?;
                 log.buffer.clear();
                 flushed = Instant::now();
-                shared.info.lock().duration_ms = recorded.as_millis() as u64;
             }
             if end {
                 return Ok(recorded);

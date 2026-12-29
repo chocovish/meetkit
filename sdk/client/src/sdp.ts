@@ -22,6 +22,13 @@ export function preferCodecs(t: RTCRtpTransceiver, codecs: VideoCodec[]): void {
   if (wanted.length > 0) t.setCodecPreferences([...wanted, ...repair]);
 }
 
+/** Let the server ask again for lost sound. Browsers can do that, but don't offer it. */
+export function enableAudioRepair(sdp: string): string {
+  return sdp.replace(/^a=rtpmap:(\d+) opus\/.*\r?\n/gim, (line, pt) =>
+    sdp.includes(`a=rtcp-fb:${pt} nack`) ? line : `${line}a=rtcp-fb:${pt} nack\r\n`,
+  );
+}
+
 /** Ask the browser to send almost nothing during silence. Opus reads this from the answer. */
 export function enableSilenceSuppression(sdp: string): string {
   return sdp.replace(/^(a=fmtp:\d+ .*useinbandfec=1)(?!.*usedtx)(.*)$/gm, "$1;usedtx=1$2");

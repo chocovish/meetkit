@@ -1,18 +1,32 @@
 // Starts the real server, the example app and real browsers with fake cameras.
 import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer as netServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join as path } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { createServer } from "vite";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
-async function freePort() {
-  const s = netServer().listen(0, "127.0.0.1");
-  await new Promise((r) => s.once("listening", r));
-  const { port } = s.address();
-  await new Promise((r) => s.close(r));
-  return port;
+/** Below the range that systems hand out, so nobody takes it while a server restarts. */
+export async function freePort() {
+  for (;;) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000);
+    const s = netServer();
+    const free = await new Promise((r) => s.once("error", () => r(false)).listen(port, "127.0.0.1", () => r(true)));
+    if (!free) continue;
+    await new Promise((r) => s.close(r));
+    return port;
+  }
+}
+
+/** A folder that is gone after the tests, unless MEETKIT_KEEP is set. */
+export function temporaryFolder() {
+  const dir = mkdtempSync(path(tmpdir(), "meetkit-"));
+  if (!process.env.MEETKIT_KEEP) process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
+  return dir;
 }
 
 export async function startServer(env = {}, ports) {
@@ -32,7 +46,8 @@ export async function startServer(env = {}, ports) {
   child.stdout.on("data", (d) => (log += d));
   child.stderr.on("data", (d) => (log += d));
   const url = `http://127.0.0.1:${ports.http}`;
-  await until("the server to start", async () => (await fetch(`${url}/healthz`).catch(() => null))?.ok);
+  await until("the server to start", async () => (await fetch(`${url}/healthz`).catch(() => null))?.ok)
+    .catch((e) => Promise.reject(new Error(`${e.message}\n${log.slice(-1_000)}`)));
   return {
     url,
     ports,

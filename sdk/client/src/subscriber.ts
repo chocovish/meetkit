@@ -1,3 +1,4 @@
+import { watchConnection } from "./connection.js";
 import type { ServerMessage, SlotMapping } from "./protocol.gen.js";
 import { limitTransport, type Transport } from "./sdp.js";
 import type { SignalClient } from "./signal.js";
@@ -14,6 +15,9 @@ export class Subscriber {
   private pc?: RTCPeerConnection;
   private slots: SlotMapping[] = [];
   private busy: Promise<void> = Promise.resolve();
+  private tuner?: ReturnType<typeof setInterval>;
+  /** Repaired and lost packets at the last look. */
+  private trouble = { bad: 0, all: 0 };
 
   constructor(
     private signal: () => SignalClient,
@@ -52,6 +56,8 @@ export class Subscriber {
   }
 
   close(): void {
+    clearInterval(this.tuner);
+    this.tuner = undefined;
     this.pc?.close();
     this.pc = undefined;
     this.slots = [];
@@ -61,11 +67,10 @@ export class Subscriber {
     if (offer.fresh || !this.pc) {
       this.pc?.close();
       const pc = (this.pc = new RTCPeerConnection(this.config()));
-      pc.onconnectionstatechange = () => {
-        if (this.pc !== pc) return;
-        if (pc.connectionState === "failed") this.onfailed();
-        if (pc.connectionState === "connected") this.onconnected();
-      };
+      watchConnection(pc, () => this.pc === pc, {
+        lost: () => this.onfailed(),
+        connected: () => this.onconnected(),
+      });
       pc.onicecandidate = (e) => {
         if (e.candidate?.candidate) {
           const { candidate } = e.candidate;
@@ -74,6 +79,7 @@ export class Subscriber {
       };
     }
     const pc = this.pc;
+    this.tuner ??= setInterval(() => void this.tune(), 3_000);
     started();
     await pc.setRemoteDescription({ type: "offer", sdp: limitTransport(offer.sdp, this.transport) });
     const answer = await pc.createAnswer();
@@ -81,5 +87,35 @@ export class Subscriber {
     if (this.pc !== pc) return;
     this.signal().send({ type: "answer", offerId: offer.offerId, sdp: answer.sdp! });
     this.onslots();
+  }
+
+  /**
+   * Browsers show pictures as soon as they can, so on a slow connection every lost packet is a
+   * freeze until it has been sent again. If that happens, wait long enough for repairs. Sound and
+   * pictures wait equally, which keeps them together.
+   */
+  private async tune(): Promise<void> {
+    const pc = this.pc;
+    if (!pc) return;
+    let [bad, all, rtt] = [0, 0, 0];
+    (await pc.getStats()).forEach((s: Record<string, number> & { type: string; nominated?: boolean }) => {
+      if (s.type === "inbound-rtp") {
+        bad += (s.packetsLost ?? 0) + (s.nackCount ?? 0);
+        all += s.packetsReceived ?? 0;
+      }
+      if (s.type === "candidate-pair" && s.nominated) rtt = Math.max(rtt, s.currentRoundTripTime ?? 0);
+    });
+    const loss = (bad - this.trouble.bad) / Math.max(1, all - this.trouble.all);
+    this.trouble = { bad, all };
+    // Below this, repairs arrive in time anyway.
+    const wanted = loss > 0.01 && rtt > 0.06 ? Math.min(400, Math.round(rtt * 1_300 + 40)) : null;
+    for (const { receiver } of pc.getTransceivers()) {
+      const r = receiver as RTCRtpReceiver & { jitterBufferTarget?: number | null };
+      if (!("jitterBufferTarget" in r) || r.jitterBufferTarget === wanted) continue;
+      // Shrink slowly: after one good moment the next loss is probably near.
+      const now = r.jitterBufferTarget ?? 0;
+      const next = Math.max(wanted ?? 0, now - 40);
+      r.jitterBufferTarget = next > 0 ? next : null;
+    }
   }
 }

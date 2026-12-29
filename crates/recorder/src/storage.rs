@@ -411,6 +411,7 @@ pub fn open(storage: &Storage, path: &str, rt: &Handle) -> Result<Box<dyn Read +
 /// A file being recorded.
 pub struct Writer {
     path: String,
+    info: Arc<Mutex<RecordingInfo>>,
     target: Target,
     /// The first part stays here, since its beginning is replaced at the end.
     first: Vec<u8>,
@@ -440,23 +441,25 @@ impl Writer {
                 let part = part_path(root, &path);
                 create_parent(&part)?;
                 let file = File::create(&part).map_err(|e| format!("creating {}: {e}", part.display()))?;
-                let json = serde_json::to_vec(&*info.lock()).expect("infos serialise");
-                fs::write(part.with_added_extension("json"), json).map_err(|e| e.to_string())?;
+                write_journal(&part, &info)?;
                 Target::Local { file: Some(file), root: root.clone() }
             }
-            Storage::S3(s3) => Target::S3(Upload::start(s3.clone(), path.clone(), info, rt)),
+            Storage::S3(s3) => Target::S3(Upload::start(s3.clone(), path.clone(), info.clone(), rt)),
         };
-        Ok(Self { path, target, first: head, started: false, buffer: vec![], tail_stored: Instant::now(), written: 0 })
+        Ok(Self { path, info, target, first: head, started: false, buffer: vec![], tail_stored: Instant::now(), written: 0 })
     }
 
-    pub fn write(&mut self, data: &[u8]) -> Result<(), String> {
+    /// `length_ms` is how long the recording is with this, in case the server dies.
+    pub fn write(&mut self, data: &[u8], length_ms: u64) -> Result<(), String> {
         self.written += data.len() as u64;
-        if let Target::Local { file, .. } = &mut self.target {
+        self.info.lock().duration_ms = length_ms;
+        if let Target::Local { file, root } = &mut self.target {
             let file = file.as_mut().expect("open while recording");
             if !std::mem::replace(&mut self.started, true) {
                 file.write_all(&std::mem::take(&mut self.first)).map_err(|e| e.to_string())?;
             }
-            return file.write_all(data).map_err(|e| format!("writing the recording: {e}"));
+            file.write_all(data).map_err(|e| format!("writing the recording: {e}"))?;
+            return write_journal(&part_path(root, &self.path), &self.info);
         }
         self.buffer.extend_from_slice(data);
         self.ship()?;
@@ -547,6 +550,14 @@ fn keep_local(root: &Path, path: &str) -> Result<(), String> {
     fs::rename(&part, root.join(path)).map_err(|e| format!("finishing the recording: {e}"))?;
     let _ = fs::remove_file(part.with_added_extension("json"));
     Ok(())
+}
+
+/// Replaced in one step, so that a crash never leaves half of it.
+fn write_journal(part: &Path, info: &Mutex<RecordingInfo>) -> Result<(), String> {
+    let json = serde_json::to_vec(&*info.lock()).expect("infos serialise");
+    let (journal, new) = (part.with_added_extension("json"), part.with_added_extension("json-new"));
+    let result = fs::write(&new, json).and_then(|()| fs::rename(&new, &journal));
+    result.map_err(|e| format!("writing the recording: {e}"))
 }
 
 fn part_path(root: &Path, path: &str) -> PathBuf {
@@ -758,11 +769,11 @@ mod tests {
     fn record(w: &mut Writer, fragments: u32) -> (Muxer, Vec<u8>) {
         let format = Format::Aac { rate: 48_000, config: vec![17, 144], delay: 0, bitrate: 1 };
         let (mut m, mut all) = Muxer::new(vec![format]);
-        w.write(&all).unwrap();
+        w.write(&all, 0).unwrap();
         for n in 0..fragments {
             m.push(0, &noise(1_000_003, n * 77 + 5), 1_024, true);
             let cut = m.cut();
-            w.write(&cut).unwrap();
+            w.write(&cut, m.duration_ms()).unwrap();
             all.extend(cut);
         }
         (m, all)
@@ -814,7 +825,7 @@ mod tests {
         assert!(recover_folder(&root, &mine, Duration::ZERO).is_empty());
         let found = recover_folder(&root, &HashSet::new(), Duration::ZERO);
         assert_eq!(found[0].files[0].path, "lost/a.mp4");
-        assert_eq!(found[0].status, RecordingStatus::Complete);
+        assert_eq!((found[0].status, found[0].duration_ms), (RecordingStatus::Complete, 64));
         let stored = fs::read(root.join("lost/a.mp4")).unwrap();
         assert!(stored.starts_with(&reserved_head()) && stored.ends_with(&all));
         assert_eq!(fs::read_dir(root.join("lost")).unwrap().count(), 1);
@@ -841,7 +852,7 @@ mod tests {
                 let mut all = record(&mut w, before).1;
                 w.store_tail();
                 let more = noise(after * 1_000_003, 3);
-                w.write(&more).unwrap();
+                w.write(&more, 5).unwrap();
                 all.extend(&more);
                 // Let uploads finish, then die.
                 std::thread::sleep(Duration::from_millis(1_500));

@@ -1,4 +1,4 @@
-import { checkNetwork, type Participant, type TrackSource, type Transport } from "@meetkit/client";
+import { checkNetwork, LocalTrack, type Participant, type TrackSource, type Transport } from "@meetkit/client";
 import {
   MeetKitRoom,
   StartAudioButton,
@@ -86,7 +86,7 @@ export function start({ kind = "meeting", roles, publishes, children }: AppProps
 
 /** Puts the room on `window`, to look around in the browser's console. */
 function Debug() {
-  Object.assign(window, { room: useRoomContext(), checkNetwork });
+  Object.assign(window, { room: useRoomContext(), checkNetwork, LocalTrack });
   return null;
 }
 

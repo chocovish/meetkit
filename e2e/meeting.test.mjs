@@ -67,7 +67,14 @@ describe("meetings", { concurrency: true }, () => {
       }, [tile, w]);
     await bob.sees("ann");
     await resize(1200);
-    await until("full size", async () => (await width()) >= 960, 30_000);
+    await until("full size", async () => (await width()) >= 960, 30_000).catch(async (e) => {
+      // A browser that is short of CPU doesn't make large video in the first place.
+      const sent = await ann.eval(async () =>
+        [...(await window.room.publisher.connection.getStats()).values()]
+          .filter((s) => s.type === "outbound-rtp" && s.kind === "video")
+          .map((s) => [s.rid, s.active, s.frameWidth, s.framesPerSecond, s.qualityLimitationReason].join(" ")));
+      throw new Error(`${e.message}; bob gets ${await width()}, ann sends ${sent.join(", ")}`);
+    });
     await resize(150);
     await until("a small size", async () => (await width()) <= 340);
     // Nobody watches the large ones now, so ann's browser stops making them.
