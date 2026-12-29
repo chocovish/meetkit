@@ -5,6 +5,8 @@ use std::time::Instant;
 
 use meetkit_core::tap::TapPacket;
 use meetkit_core::{Codec, is_keyframe_start};
+use meetkit_openh264::openh264;
+use openh264::decoder::DecoderConfig;
 use openh264::formats::YUVSource;
 
 use crate::canvas::{BT601, ColourSpace, Picture, PictureRef};
@@ -72,7 +74,8 @@ impl Decoder for Vp8 {
 fn decoder_for(codec: Codec) -> Result<Box<dyn Decoder>, String> {
     Ok(match codec {
         Codec::H264 => Box::new(H264 {
-            decoder: openh264::decoder::Decoder::new().map_err(|e| e.to_string())?,
+            decoder: openh264::decoder::Decoder::with_api_config(openh264()?, DecoderConfig::new())
+                .map_err(|e| e.to_string())?,
             colours: BT601,
         }),
         Codec::Vp8 => Box::new(Vp8(vp8_decoder::Decoder::new())),

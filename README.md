@@ -17,8 +17,10 @@ no database, no Redis, and no browser for recording. You build the frontend on t
 
 You need [Rust](https://rustup.rs) 1.91 or newer, Node 20 or newer, a C++ compiler and
 [CMake](https://cmake.org/download/). On Windows, the C++ build tools for Visual Studio have both, but CMake is only
-found from their "Developer PowerShell". Install [nasm](https://nasm.us) as well if you can, because recording
-costs several times the CPU without it.
+found from their "Developer PowerShell".
+
+Recording needs the OpenH264 library. If your system doesn't have it (`libopenh264-8` on Debian), the first start
+downloads Cisco's build, about 1 MB, to `.cache/meetkit` in your home folder.
 
 ```sh
 cd meetkit
@@ -96,6 +98,7 @@ To measure on your own machine, use `bench/run.sh` and `bench/egress.mjs`.
 | `crates/protocol` | Messages, tokens and roles. The TypeScript types are generated from it. |
 | `crates/core` | Rooms and media. Use this to build MeetKit into a Rust program. |
 | `crates/recorder` | Decoding, layouts, encoding, MP4, HLS, storage |
+| `crates/openh264` | Finds the OpenH264 library, or downloads it from Cisco |
 | `crates/server` | The `meetkit-server` program |
 | `crates/bot` | Test participants and the load generator |
 | `sdk/client`, `sdk/react`, `sdk/server` | The npm packages |

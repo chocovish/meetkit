@@ -1,7 +1,6 @@
 # Build from the meetkit folder:  docker build -f deploy/Dockerfile -t meetkit .
 FROM rust:1-slim-trixie AS build
-# nasm gives the H.264 encoder its fast paths. Without it recording costs several times the CPU.
-RUN apt-get update && apt-get install -y --no-install-recommends nasm g++ make cmake && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends g++ make cmake && rm -rf /var/lib/apt/lists/*
 # `--build-arg FEATURES=x264` makes better pictures at the same size, but you may not give the image
 # to others. See docs/recording.md.
 ARG FEATURES=""
@@ -15,6 +14,7 @@ RUN cargo build --release --locked -p meetkit-server -p meetkit-bot ${FEATURES:+
 
 # Load generator, for benchmarks only:  --target load
 FROM debian:trixie-slim AS load
+RUN apt-get update && apt-get install -y --no-install-recommends libopenh264-8 && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/meetkit-load /usr/local/bin/
 ENTRYPOINT ["meetkit-load"]
 
@@ -28,10 +28,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-core
     && cd /fonts && rm -f ./*Italic.ttf NotoSansDisplay* NotoSansMono* NotoSansSignWriting* \
        NotoSansCuneiform* NotoSansEgyptian*
 
+# With Debian's OpenH264, the server doesn't have to download it from Cisco at every start.
 FROM debian:trixie-slim AS server
 ARG FEATURES=""
-RUN if [ "$FEATURES" = x264 ]; then apt-get update \
-      && apt-get install -y --no-install-recommends libx264-164 && rm -rf /var/lib/apt/lists/*; fi \
+RUN if [ "$FEATURES" = x264 ]; then x264=libx264-164; fi \
+    && apt-get update && apt-get install -y --no-install-recommends libopenh264-8 $x264 \
+    && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home meetkit \
     && mkdir /recordings && chown meetkit /recordings
 COPY --from=fonts /fonts /usr/share/fonts/noto

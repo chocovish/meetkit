@@ -6,8 +6,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use meetkit_openh264::openh264;
 use meetkit_protocol::*;
-use openh264::decoder::Decoder;
+use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::formats::YUVSource;
 use parking_lot::Mutex;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
@@ -413,7 +414,10 @@ impl Runner {
                 if !self.options.decode || d.params.spec().codec != str0m::format::Codec::H264 {
                     return;
                 }
-                let decoder = self.decoders.entry(d.mid).or_insert_with(|| Decoder::new().expect("decoder"));
+                let decoder = self.decoders.entry(d.mid).or_insert_with(|| {
+                    Decoder::with_api_config(openh264().expect("OpenH264"), DecoderConfig::new())
+                        .expect("decoder")
+                });
                 match decoder.decode(&d.data) {
                     Ok(Some(p)) => {
                         let (w, h) = p.dimensions();

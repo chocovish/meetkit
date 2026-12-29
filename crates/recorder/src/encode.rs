@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc;
 
+use meetkit_openh264::openh264;
 use meetkit_protocol::{RecordingFile, RecordingMode, RecordingOptions};
-use openh264::OpenH264API;
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile, QpRange,
     RateControlMode, SpsPpsStrategy, UsageType, VuiConfig,
@@ -49,9 +49,7 @@ impl OpenH264 {
             .skip_frames(false)
             .num_threads(threads)
             .vui(VuiConfig::bt601());
-        Encoder::with_api_config(OpenH264API::from_source(), config)
-            .map(Self)
-            .map_err(|e| format!("H.264 encoder: {e}"))
+        Encoder::with_api_config(openh264()?, config).map(Self).map_err(|e| format!("H.264 encoder: {e}"))
     }
 }
 

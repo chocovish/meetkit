@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 meetkit-protocol.workspace = true
+meetkit-openh264.workspace = true
 str0m.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

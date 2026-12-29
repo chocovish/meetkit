@@ -780,7 +780,7 @@ mod tests {
         for profile in [Profile::Baseline, Profile::High] {
             for (w, h) in [(640, 360), (1280, 720), (1920, 1080), (360, 640), (322, 182)] {
                 let config = EncoderConfig::new().profile(profile);
-                let api = openh264::OpenH264API::from_source();
+                let api = meetkit_openh264::openh264().unwrap();
                 let mut e = Encoder::with_api_config(api, config).unwrap();
                 let (y, c) = (vec![128u8; w * h], vec![128u8; w * h / 4]);
                 let p = YUVSlices::new((&y, &c, &c), (w, h), (w, w / 2, w / 2));

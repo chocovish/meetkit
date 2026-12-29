@@ -1,0 +1,14 @@
+[package]
+name = "meetkit-openh264"
+description = "Finds the OpenH264 library, or downloads it from Cisco."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+openh264.workspace = true
+bzip2 = "0.6"
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true

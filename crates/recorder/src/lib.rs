@@ -90,6 +90,7 @@ impl RecorderService {
     pub fn new(config: RecorderConfig) -> Result<Self, String> {
         // Find mistakes at the start rather than when the first meeting ends.
         storage::Storage::new(&config.storage, &config.local_root)?;
+        meetkit_openh264::openh264()?;
         let cores = thread::available_parallelism().map_or(1, |n| n.get());
         let limit = if config.max_recordings == 0 { cores } else { config.max_recordings };
         let fonts = Arc::new(Fonts::load(config.font_dir.as_deref()));

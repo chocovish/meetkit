@@ -6,7 +6,7 @@
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
-use openh264::OpenH264API;
+use meetkit_openh264::openh264;
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode,
     SpsPpsStrategy, UsageType,
@@ -57,7 +57,7 @@ impl Clip {
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
             .skip_frames(false)
             .num_threads(1);
-        let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), config).expect("encoder");
+        let mut encoder = Encoder::with_api_config(openh264().expect("OpenH264"), config).expect("encoder");
         let mut y = vec![0u8; w * h];
         let mut u = vec![0u8; w * h / 4];
         let mut v = vec![0u8; w * h / 4];

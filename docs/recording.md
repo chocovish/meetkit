@@ -104,8 +104,9 @@ Characters that no font has, such as emoji, are left out of names.
 ## Encoders and licences
 
 - **H.264 and AAC are covered by patents.** Depending on where you are and what you do, you may need a licence
-  from Via LA or others. MeetKit gives you none. Cisco's well-known arrangement for OpenH264 only covers the
-  binaries Cisco hands out, not ones built from source like here.
+  from Via LA or others. MeetKit gives you none. Cisco's well-known arrangement for OpenH264 only covers
+  binaries that come from Cisco, and has conditions. That is what MeetKit downloads when the system has none.
+  The container uses Debian's instead.
 - **AAC** comes from Fraunhofer's FDK library. Its own licence is free but asks for some things if you pass
   on binaries, such as including its text.
 - **x264 instead of OpenH264:** build with `--build-arg FEATURES=x264`. In a test with a busy picture it was

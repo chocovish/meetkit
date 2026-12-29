@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 meetkit-core.workspace = true
 meetkit-protocol.workspace = true
+meetkit-openh264.workspace = true
 openh264.workspace = true
 vp8-decoder.workspace = true
 fdk-aac.workspace = true
