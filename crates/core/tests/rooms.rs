@@ -2,9 +2,14 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
 use common::*;
 use meetkit_bot::media::Colour;
 use meetkit_bot::{Bot, State};
+use meetkit_core::Recorder;
+use meetkit_core::tap::{Tap, TapEvent};
 use meetkit_protocol::ModerationAction as A;
 use meetkit_protocol::*;
 
@@ -277,4 +282,51 @@ async fn data_and_hidden_participants() {
     bob.wait("two messages", |s| (got(s) == 2).then_some(())).await.unwrap();
     ghost.wait("one message", |s| (got(s) == 1).then_some(())).await.unwrap();
     assert_eq!(ann.state(got), 0);
+}
+
+/// Notes whom a recording is told about, and makes none.
+#[derive(Default)]
+struct Listener(Mutex<Vec<String>>);
+
+impl Recorder for Listener {
+    fn start(&self, tap: Tap, _: RecordingOptions) -> Result<RecordingInfo, String> {
+        while let Ok(e) = tap.events.recv_deadline(Instant::now()) {
+            if let TapEvent::ParticipantJoined(p) = e {
+                self.0.lock().unwrap().push(p.identity);
+            }
+        }
+        Err("only listening".into())
+    }
+    fn stop(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn pause(&self, _: &str, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_layout(&self, _: &str, _: Layout) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_keep_the_order_they_came_in() {
+    let listener = Arc::new(Listener::default());
+    let recorder = listener.clone();
+    let s = server_with(|c| c.recorder = Some(recorder)).await;
+    s.node.create_room("w", webinar()).await.unwrap();
+    // An audience without connections joins so quickly that many share a millisecond.
+    let mut came: Vec<String> = (0..50).map(|i| format!("fan{i}")).collect();
+    let mut audience = vec![];
+    for who in &came {
+        let join = Join { delivery: Delivery::Hls, ..Default::default() };
+        audience.push(s.join_as("w", who, join).await.unwrap());
+    }
+    let host = s.join_role("w", "host", Role::Host, vec![]).await;
+    let who = |all: Vec<ParticipantInfo>| all.into_iter().map(|p| p.identity).collect::<Vec<_>>();
+    assert_eq!(who(joined(&host).await.participants), came);
+    came.push("host".into());
+    let room = s.node.room("w").unwrap();
+    assert_eq!(who(room.participants().await.unwrap()), came);
+    assert!(room.moderate(A::StartRecording { options: Default::default() }).await.is_err());
+    assert_eq!(*listener.0.lock().unwrap(), came);
 }

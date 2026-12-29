@@ -183,7 +183,11 @@ mod tests {
         let long = "A very long name indeed ".repeat(20);
         for name in ["Ann", "অনিল কুমার দাস", "अनिल कुमार", "李小龍", "👩‍💻 Dev", long.as_str()]
         {
-            let l = fonts.label(name, 28.0, 400.0).unwrap_or_else(|| panic!("no label for {name:?}"));
+            let Some(l) = fonts.label(name, 28.0, 400.0) else {
+                // Chinese fonts are large, so small machines often have none.
+                assert_eq!(name, "李小龍", "no label");
+                continue;
+            };
             assert!(l.width <= 402 && l.height >= 28, "{name:?}: {}x{}", l.width, l.height);
         }
         assert!(fonts.label("   ", 28.0, 400.0).is_none());

@@ -472,7 +472,10 @@ async fn source_mode_copies_the_original_video() {
     let dark = |n: usize| film.at(n, 0.1, 0.1).0 < 60 && !is_colour(film.at(n, 0.1, 0.1), Colour::BLUE);
     let off = (0..film.len()).filter(|n| dark(*n)).count();
     assert!((45..75).contains(&off), "camera off for {off} pictures");
-    film.expect(film.len() - 1, &[(0.1, 0.1, Colour::BLUE), (0.9, 0.9, Colour::BLUE)]);
+    // The recording may end during a flash, which is white for three pictures.
+    let last = (0..film.len()).rev().find(|n| film.at(*n, 0.1, 0.1).0 < 180).unwrap();
+    assert!(film.len() - last <= 4, "white from {last} to {}", film.len());
+    film.expect(last, &[(0.1, 0.1, Colour::BLUE), (0.9, 0.9, Colour::BLUE)]);
     check_sync(&path, &film, 0.5, 7);
 }
 

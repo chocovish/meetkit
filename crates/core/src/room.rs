@@ -179,6 +179,12 @@ impl Participant {
         }
     }
 
+    /// Sorts people by when they came. Several can come within one millisecond, and everyone must
+    /// still see them in the same order.
+    fn order(&self) -> (u64, u32) {
+        (self.joined_at, self.key)
+    }
+
     fn info(&self, tracks: &FxHashMap<u32, Track>) -> ParticipantInfo {
         ParticipantInfo {
             sid: self.sid.clone(),
@@ -374,9 +380,9 @@ impl Room {
                 let _ = reply.send(self.info());
             }
             RoomMsg::Participants(reply) => {
-                let mut all: Vec<_> = self.participants.values().map(|p| p.info(&self.tracks)).collect();
-                all.sort_by_key(|p| p.joined_at);
-                let _ = reply.send(all);
+                let mut all: Vec<_> = self.participants.values().collect();
+                all.sort_by_key(|p| p.order());
+                let _ = reply.send(all.into_iter().map(|p| p.info(&self.tracks)).collect());
             }
             RoomMsg::Recordings(reply) => {
                 let _ = reply.send(self.recordings.clone());
@@ -584,13 +590,12 @@ impl Room {
     fn joined_state(&self, key: u32, resumed: bool) -> JoinedState {
         let p = &self.participants[&key];
         let moderator = p.permissions.can_moderate;
-        let mut participants: Vec<_> =
-            p.sees.iter().filter_map(|k| self.participants.get(k)).map(|o| o.info(&self.tracks)).collect();
-        participants.sort_by_key(|o| o.joined_at);
+        let mut others: Vec<_> = p.sees.iter().filter_map(|k| self.participants.get(k)).collect();
+        others.sort_by_key(|o| o.order());
         JoinedState {
             room: self.info(),
             me: p.info(&self.tracks),
-            participants,
+            participants: others.into_iter().map(|o| o.info(&self.tracks)).collect(),
             resume_token: p.resume_token.clone(),
             resumed,
             delivery: p.delivery,
@@ -1284,7 +1289,7 @@ impl Room {
 
         // Bring the recorder up to date before live events follow.
         let mut people: Vec<&Participant> = self.participants.values().filter(|p| !p.grants.hidden).collect();
-        people.sort_by_key(|p| p.joined_at);
+        people.sort_by_key(|p| p.order());
         for p in people {
             state.send(TapEvent::ParticipantJoined(p.info(&self.tracks)));
             for t in p.tracks.iter().filter_map(|t| self.tracks.get(t)) {
