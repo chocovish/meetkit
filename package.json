@@ -6,6 +6,7 @@
   "scripts": {
     "build": "npm run build -w @meetkit/client && npm run build -w @meetkit/react && npm run build -w @meetkit/server",
     "test": "npm test -w @meetkit/server",
+    "test:docs": "node --test e2e/docs.test.mjs",
     "test:browser": "node --test \"e2e/*.test.mjs\""
   },
   "devDependencies": {

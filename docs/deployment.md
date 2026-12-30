@@ -1,6 +1,6 @@
 # Deployment
 
-MeetKit is one container without a database or Redis. It needs three ports:
+MeetKit is one container without a database. It needs three ports:
 
 | Port | For | Needs |
 |---|---|---|
@@ -48,15 +48,21 @@ from Wi-Fi to mobile, the client reconnects by itself and keeps its place in the
 To see what someone's network allows, use `checkNetwork()`. In a running meeting, `room.connectionInfo()` shows
 the way that is in use.
 
+## Several servers
+
+One server does calls and makes the videos of its recordings. When that isn't enough, see [Scaling](scaling.md): what
+fills up first, streams for big audiences, [separate recorders](separate-recorders.md) and several call servers.
+
 ## Checklist
 
-- **Give it time to stop.** On `SIGTERM` it tells everyone to reconnect and finishes recordings. Allow 30
-  seconds. Railway's default is 0.
-- **One room lives on one server.** To run several, send everyone with the same room name to the same one.
-  Use one instance per service, not several behind one address.
+- **Give it time to stop.** On `SIGTERM` it tells everyone to reconnect, finishes recordings, and makes the videos
+  that are ready within 25 seconds. The others are made after the next start. Allow 30 seconds. Railway's default is 0.
+- **One room lives on one server.** To run several, [send everyone with the same room name to the same
+  one](scaling.md#several-call-servers). Use one instance per service, not several behind one address.
 - **Updates interrupt running meetings.** People reconnect to the new version, but chat history, questions and
   polls start over, and recordings end and begin as new files. Update when it's quiet.
 - **Recordings:** use S3, or a volume for `/recordings`.
-- **CPU:** about 0.05 core per person with camera, and 0.5 per 1080p recording. See the
-  [measurements](../README.md#what-it-costs-to-run).
-- **Watch it** with `/healthz` and `/metrics`.
+- **CPU:** about 0.05 core per person with camera in small meetings, [more in big ones](scaling.md#what-fills-up-first). Recording adds next to nothing during the call. Making the video
+  afterwards takes about two cores for a sixth of its length, and a live stream about 0.5 core all the time. See
+  the [measurements](../README.md#what-it-costs-to-run).
+- **Watch it** with `/healthz`, `/metrics` and [`/v1/status`](api.md#status).

@@ -1,23 +1,7 @@
-# Backend API
+# HTTP API
 
-Your backend does three things: it signs tokens that let people join, it calls MeetKit's HTTP API, and it
-receives webhooks. In Node, [`@meetkit/server`](https://www.npmjs.com/package/@meetkit/server) covers all three:
-
-```ts
-import { MeetKitServer } from "@meetkit/server";
-
-const meetkit = new MeetKitServer("https://meet.example.com", { apiKey, apiSecret });
-
-// When a signed-in user opens a meeting:
-const token = await meetkit.createToken({
-  identity: user.id,
-  name: user.name,
-  room: meeting.id,
-  grants: { role: "host", roomRecord: true },
-});
-```
-
-It also runs on Deno, Bun and edge runtimes, since it only uses `fetch` and Web Crypto.
+What [`@meetkit/server`](server-sdk.md) does for JavaScript, any other language can do with a JWT library and an HTTP
+client. This page also lists every setting, action and event.
 
 ## Tokens
 
@@ -41,13 +25,32 @@ expiry. `name`, `metadata` and `attributes` are shown to others. `grants` says w
 | `cohost` | yes | yes | no |
 | `host` | yes | yes | yes |
 
+In Python, for example:
+
+```python
+import jwt, time  # pip install pyjwt
+
+token = jwt.encode({
+    "iss": "devkey",
+    "sub": "user_ann",
+    "name": "Ann",
+    "exp": int(time.time()) + 6 * 3600,
+    "grants": {"room": "standup", "roomJoin": True, "role": "host", "roomRecord": True},
+}, "secret", algorithm="HS256")
+```
+
 Joining twice with one identity replaces the first connection. An expired token no longer lets anyone
 join, but doesn't end a meeting that is running.
 
 ## HTTP
 
-Send `Authorization: Bearer <token>`, with the grants the request needs. Errors come with a matching
-status and `{"error": "…"}`.
+Send `Authorization: Bearer <token>` with a token that has the grants the request needs. It needs neither `sub` nor
+`room`. Errors come with a matching status and `{"error": "…"}`.
+
+```sh
+curl http://localhost:7880/v1/rooms -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "standup", "config": {"maxParticipants": 20}}'
+```
 
 | Request | Does |
 |---|---|
@@ -59,7 +62,31 @@ status and `{"error": "…"}`.
 | `POST /v1/rooms/{room}/data` `{payload, topic, to}` | Sends data (base64) to everyone or to some identities. |
 | `GET /v1/rooms/{room}/recordings`, `GET /v1/recordings/{id}` | State of recordings. |
 | `POST /v1/recordings/{id}/stop` | Stops one. |
-| `POST /v1/render` `{source, room, options}` | Makes a video from a [raw recording](recording.md#raw). |
+| `POST /v1/render` `{source, room, options}` | Makes a video from a [raw recording](recording.md#raw), also from one that a [crash cut off](recording.md#after-a-crash). `source` is its path or the recording's id. It waits in the same queue as others. |
+| `GET /v1/status` | What the server is [doing right now](#status). Needs `roomList`. |
+
+## Status
+
+`GET /v1/status`, or `getStatus()` in the SDK, answers with lists. Their lengths are the numbers, and every entry has
+its id:
+
+```ts
+const { calls, recording, queued, composing } = await meetkit.getStatus();
+console.log(calls.length, "calls,", composing.map((r) => `${r.id}: ${r.progress} %`));
+```
+
+| Field | |
+|---|---|
+| `calls` | [Rooms](#http) with someone in them: `sid`, `name`, `participantCount` and so on. |
+| `recording` | Recordings that are running. Those with an `hlsUrl` are live streams. |
+| `queued` | Recordings that wait for their video, the next one first. |
+| `composing` | Videos being made, with `progress` in percent. |
+| `composeLimit` | How many videos this server makes at a time. |
+| `role` | `all`, `rtc` or `recorder`. |
+| `redisConnected` | Only with Redis: whether it can be reached. |
+
+With [separate recorders](separate-recorders.md), `queued` and `composing` cover all servers that share the
+Redis, and `progress` can be 5 seconds old. `calls` and `recording` are always those of the server you ask.
 
 ## Room settings
 
@@ -82,18 +109,59 @@ All are optional. Without your backend creating it, a room appears with the defa
 
 ## Actions
 
-The same list works from your backend and, for people allowed to, from the browser with
-`room.moderate(…)`. Each is `{ "type": … }` plus its fields:
+Everything a host can do. The same list works from your backend with `POST /v1/rooms/{room}/actions` or
+[`meetkit.moderate`](server-sdk.md#people-in-a-room), and from the browser with
+[`room.moderate`](client-sdk.md#hosting). Each is `{ "type": … }` plus its fields. `?` marks those you can leave out.
 
-- People: `mute`, `muteAll`, `requestUnmute`, `remove` (with `ban`), `setRole`, `setPermissions`,
-  `spotlight`, `lowerHand`
-- The door: `setLocked`, `setWaitingRoom`, `admit`, `admitAll`, `deny`
-- Chat, questions and polls: `setChat`, `deleteChat`, `answerQuestion`, `dismissQuestion`, `createPoll`,
-  `closePoll`
-- The room: `setMetadata`, `goLive`, `end`
-- Recording: `startRecording`, `stopRecording`, `pauseRecording`, `setRecordingLayout`
+**People**
 
-The types in `@meetkit/server` and `@meetkit/client` describe every field.
+| `type` | Fields | |
+|---|---|---|
+| `mute` | `identity`, `source?`, `sid?` | Without a source: everything they send. |
+| `muteAll` | | All microphones except those of hosts and co-hosts. |
+| `requestUnmute` | `identity`, `source` | Asks. Nobody can be unmuted from outside. |
+| `remove` | `identity`, `reason?`, `ban?` | `ban` keeps them out until the room ends. They see the `reason`. |
+| `setRole` | `identity`, `role` | At once, without reconnecting. Not higher than your own role. |
+| `setPermissions` | `identity`, `canPublishSources` | What they may turn on, such as `["microphone"]`. `[]` for nothing. |
+| `spotlight` | `identity?` | Highlights someone for everyone, and in recordings. Without an identity: nobody. |
+| `lowerHand` | `identity` | |
+
+**The door**
+
+| `type` | Fields | |
+|---|---|---|
+| `setLocked` | `locked` | Nobody new gets in, except hosts and co-hosts. |
+| `setWaitingRoom` | `enabled` | Turning it off lets everyone in who waits. |
+| `admit`, `deny` | `identity` | |
+| `admitAll` | | |
+
+**Chat, questions and polls**
+
+| `type` | Fields | |
+|---|---|---|
+| `setChat` | `enabled?`, `slowMode?` | Slow mode: seconds between one person's messages. |
+| `deleteChat` | `messageId` | |
+| `answerQuestion` | `questionId`, `answer?` | Without a text, it's marked as answered live. |
+| `dismissQuestion` | `questionId` | |
+| `createPoll` | `question`, `options`, `multiple?`, `liveResults?` | 2 to 20 options. |
+| `closePoll` | `pollId` | Shows the results to everyone. |
+
+**The room**
+
+| `type` | Fields | |
+|---|---|---|
+| `setMetadata` | `metadata` | A text of up to 16 KB that everyone has in `room.info.metadata`, also those who come later. |
+| `goLive` | | Webinars only. |
+| `end` | | Hosts only. |
+
+**Recording,** in the browser only with the `roomRecord` grant
+
+| `type` | Fields | |
+|---|---|---|
+| `startRecording` | `options` | [Options](recording.md#options) |
+| `stopRecording` | `recordingId` | |
+| `pauseRecording` | `recordingId`, `paused` | The pause is left out of the video. |
+| `setRecordingLayout` | `recordingId`, `layout` | [Layouts](recording.md#layouts) |
 
 ## Webhooks
 
@@ -120,8 +188,10 @@ export async function POST(request: Request) {
 ```
 
 Events: `room_started`, `room_finished`, `participant_joined`, `participant_left`, `track_published`,
-`track_unpublished`, `recording_started`, `recording_ended`, `webinar_live`, `webinar_ended`.
+`track_unpublished`, `recording_started`, `recording_queued`, `recording_composing`, `recording_ended`, `webinar_live`,
+`webinar_ended`.
+What happens to a recording and when is described [here](recording.md#after-the-recording).
 
-Answer with any 2xx status. Otherwise MeetKit tries again: for about 15 seconds, and `recording_ended` for
-about 9 minutes. Retries keep their `id`, so you can ignore repeats. MeetKit has no database, so store what
-you need when an event arrives.
+Answer with any 2xx status. Otherwise MeetKit tries again: for about 15 seconds, and `recording_ended` for about 9
+minutes. `recording_composing` is sent only once, because the next one says more. Retries keep their `id`, so you can
+ignore repeats. MeetKit has no database, so store what you need when an event arrives.

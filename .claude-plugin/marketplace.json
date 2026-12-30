@@ -1,0 +1,14 @@
+{
+  "name": "meetkit",
+  "owner": { "name": "MeetKit" },
+  "description": "Add video meetings, webinars and recording to your app with MeetKit.",
+  "plugins": [
+    {
+      "name": "meetkit",
+      "source": "./skills/meetkit",
+      "description": "Teaches your coding assistant to add MeetKit video meetings, webinars and recording to an app.",
+      "homepage": "https://github.com/chocovish/meetkit",
+      "license": "MIT OR Apache-2.0"
+    }
+  ]
+}

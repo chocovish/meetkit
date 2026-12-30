@@ -26,8 +26,10 @@ a close match.
 
 Differences to plan for:
 
-- **One container** replaces the server, Redis and egress. No headless Chrome, `SYS_ADMIN` or shared memory.
-- S3 settings live on the server instead of in every recording request.
+- **One container** replaces the server, Redis and egress. No headless Chrome, `SYS_ADMIN` or shared memory. For many
+  recordings you can still have [separate recorders](separate-recorders.md), and those do need Redis.
+- **Videos are made after the recording,** not during it, so `recording_ended` comes later than `egress_ended` does.
+- S3 settings can live on the server instead of in every recording request.
 - Webhook times are in milliseconds, and so are recording lengths.
 - `listRecordings` only knows about recordings since the server started. Keep what the webhook tells you.
 
