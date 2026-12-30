@@ -40,6 +40,11 @@ pub enum WebhookKind {
     TrackPublished,
     TrackUnpublished,
     RecordingStarted,
+    /// Recording is over and everything is stored. The MP4 is made next.
+    RecordingQueued,
+    /// The MP4 is being made. Sent at the start and then about every ten percent, with the
+    /// percentage in `recording.progress`.
+    RecordingComposing,
     RecordingEnded,
     WebinarLive,
     WebinarEnded,

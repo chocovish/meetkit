@@ -18,7 +18,7 @@ const MAX_QUEUED: usize = 20_000;
 /// media thread, so they must return quickly.
 pub trait Recorder: Send + Sync {
     fn start(&self, tap: Tap, options: RecordingOptions) -> Result<RecordingInfo, String>;
-    /// Finish the file. Progress is reported through [`RoomControl::recording_changed`].
+    /// Stop recording. Progress is reported through [`RoomControl::recording_changed`].
     fn stop(&self, id: &str) -> Result<(), String>;
     fn pause(&self, id: &str, paused: bool) -> Result<(), String>;
     fn set_layout(&self, id: &str, layout: Layout) -> Result<(), String>;
@@ -69,6 +69,8 @@ pub struct TapPacket {
 pub struct Tap {
     pub room: String,
     pub recording_id: String,
+    /// Where this recording's events go, if the recording or its room names an address.
+    pub webhook_url: Option<String>,
     pub events: TapReceiver,
     pub control: RoomControl,
 }
@@ -132,7 +134,8 @@ impl RoomControl {
     pub fn request_keyframe(&self, track: u32) {
         self.room.tap(self.recording_id.clone(), TapCommand::Keyframe(track));
     }
-    /// Tells participants and webhooks. A finished status also disconnects the tap.
+    /// Tells participants and webhooks. Once nothing is being recorded any more, this also
+    /// disconnects the tap.
     pub fn recording_changed(&self, info: RecordingInfo) {
         self.room.tap(self.recording_id.clone(), TapCommand::Changed(Box::new(info)));
     }

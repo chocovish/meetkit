@@ -90,7 +90,8 @@ startBackstage?: boolean,
  */
 autoRecord?: AutoRecord, 
 /**
- * Publish an HLS stream for viewers who don't need to interact.
+ * Publish an HLS stream for viewers who don't need to interact. Unless it says `file: false`,
+ * the room is recorded with the same options too.
  */
 hls?: RecordingOptions, 
 /**
@@ -174,7 +175,7 @@ export type TileContent = { "type": "participant", identity: string, } | { "type
 
 export type Fit = "cover" | "contain";
 
-export type RecordingMode = "live" | "source" | "raw";
+export type RecordingMode = "composed" | "source" | "raw";
 
 /**
  * Where files go. Unset fields come from the server's own configuration.
@@ -186,7 +187,16 @@ export type RecordingOptions = { mode?: RecordingMode, layout?: Layout,
  * Object key or path, e.g. `videos/org/video/original.mp4`. Placeholders: `{room}`,
  * `{time}`, `{id}`.
  */
-path?: string, storage?: StorageTarget, 
+path?: string, 
+/**
+ * Where what was sent is stored until the MP4 is made from it. Defaults to
+ * `raw/{room}/{time}-{id}.mkraw`. In `raw` mode this is what `path` is for.
+ */
+rawPath?: string, 
+/**
+ * Don't delete that file once the MP4 is stored, so that other layouts can be made from it.
+ */
+keepRaw?: boolean, storage?: StorageTarget, 
 /**
  * Where to send this recording's events. Without it they go where the room's go.
  */
@@ -236,21 +246,30 @@ soloAudio?: boolean,
  */
 source?: TrackSource, 
 /**
- * Also publish HLS from the same encode.
+ * Publish a live HLS stream, composed while the meeting runs. Needs `file: false`: to have a
+ * file too, start a second recording.
  */
 hls?: boolean, 
 /**
- * Write an MP4. Turn off for HLS only.
+ * Make a file. Turn off for HLS.
  */
 file?: boolean, };
 
-export type RecordingStatus = "starting" | "active" | "paused" | "ending" | "complete" | "failed";
+export type RecordingStatus = "starting" | "active" | "paused" | "ending" | "queued" | "composing" | "complete" | "failed";
 
 export type RecordingInfo = { id: string, room: string, mode: RecordingMode, status: RecordingStatus, startedAt: number, endedAt?: number, 
 /**
  * Recorded milliseconds, not counting pauses.
  */
-durationMs: number, files: Array<RecordingFile>, hlsUrl?: string, error?: string, };
+durationMs: number, files: Array<RecordingFile>, 
+/**
+ * While `composing`: how much of the work is done, from 0 to 99 percent.
+ */
+progress?: number, 
+/**
+ * What the MP4 is made from, as long as it exists.
+ */
+rawFile?: RecordingFile, hlsUrl?: string, error?: string, };
 
 export type RecordingFile = { 
 /**
@@ -268,7 +287,43 @@ export type WebhookEvent = {
  */
 id: string, event: WebhookKind, createdAt: number, room: RoomInfo, participant?: ParticipantInfo, track?: TrackInfo, recording?: RecordingInfo, };
 
-export type WebhookKind = "room_started" | "room_finished" | "participant_joined" | "participant_left" | "track_published" | "track_unpublished" | "recording_started" | "recording_ended" | "webinar_live" | "webinar_ended";
+export type WebhookKind = "room_started" | "room_finished" | "participant_joined" | "participant_left" | "track_published" | "track_unpublished" | "recording_started" | "recording_queued" | "recording_composing" | "recording_ended" | "webinar_live" | "webinar_ended";
+
+/**
+ * What a server is there for.
+ */
+export type ServerRole = "all" | "rtc" | "recorder";
+
+/**
+ * Everything has an id, and the length of a list is how many there are.
+ */
+export type ServerStatus = { role: ServerRole, 
+/**
+ * Rooms on this server with someone in them.
+ */
+calls: Array<RoomInfo>, 
+/**
+ * Being recorded on this server. Those with an `hlsUrl` are live streams.
+ */
+recording: Array<RecordingInfo>, 
+/**
+ * Waiting for their video to be made, the next one first. With Redis: on all servers, and at
+ * most 1,000.
+ */
+queued: Array<RecordingInfo>, 
+/**
+ * Videos being made, with their `progress`. With Redis: on all servers.
+ */
+composing: Array<RecordingInfo>, 
+/**
+ * How many videos this server makes at a time. 0 if it makes none.
+ */
+composeLimit: number, 
+/**
+ * Only with Redis: whether it can be reached. If not, `queued` and `composing` lack what only
+ * other servers know.
+ */
+redisConnected?: boolean, };
 
 /**
  * A client message. Set `id` to get an `ack` with the result.

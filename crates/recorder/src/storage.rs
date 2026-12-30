@@ -3,6 +3,9 @@
 //! Uploads happen while recording, in parts, so nothing big is kept in memory or on disk. A small
 //! journal next to them lets another process finish the file if this one dies. Once a minute the
 //! data that doesn't fill a part yet is stored too, so a crash costs a minute at most.
+//!
+//! Videos that have yet to be made have a job file, for the same reason. While a process lives, it
+//! keeps renewing the time in its job files. When that gets old, another process takes the job.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -22,6 +25,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::Job as ComposeJob;
 use crate::mp4::{Muxer, RESERVED};
 use crate::raw::Pieces;
 
@@ -31,14 +35,20 @@ const PART: usize = 8 << 20;
 const QUEUED_PARTS: usize = 4;
 const SIGNED_FOR: Duration = Duration::from_secs(3_600);
 const JOURNAL: &str = ".meetkit/active/";
+const JOBS: &str = ".meetkit/jobs/";
 const HEARTBEAT: Duration = Duration::from_secs(60);
 /// A journal untouched for this long belongs to a process that is gone.
 const ABANDONED_MS: u64 = 300_000;
+/// The same if someone asks for the recording: three heartbeats.
+const ASKED_ABANDONED_MS: u64 = 180_000;
 /// After this, stop trying to finish a recording.
 const HOPELESS_MS: u64 = 48 * 3_600_000;
 /// The same for local files, which grow every few seconds.
 const LOCAL_ABANDONED: Duration = Duration::from_secs(15);
+const LOCAL_HEARTBEAT: Duration = Duration::from_secs(5);
 const UNFINISHED: &str = "meetkit-part";
+pub const NOTHING: &str = "nothing had been stored of this recording yet";
+const INTERRUPTED: &str = "interrupted: up to a minute at the end may be missing";
 
 #[derive(Clone)]
 pub enum Storage {
@@ -61,6 +71,38 @@ struct Journal {
     /// Parts that come before the separately stored tail.
     tail_after: Option<usize>,
     alive_at: u64,
+}
+
+/// A recording that was cut off, or whose video was.
+pub struct CutOff {
+    pub info: RecordingInfo,
+    /// The raw recording.
+    pub path: String,
+    /// How long to wait until it is certain that nobody is working on it any more.
+    pub wait: Duration,
+    left: Left,
+}
+
+/// What there is to clean up.
+enum Left {
+    Upload(Journal),
+    /// The recording is complete, and this is half a video.
+    Video(Journal),
+    Part(PathBuf),
+    /// Only the note about what was to be done.
+    Job,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JobFile {
+    job: ComposeJob,
+    owner: String,
+    /// 0 means that anyone may take it.
+    alive_at: u64,
+}
+
+fn job_path(id: &str) -> String {
+    format!("{JOBS}{id}.json")
 }
 
 fn journal_path(id: &str) -> String {
@@ -109,6 +151,228 @@ impl Storage {
             Self::Local(root) => fs::read(root.join(path)).map_err(|e| format!("reading {path}: {e}")),
             Self::S3(s3) => rt.block_on(s3.get(path)),
         }
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<(), String> {
+        match self {
+            Self::Local(root) => {
+                fs::remove_file(root.join(path)).map_err(|e| format!("deleting {path}: {e}"))
+            }
+            Self::S3(s3) => s3.delete(path).await,
+        }
+    }
+
+    /// `None` if there is no such file.
+    pub async fn size(&self, path: &str) -> Result<Option<u64>, String> {
+        match self {
+            Self::Local(root) => Ok(fs::metadata(root.join(path)).ok().map(|m| m.len())),
+            Self::S3(s3) => {
+                let found = s3.list(path).await?;
+                Ok(found.into_iter().find(|(key, _)| key == path).map(|(_, size)| size))
+            }
+        }
+    }
+
+    /// Whether someone was still writing the file at `path` when they were last heard of.
+    pub async fn is_unfinished(&self, id: &str, path: &str) -> bool {
+        match self {
+            Self::Local(root) => part_path(root, path).exists(),
+            Self::S3(s3) => s3.get(&journal_path(id)).await.is_ok(),
+        }
+    }
+
+    /// Clear away what is left of an attempt to make the video at `path`.
+    pub async fn discard(&self, id: &str, path: &str) {
+        match self {
+            Self::Local(root) => {
+                let part = part_path(root, path);
+                let _ = fs::remove_file(part.with_added_extension("json"));
+                let _ = fs::remove_file(part);
+            }
+            Self::S3(s3) => {
+                let Ok(body) = s3.get(&journal_path(id)).await else { return };
+                if let Ok(j) = serde_json::from_slice::<Journal>(&body)
+                    && j.path == path
+                {
+                    s3.discard(&j).await;
+                }
+            }
+        }
+    }
+
+    /// How often to look for what others left behind.
+    pub fn recovery_interval(&self) -> Duration {
+        if matches!(self, Self::Local(_)) { LOCAL_ABANDONED } else { HEARTBEAT }
+    }
+
+    /// How often to renew job files.
+    pub fn heartbeat(&self) -> Duration {
+        if matches!(self, Self::Local(_)) { LOCAL_HEARTBEAT } else { HEARTBEAT }
+    }
+
+    pub async fn save_job(&self, job: &ComposeJob, owner: &str, alive_at: u64) {
+        let path = job_path(&job.info.id);
+        let file = JobFile { job: job.clone(), owner: owner.into(), alive_at };
+        let json = serde_json::to_vec(&file).expect("jobs serialise");
+        let saved = match self {
+            Self::Local(root) => {
+                let target = root.join(path);
+                let new = target.with_added_extension("new");
+                create_parent(&target).and_then(|()| {
+                    fs::write(&new, json).and_then(|()| fs::rename(&new, &target)).map_err(|e| e.to_string())
+                })
+            }
+            Self::S3(s3) => s3.put(&path, json, "application/json").await,
+        };
+        if let Err(e) = saved {
+            warn!(id = job.info.id, "could not save what to do with a recording: {e}");
+        }
+    }
+
+    pub async fn delete_job(&self, id: &str) {
+        if let Err(e) = self.delete(&job_path(id)).await {
+            warn!(id, "could not delete a finished job: {e}");
+        }
+    }
+
+    pub async fn load_job(&self, id: &str) -> Option<ComposeJob> {
+        self.read_job(&job_path(id)).await.map(|f| f.job)
+    }
+
+    async fn read_job(&self, path: &str) -> Option<JobFile> {
+        let json = match self {
+            Self::Local(root) => fs::read(root.join(path)).ok()?,
+            Self::S3(s3) => s3.get(path).await.ok()?,
+        };
+        serde_json::from_slice(&json).ok()
+    }
+
+    /// Take over the jobs of processes that are gone.
+    pub async fn adopt_jobs(&self, mine: &HashSet<String>, owner: &str) -> Vec<ComposeJob> {
+        let (files, limit): (Vec<String>, u64) = match self {
+            Self::Local(root) => {
+                let found = fs::read_dir(root.join(JOBS)).into_iter().flatten().flatten();
+                let names = found.filter_map(|e| e.file_name().into_string().ok());
+                let files = names.filter(|n| n.ends_with(".json")).map(|n| format!("{JOBS}{n}"));
+                (files.collect(), LOCAL_ABANDONED.as_millis() as u64)
+            }
+            Self::S3(s3) => match s3.list(JOBS).await {
+                Ok(found) => (found.into_iter().map(|(key, _)| key).collect(), ABANDONED_MS),
+                Err(e) => {
+                    warn!("can't look for unfinished jobs: {e}");
+                    return vec![];
+                }
+            },
+        };
+        let mut taken = vec![];
+        for path in files {
+            let Some(f) = self.read_job(&path).await else { continue };
+            if !mine.contains(&f.job.info.id) && now_ms().saturating_sub(f.alive_at) > limit {
+                self.save_job(&f.job, owner, now_ms()).await;
+                taken.push((path, f.job));
+            }
+        }
+        if matches!(self, Self::S3(_)) && !taken.is_empty() {
+            // Others may have had the same idea. The last one to write gets it.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let mut out = vec![];
+        for (path, job) in taken {
+            if self.read_job(&path).await.is_some_and(|f| f.owner == owner) {
+                info!(id = job.info.id, "took over a job");
+                out.push(job);
+            }
+        }
+        out
+    }
+
+    /// Look for a recording that was cut off, by its id or by the path of the raw file.
+    pub async fn find_cut_off(&self, id_or_path: &str) -> Result<Option<CutOff>, String> {
+        let wait = |alive_at: u64, limit: u64| {
+            Duration::from_millis(limit.saturating_sub(now_ms().saturating_sub(alive_at)))
+        };
+        match self {
+            Self::Local(root) => {
+                let (root, wanted) = (root.clone(), id_or_path.to_owned());
+                let look = move || {
+                    let mut all = unfinished(&root).into_iter();
+                    all.find_map(|(part, info)| {
+                        let path = stored_as(&root, &part);
+                        let ours = info.id == wanted || path == wanted;
+                        if !ours || info.status == RecordingStatus::Composing {
+                            return None;
+                        }
+                        let wait = LOCAL_ABANDONED.saturating_sub(quiet_for(&part));
+                        Some(CutOff { info, path, wait, left: Left::Part(part) })
+                    })
+                };
+                let found = tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())?;
+                if found.is_some() {
+                    return Ok(found);
+                }
+            }
+            Self::S3(s3) => {
+                for (key, _) in s3.list(JOURNAL).await? {
+                    // It may have been finished just now.
+                    let Ok(body) = s3.get(&key).await else { continue };
+                    let Ok(j) = serde_json::from_slice::<Journal>(&body) else { continue };
+                    let video = j.info.status == RecordingStatus::Composing;
+                    let raw = if video { j.info.raw_file.as_ref().map(|f| &f.path) } else { Some(&j.path) };
+                    let Some(path) = raw.cloned() else { continue };
+                    if j.info.id != id_or_path && path != id_or_path {
+                        continue;
+                    }
+                    let (info, wait) = (j.info.clone(), wait(j.alive_at, ASKED_ABANDONED_MS));
+                    let left = if video { Left::Video(j) } else { Left::Upload(j) };
+                    return Ok(Some(CutOff { info, path, wait, left }));
+                }
+            }
+        }
+        let Some(f) = self.read_job(&job_path(id_or_path)).await else { return Ok(None) };
+        let limit = match self {
+            Self::Local(_) => LOCAL_ABANDONED.as_millis() as u64,
+            Self::S3(_) => ASKED_ABANDONED_MS,
+        };
+        let (info, path, wait) = (f.job.info, f.job.source, wait(f.alive_at, limit));
+        Ok(Some(CutOff { info, path, wait, left: Left::Job }))
+    }
+
+    /// Complete the raw file from what was stored of it. Afterwards nobody else will.
+    pub async fn finish_cut_off(&self, c: CutOff) -> Result<RecordingInfo, String> {
+        let CutOff { mut info, path, left, .. } = c;
+        let finished = match (self, &left) {
+            (Self::S3(s3), Left::Upload(j)) => {
+                let done = s3.finish_abandoned(j).await;
+                if done.is_ok() {
+                    s3.forget(&j.info.id).await;
+                }
+                done.map(Some)
+            }
+            (Self::S3(s3), Left::Video(j)) => {
+                s3.discard(j).await;
+                Ok(None)
+            }
+            (Self::Local(root), Left::Part(part)) => finish_part(root, part).map(|(_, size)| Some(size)),
+            _ => Ok(None),
+        };
+        let size = match finished {
+            Ok(Some(size)) => size,
+            // It was complete already, or someone was faster.
+            other => match self.size(&path).await? {
+                Some(size) => size,
+                None => return Err(other.err().unwrap_or_else(|| NOTHING.into())),
+            },
+        };
+        if !matches!(left, Left::Video(_)) {
+            info.error = Some(INTERRUPTED.into());
+        }
+        let _ = self.delete(&job_path(&info.id)).await;
+        info.ended_at.get_or_insert_with(now_ms);
+        info.raw_file = Some(RecordingFile { path, size, duration_ms: info.duration_ms });
+        info.status = RecordingStatus::Queued;
+        info.files = vec![];
+        info.progress = None;
+        Ok(info)
     }
 
     /// Finish files that a crashed or killed process left behind. `active` are the recordings
@@ -264,22 +528,23 @@ impl S3 {
 
     async fn recover(&self, active: &HashSet<String>, now: u64) -> Vec<RecordingInfo> {
         let mut out = vec![];
-        let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
-        list.with_prefix(JOURNAL);
-        let found = match self.send(Method::GET, list, vec![], None).await {
-            Ok(r) => ListObjectsV2::parse_response(&String::from_utf8_lossy(&r.body))
-                .map(|l| l.contents)
-                .unwrap_or_default(),
+        let found = match self.list(JOURNAL).await {
+            Ok(found) => found,
             Err(e) => {
                 warn!("can't look for unfinished recordings: {e}");
                 return out;
             }
         };
-        for entry in found {
-            let Ok(body) = self.get(&entry.key).await else { continue };
+        for (key, _) in found {
+            let Ok(body) = self.get(&key).await else { continue };
             let Ok(j) = serde_json::from_slice::<Journal>(&body) else { continue };
             let age = now.saturating_sub(j.alive_at);
             if active.contains(&j.info.id) || age < ABANDONED_MS {
+                continue;
+            }
+            if j.info.status == RecordingStatus::Composing {
+                // The video is made again from the start.
+                self.discard(&j).await;
                 continue;
             }
             let result = match self.finish_abandoned(&j).await {
@@ -289,11 +554,30 @@ impl S3 {
                 }
                 r => r,
             };
-            let _ = self.delete(&tail_path(&j.info.id)).await;
-            let _ = self.delete(&entry.key).await;
+            self.forget(&j.info.id).await;
             out.push(recovered(j.info, &j.path, result));
         }
         out
+    }
+
+    /// Keys and sizes, up to 1,000 of them.
+    async fn list(&self, prefix: &str) -> Result<Vec<(String, u64)>, String> {
+        let mut list = self.bucket.list_objects_v2(Some(&self.credentials));
+        list.with_prefix(prefix.to_owned());
+        let r = self.send(Method::GET, list, vec![], None).await?;
+        let found =
+            ListObjectsV2::parse_response(&String::from_utf8_lossy(&r.body)).map_err(|e| e.to_string())?;
+        Ok(found.contents.into_iter().map(|o| (o.key, o.size.unwrap_or(0))).collect())
+    }
+
+    async fn discard(&self, j: &Journal) {
+        let _ = self.abort(&j.path, &j.upload_id).await;
+        self.forget(&j.info.id).await;
+    }
+
+    async fn forget(&self, id: &str) {
+        let _ = self.delete(&tail_path(id)).await;
+        let _ = self.delete(&journal_path(id)).await;
     }
 
     async fn finish_abandoned(&self, j: &Journal) -> Result<u64, String> {
@@ -325,7 +609,7 @@ impl S3 {
             etags.push(self.upload_part(&j.path, &j.upload_id, etags.len() as u16 + 1, tail).await?);
         }
         if etags.is_empty() {
-            return Err("nothing had been uploaded yet".into());
+            return Err(NOTHING.into());
         }
         self.complete(&j.path, &j.upload_id, &etags).await?;
         Ok(size)
@@ -339,7 +623,7 @@ fn recovered(mut info: RecordingInfo, path: &str, result: Result<u64, String>) -
             info!(id = info.id, path, "recovered an interrupted recording");
             info.status = RecordingStatus::Complete;
             info.files = vec![RecordingFile { path: path.into(), size, duration_ms: info.duration_ms }];
-            info.error = Some("interrupted: up to a minute at the end may be missing".into());
+            info.error = Some(INTERRUPTED.into());
         }
         Err(e) => {
             warn!(id = info.id, path, "could not recover a recording: {e}");
@@ -350,7 +634,8 @@ fn recovered(mut info: RecordingInfo, path: &str, result: Result<u64, String>) -
     info
 }
 
-fn recover_folder(root: &Path, active: &HashSet<String>, quiet: Duration) -> Vec<RecordingInfo> {
+/// Files below `root` that were never finished, with what is known of them.
+fn unfinished(root: &Path) -> Vec<(PathBuf, RecordingInfo)> {
     let mut out = vec![];
     let mut folders = vec![root.to_owned()];
     while let Some(dir) = folders.pop() {
@@ -358,31 +643,54 @@ fn recover_folder(root: &Path, active: &HashSet<String>, quiet: Duration) -> Vec
             let path = entry.path();
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 folders.push(path);
-                continue;
+            } else if path.extension().is_some_and(|e| e == UNFINISHED)
+                // The journal is beside it, with one more extension.
+                && let Ok(json) = fs::read(path.with_added_extension("json"))
+                && let Ok(info) = serde_json::from_slice(&json)
+            {
+                out.push((path, info));
             }
-            if path.extension().is_none_or(|e| e != UNFINISHED) {
-                continue;
-            }
-            // The journal is beside it, with one more extension.
-            let journal = path.with_added_extension("json");
-            let Ok(info) = fs::read(&journal)
-                .map_err(drop)
-                .and_then(|b| serde_json::from_slice::<RecordingInfo>(&b).map_err(drop))
-            else {
-                continue;
-            };
-            let modified = fs::metadata(&path).and_then(|m| m.modified());
-            let recent = modified.is_ok_and(|t| t.elapsed().is_ok_and(|e| e < quiet));
-            if active.contains(&info.id) || recent {
-                continue;
-            }
-            let done = path.with_extension("");
-            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let result = fs::rename(&path, &done).map(|_| size).map_err(|e| e.to_string());
-            let _ = fs::remove_file(&journal);
-            let name = done.strip_prefix(root).unwrap_or(&done).to_string_lossy().replace('\\', "/");
-            out.push(recovered(info, &name, result));
         }
+    }
+    out
+}
+
+/// How long ago something was written to it.
+fn quiet_for(part: &Path) -> Duration {
+    let modified = fs::metadata(part).and_then(|m| m.modified());
+    modified.map_or(Duration::MAX, |t| t.elapsed().unwrap_or_default())
+}
+
+/// The path of an unfinished file once it is finished.
+fn stored_as(root: &Path, part: &Path) -> String {
+    let done = part.with_extension("");
+    done.strip_prefix(root).unwrap_or(&done).to_string_lossy().replace('\\', "/")
+}
+
+/// Its path and size.
+fn finish_part(root: &Path, part: &Path) -> Result<(String, u64), String> {
+    let path = stored_as(root, part);
+    let size = fs::metadata(part).map_err(|e| e.to_string())?.len();
+    keep_local(root, &path)?;
+    Ok((path, size))
+}
+
+fn recover_folder(root: &Path, active: &HashSet<String>, quiet: Duration) -> Vec<RecordingInfo> {
+    let mut out = vec![];
+    for (part, info) in unfinished(root) {
+        if active.contains(&info.id) || quiet_for(&part) < quiet {
+            continue;
+        }
+        let journal = part.with_added_extension("json");
+        if info.status == RecordingStatus::Composing {
+            // The video is made again from the start.
+            let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(&journal);
+            continue;
+        }
+        let result = finish_part(root, &part).map(|(_, size)| size);
+        let _ = fs::remove_file(&journal);
+        out.push(recovered(info, &stored_as(root, &part), result));
     }
     out
 }
@@ -749,7 +1057,7 @@ mod tests {
 
     fn info(id: &str) -> Arc<Mutex<RecordingInfo>> {
         let v = serde_json::json!({
-            "id": id, "room": "r", "mode": "live", "status": "active",
+            "id": id, "room": "r", "mode": "composed", "status": "active",
             "startedAt": 1, "durationMs": 5_000, "files": []
         });
         Arc::new(Mutex::new(serde_json::from_value(v).unwrap()))
@@ -809,12 +1117,140 @@ mod tests {
         assert!(storage.recover(HashSet::new()).await.is_empty());
     }
 
+    async fn check_jobs(storage: Storage) {
+        let job = ComposeJob {
+            info: info("job").lock().clone(),
+            source: "raw/job.mkraw".into(),
+            options: Default::default(),
+            delete_source: true,
+            webhooks: vec![],
+            room: None,
+            attempts: 0,
+        };
+        let none = HashSet::new();
+        storage.save_job(&job, "a", now_ms()).await;
+        assert_eq!(storage.load_job("job").await.unwrap().source, job.source);
+        assert!(storage.adopt_jobs(&none, "b").await.is_empty(), "taken from a living process");
+        // Of two that want it, one gets it.
+        storage.save_job(&job, "a", 0).await;
+        let (b, c) = tokio::join!(storage.adopt_jobs(&none, "b"), storage.adopt_jobs(&none, "c"));
+        assert_eq!(b.len() + c.len(), 1);
+        storage.delete_job("job").await;
+        assert!(storage.load_job("job").await.is_none());
+
+        // Half a video is thrown away, both when someone tries again and when nobody does.
+        for again in [true, false] {
+            let s = storage.clone();
+            blocking(move |rt| {
+                let i = info("half");
+                i.lock().status = RecordingStatus::Composing;
+                let mut w = Writer::create(&s, "half.mp4".into(), reserved_head(), i, rt).unwrap();
+                record(&mut w, 9);
+                w.store_tail();
+                std::thread::sleep(Duration::from_millis(1_000));
+            })
+            .await;
+            assert!(storage.is_unfinished("half", "half.mp4").await);
+            if again {
+                storage.discard("half", "half.mp4").await;
+            } else {
+                let found = match &storage {
+                    Storage::Local(root) => recover_folder(root, &none, Duration::ZERO),
+                    Storage::S3(s3) => s3.recover(&none, now_ms() + ABANDONED_MS + 1).await,
+                };
+                assert!(found.is_empty(), "{found:?}");
+            }
+            assert!(!storage.is_unfinished("half", "half.mp4").await);
+            assert_eq!(storage.size("half.mp4").await, Ok(None));
+        }
+    }
+
+    /// Whoever asks for a recording that was cut off gets what was stored of it.
+    async fn check_cut_off(storage: Storage) {
+        let s = storage.clone();
+        let all = blocking(move |rt| {
+            let mut w = Writer::create(&s, "cut/a.mkraw".into(), vec![], info("cut"), rt).unwrap();
+            let data = noise(PART + 1_000_003, 3);
+            w.write(&data, 5).unwrap();
+            w.store_tail();
+            std::thread::sleep(Duration::from_millis(1_500));
+            data
+        })
+        .await;
+        let job = ComposeJob {
+            info: info("cut").lock().clone(),
+            source: "cut/a.mkraw".into(),
+            options: Default::default(),
+            delete_source: true,
+            webhooks: vec![],
+            room: None,
+            attempts: 0,
+        };
+        storage.save_job(&job, "a", now_ms()).await;
+        assert!(storage.find_cut_off("other").await.unwrap().is_none());
+        for name in ["cut", "cut/a.mkraw"] {
+            let found = storage.find_cut_off(name).await.unwrap().unwrap();
+            assert_eq!((found.info.id.as_str(), found.path.as_str()), ("cut", "cut/a.mkraw"));
+            assert!(!found.wait.is_zero(), "it may still be running");
+        }
+        let found = storage.find_cut_off("cut").await.unwrap().unwrap();
+        let late = storage.find_cut_off("cut").await.unwrap().unwrap();
+        for c in [found, late] {
+            // The second one comes too late, which does no harm.
+            let done = storage.finish_cut_off(c).await.unwrap();
+            assert_eq!(
+                (done.status, done.raw_file.unwrap().size),
+                (RecordingStatus::Queued, all.len() as u64)
+            );
+        }
+        let s = storage.clone();
+        assert!(blocking(move |rt| s.get("cut/a.mkraw", rt)).await.unwrap() == all);
+        // Nobody else will do it again.
+        assert!(storage.find_cut_off("cut").await.unwrap().is_none());
+        assert!(storage.load_job("cut").await.is_none());
+
+        // The recording was complete, but nobody made its video.
+        storage.save_job(&job, "a", 0).await;
+        let found = storage.find_cut_off("cut").await.unwrap().unwrap();
+        assert!(found.wait.is_zero());
+        assert_eq!(storage.finish_cut_off(found).await.unwrap().raw_file.unwrap().size, all.len() as u64);
+
+        // The same, but it died while making the video.
+        let raw = RecordingFile { path: "cut/a.mkraw".into(), size: all.len() as u64, duration_ms: 5 };
+        let s = storage.clone();
+        let half = raw.clone();
+        blocking(move |rt| {
+            let i = info("cut");
+            i.lock().status = RecordingStatus::Composing;
+            i.lock().raw_file = Some(half);
+            let mut w = Writer::create(&s, "cut/half.mp4".into(), reserved_head(), i, rt).unwrap();
+            record(&mut w, 9);
+            w.store_tail();
+            std::thread::sleep(Duration::from_millis(1_000));
+        })
+        .await;
+        if let Storage::S3(_) = &storage {
+            let found = storage.find_cut_off("cut").await.unwrap().unwrap();
+            assert_eq!(storage.finish_cut_off(found).await.unwrap().raw_file.unwrap().size, raw.size);
+            assert!(!storage.is_unfinished("cut", "cut/half.mp4").await);
+        }
+        storage.discard("cut", "cut/half.mp4").await;
+
+        // Nothing at all was stored.
+        storage.save_job(&ComposeJob { source: "cut/none".into(), ..job }, "a", 0).await;
+        let found = storage.find_cut_off("cut").await.unwrap().unwrap();
+        assert_eq!(storage.finish_cut_off(found).await.unwrap_err(), NOTHING);
+        storage.delete_job("cut").await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn local_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/storage");
         let _ = fs::remove_dir_all(&root);
         let storage = Storage::Local(root.clone());
         check_finishing(storage.clone()).await;
+        check_jobs(storage.clone()).await;
+        check_cut_off(storage.clone()).await;
 
         let s = storage.clone();
         let all = blocking(move |rt| {
@@ -844,6 +1280,8 @@ mod tests {
         let create = s3.bucket.create_bucket(&s3.credentials);
         let _ = s3.send(Method::PUT, create, vec![], None).await;
         check_finishing(storage.clone()).await;
+        check_jobs(storage.clone()).await;
+        check_cut_off(storage.clone()).await;
 
         // (fragments before the tail, fragments after it, whether the tail is of use)
         for (n, before, after, tail) in [(1, 2, 0, true), (2, 20, 0, true), (3, 6, 20, false)] {

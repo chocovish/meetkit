@@ -36,10 +36,7 @@ pub struct Member {
 impl Member {
     /// The track to show, if it has a picture right now.
     fn video(&self, what: What) -> Option<&Track> {
-        let source = match what {
-            What::Camera => TrackSource::Camera,
-            What::Screen => TrackSource::ScreenShare,
-        };
+        let source = what.source();
         self.tracks.iter().find(|t| t.source == source && !t.muted)
     }
 }
@@ -182,6 +179,18 @@ impl Scene {
 
     pub fn video_tracks(&self) -> impl Iterator<Item = u32> {
         self.on_stage().flat_map(|m| &m.tracks).filter(|t| t.kind == TrackKind::Video).map(|t| t.key)
+    }
+
+    /// Whether this is the one video that is shown throughout, whatever the layout says.
+    pub fn is_fixed(&self, track: u32) -> bool {
+        let Some((who, what)) = &self.fixed else { return false };
+        let source = what.source();
+        let of = |m: &Member| m.identity == *who;
+        self.members
+            .iter()
+            .filter(|m| of(m))
+            .flat_map(|m| &m.tracks)
+            .any(|t| t.key == track && t.source == source)
     }
 
     /// Whoever talks, as shown by a highlight.

@@ -107,7 +107,7 @@ const complete = (api, id, ms) =>
 const near = (a, b, by) => a.every((x, i) => Math.abs(x - b[i]) <= by);
 
 describe("recording browsers", { concurrency: true }, () => {
-  test("live, source and raw recordings keep sound, picture and colour", async () => {
+  test("composed, source and raw recordings keep sound, picture and colour", async () => {
     const server = await serve(temporaryFolder());
     const { api, dir } = server;
     try {

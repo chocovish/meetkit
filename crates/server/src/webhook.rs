@@ -25,6 +25,9 @@ const RECORDING_RETRIES: [u64; 9] = [1, 2, 4, 8, 15, 30, 60, 120, 300];
 /// How long an address keeps its queue after the last event.
 const IDLE: Duration = Duration::from_secs(300);
 
+/// The second part is dropped once the event has been delivered or given up on.
+type Item = (Arc<WebhookEvent>, Option<mpsc::Sender<()>>);
+
 struct Sender {
     client: reqwest::Client,
     key: String,
@@ -40,13 +43,33 @@ struct Inner {
     sender: Sender,
     /// One queue per address keeps events in order and stops one slow receiver from delaying
     /// the others.
-    queues: Mutex<HashMap<String, mpsc::UnboundedSender<Arc<WebhookEvent>>>>,
+    queues: Mutex<HashMap<String, mpsc::UnboundedSender<Item>>>,
     pending: AtomicUsize,
 }
 
 impl Webhooks {
+    /// Where events go that name no address.
+    pub fn configured(&self) -> &[String] {
+        &self.0.configured
+    }
+
     pub fn send(&self, e: Arc<WebhookEvent>) {
-        let to = e.webhook_url.as_ref().map_or(self.0.configured.as_slice(), std::slice::from_ref);
+        let to = e.webhook_url.as_ref().map_or(self.configured(), std::slice::from_ref);
+        self.queue(&e, to, None);
+    }
+
+    pub fn send_to(&self, e: WebhookEvent, to: &[String]) {
+        self.queue(&Arc::new(e), to, None);
+    }
+
+    /// Send to these addresses, and wait until it has arrived everywhere or is given up on.
+    pub async fn deliver(&self, e: WebhookEvent, to: &[String]) {
+        let (sent, mut done) = mpsc::channel(1);
+        self.queue(&Arc::new(e), to, Some(sent));
+        done.recv().await;
+    }
+
+    fn queue(&self, e: &Arc<WebhookEvent>, to: &[String], sent: Option<mpsc::Sender<()>>) {
         let mut queues = self.0.queues.lock();
         for url in to {
             self.0.pending.fetch_add(1, Relaxed);
@@ -55,7 +78,7 @@ impl Webhooks {
                 tokio::spawn(deliver(self.0.clone(), url.clone(), events));
                 queue
             });
-            let _ = queue.send(e.clone());
+            let _ = queue.send((e.clone(), sent.clone()));
         }
     }
 
@@ -86,7 +109,7 @@ pub fn start(config: &Config) -> Result<Webhooks> {
 }
 
 /// Sends the events for one address, until there have been none for a while.
-async fn deliver(all: Arc<Inner>, url: String, mut events: mpsc::UnboundedReceiver<Arc<WebhookEvent>>) {
+async fn deliver(all: Arc<Inner>, url: String, mut events: mpsc::UnboundedReceiver<Item>) {
     loop {
         let Ok(next) = tokio::time::timeout(IDLE, events.recv()).await else {
             let mut queues = all.queues.lock();
@@ -97,17 +120,21 @@ async fn deliver(all: Arc<Inner>, url: String, mut events: mpsc::UnboundedReceiv
             }
             continue;
         };
-        let Some(e) = next else { return };
+        let Some((e, sent)) = next else { return };
         if all.sender.attempt(&url, &e).await.is_err() {
             if e.event == WebhookKind::RecordingEnded {
                 let (all, url) = (all.clone(), url.clone());
                 tokio::spawn(async move {
                     all.sender.retry(&url, &e, &RECORDING_RETRIES).await;
                     all.pending.fetch_sub(1, Relaxed);
+                    drop(sent);
                 });
                 continue;
             }
-            all.sender.retry(&url, &e, &RETRIES).await;
+            // The next one says more, and nothing should wait for this one.
+            if e.event != WebhookKind::RecordingComposing {
+                all.sender.retry(&url, &e, &RETRIES).await;
+            }
         }
         all.pending.fetch_sub(1, Relaxed);
     }

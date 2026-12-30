@@ -290,7 +290,7 @@ impl Room {
             chat_enabled: self.config.chat_enabled,
             chat_slow_mode: self.config.chat_slow_mode,
             // HLS delivery is not something participants need a recording notice for.
-            recording: self.recordings.iter().any(|r| !r.status.is_finished() && !self.is_hls_only(&r.id)),
+            recording: self.recordings.iter().any(|r| !r.status.is_over() && !self.is_hls_only(&r.id)),
             spotlight: self.spotlight.clone(),
             hls_url: self.hls_url.clone(),
         }
@@ -611,7 +611,7 @@ impl Room {
             chat: self.social.chat_for(&p.identity),
             questions: self.social.questions(moderator),
             polls: self.social.polls(moderator),
-            recordings: self.recordings.iter().filter(|r| !r.status.is_finished()).cloned().collect(),
+            recordings: self.recordings.iter().filter(|r| !r.status.is_over()).cloned().collect(),
             waiting: if moderator { self.waiting_list() } else { vec![] },
         }
     }
@@ -1227,9 +1227,10 @@ impl Room {
             }
             A::StartRecording { options } => {
                 // A participant's browser must not choose where files and events go, or what they overwrite.
-                let RecordingOptions { storage, path, webhook_url, .. } = &options;
-                if by.is_some() && (storage.is_some() || path.is_some() || webhook_url.is_some()) {
-                    return Err("only your backend can set the storage, path and webhookUrl".into());
+                let RecordingOptions { storage, path, raw_path, webhook_url, .. } = &options;
+                let chosen = [storage.is_some(), path.is_some(), raw_path.is_some(), webhook_url.is_some()];
+                if by.is_some() && chosen.contains(&true) {
+                    return Err("only your backend can set the storage, paths and webhookUrl".into());
                 }
                 return self.start_recording(options, false).map(Some);
             }
@@ -1309,8 +1310,14 @@ impl Room {
         state.send(TapEvent::Spotlight(self.spotlight.clone()));
         state.send(TapEvent::Stage(self.stage));
 
-        let tap = Tap { room: self.name.clone(), recording_id: id.clone(), events, control };
         let webhook_url = options.webhook_url.clone();
+        let tap = Tap {
+            room: self.name.clone(),
+            recording_id: id.clone(),
+            webhook_url: webhook_url.clone().or(self.config.webhook_url.clone()),
+            events,
+            control,
+        };
         let info = recorder.start(tap, options)?;
         if let Some(url) = webhook_url {
             self.recording_webhooks.insert(id.clone(), url);
@@ -1340,10 +1347,16 @@ impl Room {
             && let Some(options) = self.config.hls.clone()
         {
             self.hls_started = true;
-            let options = RecordingOptions { hls: true, ..options };
-            let hls_only = !options.file;
-            if let Err(e) = self.start_recording(options, hls_only) {
+            // The stream is composed right now, a file only afterwards.
+            let stream = RecordingOptions { hls: true, file: false, ..options.clone() };
+            if let Err(e) = self.start_recording(stream, true) {
                 warn!(room = self.name, "HLS failed to start: {e}");
+            }
+            let file = RecordingOptions { hls: false, ..options };
+            if file.file
+                && let Err(e) = self.start_recording(file, false)
+            {
+                warn!(room = self.name, "automatic recording failed to start: {e}");
             }
         }
     }
@@ -1352,11 +1365,13 @@ impl Room {
         let was_active = before.is_some_and(|s| s != RecordingStatus::Starting);
         self.broadcast(&ServerMessage::Recording { recording: info.clone() });
         if info.hls_url.is_some() {
-            self.hls_url = if info.status.is_finished() { None } else { info.hls_url.clone() };
+            self.hls_url = if info.status.is_over() { None } else { info.hls_url.clone() };
         }
         self.room_updated();
         if info.status == RecordingStatus::Active && !was_active {
             self.emit(WebhookKind::RecordingStarted, None, None, Some(info));
+        } else if info.status == RecordingStatus::Queued {
+            self.emit(WebhookKind::RecordingQueued, None, None, Some(info));
         } else if info.status.is_finished() {
             self.emit(WebhookKind::RecordingEnded, None, None, Some(info));
         }
@@ -1364,14 +1379,13 @@ impl Room {
 
     fn update_recording(&mut self, info: RecordingInfo) {
         let Some(r) = self.recordings.iter_mut().find(|r| r.id == info.id) else { return };
-        if r.status.is_finished() {
+        if r.status.is_over() {
             return;
         }
         let before = r.status;
         *r = info.clone();
-        let finished = info.status.is_finished();
         self.recording_changed(info.clone(), Some(before));
-        if finished {
+        if info.status.is_over() {
             self.taps.retain(|t| t.id != info.id);
         }
     }

@@ -117,11 +117,15 @@ try {
     const recording = await api.startRecording("bench", { layout: { type: "grid" }, path: "bench.mp4" });
     await wait(4_000);
     show("MeetKit, recording", await measure(["meetkit"]));
+    // The video is made after the call.
+    const [t, before] = [performance.now(), usage("meetkit").cpu];
     await api.stopRecording("bench", recording);
     const r = await until("the file", async () => {
       const r = await api.getRecording(recording);
       return r?.status === "complete" && r;
     });
+    const [took, cpu] = [(performance.now() - t) / 1_000, (usage("meetkit").cpu - before) / 1e6];
+    console.log(`  making ${(r.durationMs / 1e3).toFixed(0)} s of video: ${took.toFixed(1)} s, ${cpu.toFixed(1)} s of CPU time, calls included`);
     console.log("  its file:", `${((r.files[0].size * 8) / r.durationMs / 1e3).toFixed(2)} Mbit/s`);
   }
 } finally {

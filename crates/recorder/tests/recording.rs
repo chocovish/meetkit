@@ -31,9 +31,10 @@ fn recorder(dir: &Path) -> Arc<RecorderService> {
     Arc::new(RecorderService::new(config).unwrap())
 }
 
-async fn recording_server(dir: &Path) -> Server {
+async fn recording_server(dir: &Path) -> (Server, Arc<RecorderService>) {
     let r = recorder(dir);
-    server_with(|c| c.recorder = Some(r)).await
+    let for_node = r.clone();
+    (server_with(|c| c.recorder = Some(for_node)).await, r)
 }
 
 fn flashing() -> Vec<Publish> {
@@ -68,9 +69,20 @@ async fn until(room: &RoomRef, id: &str, ok: impl Fn(&RecordingInfo) -> bool) ->
     panic!("{id} never got there");
 }
 
-async fn finish(room: &RoomRef, id: &str) -> RecordingInfo {
+/// Stop, and make the video.
+async fn finish(room: &RoomRef, service: &RecorderService, id: &str) -> RecordingInfo {
     room.moderate(ModerationAction::StopRecording { recording_id: id.into() }).await.unwrap();
-    until(room, id, |i| i.status == RecordingStatus::Complete).await
+    let queued = until(room, id, |i| i.status == RecordingStatus::Queued).await;
+    assert!(queued.files.is_empty() && queued.raw_file.is_some(), "{queued:?}");
+    compose(service, &queued).await
+}
+
+async fn compose(service: &RecorderService, queued: &RecordingInfo) -> RecordingInfo {
+    let job = service.take_job(queued).expect("something to do");
+    let info = service.compose(&job).await.expect("nobody aborted it");
+    assert_eq!((info.status, &info.error), (RecordingStatus::Complete, &None));
+    assert_eq!((&info.id, info.ended_at), (&queued.id, queued.ended_at));
+    info
 }
 
 fn run(program: &str, args: &[&str]) -> Vec<u8> {
@@ -183,7 +195,7 @@ async fn trio(server: &Server, room: &str) -> [Bot; 3] {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_layout_shows_the_right_people() {
     let dir = folder("layouts");
-    let server = recording_server(&dir).await;
+    let (server, service) = recording_server(&dir).await;
     let _people = trio(&server, "r").await;
     let slides = server.join("r", "zoe", vec![screen(Colour::YELLOW)]).await;
     let room = server.node.room("r").unwrap();
@@ -214,7 +226,7 @@ async fn every_layout_shows_the_right_people() {
     pause(1_500).await;
     let mut done = vec![];
     for (id, layout, points) in running {
-        done.push((finish(&room, &id).await, layout, points));
+        done.push((finish(&room, &service, &id).await, layout, points));
     }
     slides.stop();
     let mut running = vec![];
@@ -228,7 +240,7 @@ async fn every_layout_shows_the_right_people() {
     }
     pause(1_500).await;
     for (id, layout, points) in running {
-        done.push((finish(&room, &id).await, layout, points));
+        done.push((finish(&room, &service, &id).await, layout, points));
     }
     for (info, layout, points) in done {
         println!("{layout:?}");
@@ -244,7 +256,7 @@ async fn every_layout_shows_the_right_people() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_file_is_an_ordinary_mp4_with_sound_and_picture_together() {
     let dir = folder("sync");
-    let server = recording_server(&dir).await;
+    let (server, service) = recording_server(&dir).await;
     let _a = server.join_role("r", "ann", Role::Host, flashing()).await;
     let b = server.join("r", "bob", vec![]).await;
     hears(&b, "ann").await;
@@ -252,7 +264,7 @@ async fn the_file_is_an_ordinary_mp4_with_sound_and_picture_together() {
     let options = RecordingOptions { path: Some("org/video/original.mp4".into()), ..small(Layout::Grid) };
     let id = start(&room, options).await;
     pause(8_000).await;
-    let info = finish(&room, &id).await;
+    let info = finish(&room, &service, &id).await;
 
     let path = dir.join("org/video/original.mp4");
     assert_eq!(info.files[0].path, "org/video/original.mp4");
@@ -275,7 +287,7 @@ async fn the_file_is_an_ordinary_mp4_with_sound_and_picture_together() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_recording_follows_whoever_talks() {
     let dir = folder("speaker");
-    let server = recording_server(&dir).await;
+    let (server, service) = recording_server(&dir).await;
     let a = server.join_role("r", "ann", Role::Host, vec![camera(Colour::RED), mic()]).await;
     let b = server.join("r", "bob", vec![camera(Colour::GREEN), mic()]).await;
     hears(&a, "bob").await;
@@ -293,7 +305,7 @@ async fn the_recording_follows_whoever_talks() {
     mute(&a, &mic_a, true);
     mute(&b, &mic_b, false);
     pause(4_000).await;
-    let film = Film::open(&dir.join(&finish(&room, &id).await.files[0].path));
+    let film = Film::open(&dir.join(&finish(&room, &service, &id).await.files[0].path));
     let who = |n| {
         let c = film.at(n, 0.5, 0.5);
         match (is_colour(c, Colour::RED), is_colour(c, Colour::GREEN)) {
@@ -314,7 +326,7 @@ async fn the_recording_follows_whoever_talks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pausing_layout_changes_and_people_coming_and_going() {
     let dir = folder("changes");
-    let server = recording_server(&dir).await;
+    let (server, service) = recording_server(&dir).await;
     let people = trio(&server, "r").await;
     let room = server.node.room("r").unwrap();
     let id = start(&room, small(Layout::Pinned { identity: "ann".into() })).await;
@@ -334,7 +346,7 @@ async fn pausing_layout_changes_and_people_coming_and_going() {
     pause(1_500).await;
     people[1].stop();
     pause(5_000).await;
-    let info = finish(&room, &id).await;
+    let info = finish(&room, &service, &id).await;
     let path = dir.join(&info.files[0].path);
     let film = Film::open(&path);
     println!("{} pictures", film.len());
@@ -356,7 +368,7 @@ async fn pausing_layout_changes_and_people_coming_and_going() {
 #[tokio::test(flavor = "multi_thread")]
 async fn names_avatars_logo_and_an_ending_room() {
     let dir = folder("names");
-    let mut server = recording_server(&dir).await;
+    let (mut server, service) = recording_server(&dir).await;
     let _a = server.join_role("r", "ann", Role::Host, vec![camera(Colour::BLUE)]).await;
     let _b = server.join("r", "प्रिया", vec![mic()]).await;
     let room = server.node.room("r").unwrap();
@@ -365,6 +377,8 @@ async fn names_avatars_logo_and_an_ending_room() {
     let red = image::RgbImage::from_pixel(80, 40, image::Rgb([255, 0, 0]));
     red.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
     use base64::Engine;
+    let bad = RecordingOptions { logo: Some("missing.png".into()), ..small(Layout::Grid) };
+    assert!(room.moderate(ModerationAction::StartRecording { options: bad }).await.is_err());
     let logo = Some(base64::engine::general_purpose::STANDARD.encode(png));
     let options = RecordingOptions { show_names: true, logo, ..small(Layout::Grid) };
     let id = start(&room, options).await;
@@ -373,11 +387,12 @@ async fn names_avatars_logo_and_an_ending_room() {
     let ended = loop {
         let event = tokio::time::timeout(Duration::from_secs(10), server.webhooks.recv()).await;
         let e = event.expect("a webhook in time").unwrap();
-        if e.event == WebhookKind::RecordingEnded {
+        if e.event == WebhookKind::RecordingQueued {
             break e.recording.unwrap();
         }
     };
-    assert_eq!((&ended.id, ended.status), (&id, RecordingStatus::Complete));
+    assert_eq!((&ended.id, ended.status), (&id, RecordingStatus::Queued));
+    let ended = compose(&service, &ended).await;
     let path = dir.join(&ended.files[0].path);
     let film = Film::open(&path);
     film.expect(film.middle(), &[(0.25, 0.5, Colour::BLUE)]);
@@ -393,7 +408,7 @@ async fn names_avatars_logo_and_an_ending_room() {
 #[tokio::test(flavor = "multi_thread")]
 async fn sound_only() {
     let dir = folder("sound");
-    let server = recording_server(&dir).await;
+    let (server, service) = recording_server(&dir).await;
     let a = server.join_role("r", "ann", Role::Host, vec![mic()]).await;
     let b = server.join("r", "bob", vec![mic(), camera(Colour::RED)]).await;
     hears(&a, "bob").await;
@@ -402,7 +417,7 @@ async fn sound_only() {
     let options = RecordingOptions { audio_only: true, ..small(Layout::Grid) };
     let id = start(&room, options).await;
     pause(3_000).await;
-    let info = finish(&room, &id).await;
+    let info = finish(&room, &service, &id).await;
     assert!(info.files[0].path.ends_with(".m4a"));
     let p = probe(&dir.join(&info.files[0].path));
     assert_eq!(p["streams"].as_array().unwrap().len(), 1);
@@ -413,7 +428,7 @@ async fn sound_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn source_mode_copies_the_original_video() {
     let dir = folder("source");
-    let server = recording_server(&dir).await;
+    let (server, service) = recording_server(&dir).await;
     let a = server.join_role("r", "ann", Role::Host, flashing()).await;
     let b = server.join("r", "bob", vec![camera(Colour::RED)]).await;
     hears(&b, "ann").await;
@@ -433,7 +448,7 @@ async fn source_mode_copies_the_original_video() {
     pause(2_000).await;
     a.send(ClientMessage::SetMuted { sid, muted: false });
     pause(3_000).await;
-    let path = dir.join(&finish(&room, &id).await.files[0].path);
+    let path = dir.join(&finish(&room, &service, &id).await.files[0].path);
 
     // Exactly what the browser sent, bit by bit.
     let f = path.to_str().unwrap();
@@ -499,33 +514,36 @@ async fn a_raw_recording_can_be_rendered_in_any_way() {
     pause(2_000).await;
     room.moderate(hold(false)).await.unwrap();
     pause(3_500).await;
-    let info = finish(&room, &id).await;
+    room.moderate(ModerationAction::StopRecording { recording_id: id.clone() }).await.unwrap();
+    let info = until(&room, &id, |i| i.status == RecordingStatus::Complete).await;
+    assert!(service.take_job(&info).is_none());
     assert_eq!(info.files[0].size, std::fs::metadata(dir.join("talk.mkraw")).unwrap().len());
     assert!((6_900..7_600).contains(&info.duration_ms), "{}", info.duration_ms);
 
     let render = |name: &str, options: RecordingOptions| {
-        let (tx, rx) = tokio::sync::oneshot::channel();
         let options = RecordingOptions { path: Some(format!("{name}.mp4")), ..options };
-        service.render(name.into(), "r".into(), "talk.mkraw", options, |i| drop(tx.send(i))).unwrap();
-        assert!(service.rendering(name).is_some());
-        async move { rx.await.unwrap() }
+        let job = service.job(name.into(), "r".into(), "talk.mkraw", options).unwrap();
+        let service = service.clone();
+        async move { service.compose(&job).await.unwrap() }
     };
     let began = std::time::Instant::now();
-    let grid = render("grid", small(Layout::Grid));
-    let bob = render("bob", small(Layout::Pinned { identity: "bob".into() }));
     let solo = RecordingOptions {
         mode: RecordingMode::Source,
         identity: Some("ann".into()),
         solo_audio: true,
         ..small(Layout::Grid)
     };
-    let ann = render("ann", solo);
-    for done in [grid.await, bob.await, ann.await] {
+    let (grid, bob, ann) = tokio::join!(
+        render("grid", small(Layout::Grid)),
+        render("bob", small(Layout::Pinned { identity: "bob".into() })),
+        render("ann", solo),
+    );
+    for done in [grid, bob, ann] {
         assert_eq!((done.status, done.error), (RecordingStatus::Complete, None));
         assert!((6_500..7_700).contains(&done.duration_ms), "{}", done.duration_ms);
     }
     println!("rendered 3 x 7 s in {:?}", began.elapsed());
-    assert!(service.rendering("grid").is_none());
+    assert!(service.composing("grid").is_none());
     let film = Film::open(&dir.join("grid.mp4"));
     film.expect(film.len() - 1, &[(0.75, 0.5, Colour::RED)]);
     check_sync(&dir.join("grid.mp4"), &film, 0.25, 5);
@@ -536,8 +554,72 @@ async fn a_raw_recording_can_be_rendered_in_any_way() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_outlives_its_process_and_cleans_up_after_itself() {
+    let dir = folder("jobs");
+    let (server, service) = recording_server(&dir).await;
+    let _a = server.join_role("r", "ann", Role::Host, vec![camera(Colour::RED)]).await;
+    let room = server.node.room("r").unwrap();
+    let options = RecordingOptions { raw_path: Some("raw/{id}.mkraw".into()), ..small(Layout::Grid) };
+    let id = start(&room, options).await;
+    let file = dir.join(format!(".meetkit/jobs/{id}.json"));
+    pause(4_000).await;
+    assert!(file.exists());
+    room.moderate(ModerationAction::StopRecording { recording_id: id.clone() }).await.unwrap();
+    let queued = until(&room, &id, |i| i.status == RecordingStatus::Queued).await;
+    let job = service.take_job(&queued).unwrap();
+    assert!(service.save_job(&job).await);
+    let raw = dir.join(format!("raw/{id}.mkraw"));
+    assert!(raw.exists());
+
+    // Stopped in the middle, it leaves nothing but the raw recording.
+    let theirs = service.clone();
+    let half = tokio::spawn({
+        let job = job.clone();
+        async move { theirs.compose(&job).await }
+    });
+    while service.composing(&id).is_none() {
+        tokio::task::yield_now().await;
+    }
+    service.abort(&id);
+    assert!(half.await.unwrap().is_none());
+    let video = dir.join(job.options.path.as_ref().unwrap());
+    assert!(!video.exists() && raw.exists());
+    assert_eq!(std::fs::read_dir(video.parent().unwrap()).unwrap().count(), 0);
+
+    // While its process lives, a job is left alone.
+    let next = recorder(&dir);
+    assert!(next.recover().await.jobs.is_empty());
+    service.release_jobs().await;
+    let mut found = next.recover().await;
+    assert!(found.ended.is_empty());
+    let job = found.jobs.pop().expect("the job");
+    assert_eq!((&job.info.id, job.info.status), (&id, RecordingStatus::Queued));
+    assert!(next.recover().await.jobs.is_empty());
+
+    let info = next.compose(&job).await.unwrap();
+    assert_eq!((info.status, info.raw_file), (RecordingStatus::Complete, None));
+    next.delete_source(&job).await;
+    next.forget_job(&id).await;
+    assert!(video.exists() && !raw.exists() && !file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_that_cannot_be_made_leaves_the_raw_recording() {
+    let dir = folder("broken");
+    let service = recorder(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("talk.mkraw"), b"not a recording").unwrap();
+    let mut job = service.job("x".into(), "r".into(), "talk.mkraw", small(Layout::Grid)).unwrap();
+    job.delete_source = true;
+    let info = service.compose(&job).await.unwrap();
+    assert_eq!(info.status, RecordingStatus::Failed);
+    assert!(info.error.is_some() && info.files.is_empty());
+    assert!(dir.join("talk.mkraw").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn viewers_can_watch_the_stream_instead_of_connecting() {
-    let server = recording_server(&folder("delivery")).await;
+    let (server, _service) = recording_server(&folder("delivery")).await;
     let hls = RecordingOptions { file: false, ..small(Layout::Grid) };
     let config = RoomConfig {
         kind: RoomKind::Webinar,

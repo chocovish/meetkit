@@ -173,7 +173,11 @@ impl Node {
             auto.options.validate().map_err(NodeError::Rejected)?;
         }
         if let Some(hls) = &config.hls {
-            RecordingOptions { hls: true, ..hls.clone() }.validate().map_err(NodeError::Rejected)?;
+            let stream = RecordingOptions { hls: true, file: false, ..hls.clone() };
+            stream.validate().map_err(NodeError::Rejected)?;
+            if hls.file {
+                RecordingOptions { hls: false, ..hls.clone() }.validate().map_err(NodeError::Rejected)?;
+            }
         }
         if config.hls_after > 0 && config.hls.is_none() {
             return Err(NodeError::Rejected("hlsAfter needs hls".into()));

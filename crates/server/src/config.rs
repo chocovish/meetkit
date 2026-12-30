@@ -9,6 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
 use meetkit_core::{IceServers, NetConfig};
+pub use meetkit_protocol::ServerRole as Role;
 use meetkit_protocol::{IceServer, StorageTarget};
 use meetkit_recorder::RecorderConfig;
 
@@ -34,6 +35,7 @@ impl Keys {
 
 #[derive(Clone)]
 pub struct Config {
+    pub role: Role,
     pub bind: SocketAddr,
     pub keys: Keys,
     pub net: NetConfig,
@@ -49,6 +51,10 @@ pub struct Config {
     pub metrics_token: Option<String>,
     /// `None` turns recording and HLS off.
     pub recorder: Option<RecorderConfig>,
+    /// How many videos to make at a time.
+    pub compose_limit: usize,
+    /// Where servers share the queue of videos to make.
+    pub redis_url: Option<String>,
 }
 
 fn list(v: Option<String>) -> Vec<String> {
@@ -80,6 +86,13 @@ impl Config {
             keys.push(("devkey".into(), "secret".into()));
         }
 
+        let role = match get("MEETKIT_ROLE").as_deref() {
+            None | Some("all") => Role::All,
+            Some("rtc") => Role::Rtc,
+            Some("recorder") => Role::Recorder,
+            Some(other) => bail!("MEETKIT_ROLE is all, rtc or recorder, not {other:?}"),
+        };
+
         let ip: IpAddr = match get("MEETKIT_BIND_IP") {
             Some(v) => v.parse().context("MEETKIT_BIND_IP")?,
             None => Ipv4Addr::UNSPECIFIED.into(),
@@ -94,9 +107,11 @@ impl Config {
         // Railway tells us which port its proxy forwards to.
         let railway_tcp = get("RAILWAY_TCP_APPLICATION_PORT").and_then(|p| p.parse().ok());
         let on_railway = get("RAILWAY_ENVIRONMENT_NAME").is_some() || railway_tcp.is_some();
+        let on_railway = on_railway && role != Role::Recorder;
         let http = port("PORT", 7880)?.context("PORT can't be off")?;
-        let tcp = port("MEETKIT_TCP_PORT", railway_tcp.unwrap_or(7881))?;
-        let udp = port("MEETKIT_UDP_PORT", 7882)?;
+        let media = |port| if role == Role::Recorder { None } else { port };
+        let tcp = media(port("MEETKIT_TCP_PORT", railway_tcp.unwrap_or(7881))?);
+        let udp = media(port("MEETKIT_UDP_PORT", 7882)?);
 
         let public_ip = get("MEETKIT_PUBLIC_IP");
         let with_public_ip = |port: Option<u16>| match (&public_ip, port) {
@@ -108,12 +123,16 @@ impl Config {
         if udp_advertise_hosts.is_empty() {
             udp_advertise_hosts = with_public_ip(udp);
         }
+        if role == Role::Recorder {
+            udp_advertise_hosts.clear();
+        }
         let railway_proxy = match (get("RAILWAY_TCP_PROXY_DOMAIN"), get("RAILWAY_TCP_PROXY_PORT")) {
             (Some(domain), Some(port)) => Some(format!("{domain}:{port}")),
             _ => None,
         };
         let tcp_advertise_host =
             get("MEETKIT_TCP_ADVERTISE").or(railway_proxy).or_else(|| with_public_ip(tcp).pop());
+        let tcp_advertise_host = tcp_advertise_host.filter(|_| role != Role::Recorder);
         if on_railway && tcp_advertise_host.is_none() {
             tracing::warn!("no TCP proxy found: add one to this service or browsers can't connect");
         }
@@ -138,10 +157,35 @@ impl Config {
 
         let recorder = match get("MEETKIT_RECORDING") {
             Some(v) if is_off(&v) => None,
-            _ => Some(recorder(&get)?),
+            _ => Some(RecorderConfig { composed_elsewhere: role == Role::Rtc, ..recorder(&get)? }),
         };
+        if get("MEETKIT_MAX_RECORDINGS").is_some() {
+            bail!(
+                "MEETKIT_MAX_RECORDINGS is gone, because recording takes next to no CPU now. Set \
+                 MEETKIT_COMPOSE_LIMIT to how many videos to make at a time after the calls"
+            );
+        }
+        let compose_limit =
+            get("MEETKIT_COMPOSE_LIMIT").map_or(Ok(1), |v| v.parse()).context("MEETKIT_COMPOSE_LIMIT")?;
+        if !(1..=1_000).contains(&compose_limit) {
+            bail!(
+                "MEETKIT_COMPOSE_LIMIT must be from 1 to 1000. To make no videos here, set MEETKIT_ROLE=rtc"
+            );
+        }
+        let redis_url = get("MEETKIT_REDIS_URL");
+        match (role, &recorder) {
+            (Role::Recorder, None) => {
+                bail!("MEETKIT_ROLE=recorder makes no sense with MEETKIT_RECORDING=off")
+            }
+            (Role::Recorder | Role::Rtc, Some(_)) if redis_url.is_none() => bail!(
+                "MEETKIT_ROLE={} needs MEETKIT_REDIS_URL, where servers share the videos to make",
+                if role == Role::Rtc { "rtc" } else { "recorder" }
+            ),
+            _ => {}
+        }
 
         Ok(Self {
+            role,
             bind: SocketAddr::new(ip, http),
             keys: Keys(keys),
             net: NetConfig {
@@ -161,6 +205,8 @@ impl Config {
             webhook_urls: list(get("MEETKIT_WEBHOOK_URLS")),
             metrics_token: get("MEETKIT_METRICS_TOKEN"),
             recorder,
+            compose_limit,
+            redis_url,
         })
     }
 
@@ -202,9 +248,9 @@ fn recorder(get: &impl Fn(&str) -> Option<String>) -> Result<RecorderConfig> {
         local_root: get("MEETKIT_RECORDING_DIR").unwrap_or_else(|| "recordings".into()).into(),
         asset_dir: get("MEETKIT_ASSET_DIR").map(Into::into),
         font_dir: get("MEETKIT_FONT_DIR").map(Into::into),
-        max_recordings: number("MEETKIT_MAX_RECORDINGS", 0)?,
         encoder_threads: number("MEETKIT_ENCODER_THREADS", 1)?.clamp(1, 16) as u16,
         hls_base: get("MEETKIT_HLS_URL").unwrap_or_else(|| "/hls".into()).trim_end_matches('/').into(),
+        composed_elsewhere: false,
     })
 }
 
@@ -309,6 +355,25 @@ mod tests {
         ];
         let c = read(&vars, true).unwrap().recorder.unwrap();
         assert!(matches!(c.storage, StorageTarget::S3 { path_style: true, .. }));
+    }
+
+    #[test]
+    fn roles() {
+        let redis = ("MEETKIT_REDIS_URL", "redis://localhost");
+        let c = read(&[], true).unwrap();
+        assert_eq!((c.role, c.compose_limit), (Role::All, 1));
+        for role in ["rtc", "recorder"] {
+            let e = read(&[("MEETKIT_ROLE", role)], true).err().unwrap().to_string();
+            assert!(e.contains("MEETKIT_REDIS_URL"), "{e}");
+        }
+        assert!(read(&[("MEETKIT_ROLE", "rtc"), redis], true).unwrap().recorder.unwrap().composed_elsewhere);
+        assert!(read(&[("MEETKIT_ROLE", "rtc"), ("MEETKIT_RECORDING", "off")], true).is_ok());
+        let c = read(&[("MEETKIT_ROLE", "recorder"), ("MEETKIT_PUBLIC_IP", "1.2.3.4"), redis], true).unwrap();
+        assert!(c.net.udp_bind.is_none() && c.net.tcp_bind.is_none() && c.tcp_advertise_host.is_none());
+        assert!(read(&[("MEETKIT_ROLE", "both")], true).is_err());
+        assert!(read(&[("MEETKIT_COMPOSE_LIMIT", "0")], true).is_err());
+        let e = read(&[("MEETKIT_MAX_RECORDINGS", "4")], true).err().unwrap().to_string();
+        assert!(e.contains("MEETKIT_COMPOSE_LIMIT"), "{e}");
     }
 
     #[test]

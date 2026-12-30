@@ -13,11 +13,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use meetkit_core::{NodeError, Recorder};
 use meetkit_protocol::*;
+use meetkit_recorder::RenderError;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::Digest;
 
-use crate::{App, recordings, signal};
+use crate::{App, Role, recordings, signal};
 
 type Shared = State<Arc<App>>;
 type Body<T> = Result<Json<T>, JsonRejection>;
@@ -25,9 +26,17 @@ type Body<T> = Result<Json<T>, JsonRejection>;
 const MAX_MESSAGE: usize = 256 * 1024;
 
 pub fn router(app: Arc<App>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
+        .route("/v1/status", get(status));
+    // A server that only makes videos has nothing else to say.
+    let router = if app.config.role == Role::Recorder { router } else { router.merge(calls()) };
+    router.layer(map_response(no_store)).with_state(app)
+}
+
+fn calls() -> Router<Arc<App>> {
+    Router::new()
         .route("/rtc", get(rtc))
         .route("/v1/rooms", post(create_room).get(list_rooms))
         .route("/v1/rooms/{room}", get(get_room).delete(end_room))
@@ -40,8 +49,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/recordings/{id}/stop", post(stop_recording))
         .route("/v1/render", post(render))
         .route("/hls/{id}/{file}", get(hls))
-        .layer(map_response(no_store))
-        .with_state(app)
 }
 
 /// Answers depend on who asks and when, so a CDN in front of us must not keep them. Only the HLS
@@ -133,7 +140,7 @@ async fn metrics(State(app): Shared, parts: Parts) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let s = app.node.stats();
-    let rows = [
+    let mut rows = vec![
         ("rooms", "gauge", s.rooms as u64),
         ("participants", "gauge", s.participants as u64),
         ("published_tracks", "gauge", s.published_tracks as u64),
@@ -141,11 +148,20 @@ async fn metrics(State(app): Shared, parts: Parts) -> Response {
         ("sent_bytes_total", "counter", s.bytes_out),
         ("dropped_packets_total", "counter", s.dropped_packets),
     ];
+    if let Some(c) = &app.composer {
+        rows.push(("jobs_running", "gauge", c.running() as u64));
+        rows.extend(c.waiting().await.map(|n| ("jobs_waiting", "gauge", n)));
+    }
     let mut out = String::new();
     for (name, kind, value) in rows {
         out += &format!("# TYPE meetkit_{name} {kind}\nmeetkit_{name} {value}\n");
     }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], out).into_response()
+}
+
+async fn status(State(app): Shared, auth: Auth) -> Result<Json<ServerStatus>, Error> {
+    auth.check(auth.0.room_list, None)?;
+    Ok(Json(recordings::status(&app).await))
 }
 
 async fn rtc(State(app): Shared, ws: WebSocketUpgrade) -> Response {
@@ -248,14 +264,7 @@ async fn list_recordings(
     Path(room): Path<String>,
 ) -> Result<Json<Vec<RecordingInfo>>, Error> {
     auth.check(auth.0.room_record || auth.0.room_list, Some(&room))?;
-    let mut all = app.finished.of_room(&room);
-    if let Ok(r) = app.node.room(&room) {
-        // The room may be gone by the time it is asked.
-        let current = r.recordings().await.unwrap_or_default();
-        all.retain(|f| current.iter().all(|c| c.id != f.id));
-        all.extend(current);
-    }
-    Ok(Json(all))
+    Ok(Json(recordings::of_room(&app, &room).await))
 }
 
 async fn get_recording(
@@ -285,7 +294,8 @@ fn no_recorder() -> Error {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Render {
-    /// Path of a raw recording, in the storage named by the options or the server's own.
+    /// Path of a raw recording in the storage named by the options or the server's own, or the id
+    /// of a recording. It may have been cut off by a crash.
     source: String,
     /// Reported with the result.
     #[serde(default)]
@@ -299,11 +309,17 @@ async fn render(State(app): Shared, auth: Auth, body: Body<Render>) -> Result<Js
     // It can read and write anywhere in the storage, so a token for one room isn't enough.
     auth.check(auth.0.room_record, None)?;
     let recorder = app.recorder.as_ref().ok_or_else(no_recorder)?;
-    let (report, webhook_url) = (app.clone(), r.options.webhook_url.clone());
-    let done = move |info| recordings::report(&report, info, webhook_url);
-    let info = recorder
-        .render(meetkit_core::new_id("RE"), r.room, &r.source, r.options, done)
-        .map_err(|e| Error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let composer = app.composer.as_ref().ok_or_else(no_recorder)?;
+    let source = recordings::source(&app, &r.source).await.map_err(|e| Error(StatusCode::CONFLICT, e))?;
+    let made = recorder.render(meetkit_core::new_id("RE"), r.room, &source, r.options).await;
+    let job = made.map_err(|e| match e {
+        RenderError::Invalid(e) => Error(StatusCode::UNPROCESSABLE_ENTITY, e),
+        RenderError::Missing(e) => Error(StatusCode::NOT_FOUND, e),
+        RenderError::Busy(e) => Error(StatusCode::CONFLICT, e),
+        RenderError::Storage(e) => Error(StatusCode::BAD_GATEWAY, e),
+    })?;
+    let info = job.info.clone();
+    composer.add(job);
     Ok(Json(info))
 }
 

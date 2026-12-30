@@ -92,13 +92,14 @@ pub enum Fit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum RecordingMode {
-    /// Composed while the meeting runs. The MP4 is ready seconds after it ends.
+    /// Stored as it was sent, and composed into an MP4 once the recording has ended.
     #[default]
-    Live,
+    #[serde(alias = "live")]
+    Composed,
     /// Copies one participant's own H.264 into an MP4 without re-encoding it. While their camera
-    /// is off, or if their browser only sends VP8, it is composed like `live`.
+    /// is off, or if their browser only sends VP8, it is composed like `composed`.
     Source,
-    /// Stores everything as it was sent, with next to no CPU. Render any layout from it later.
+    /// Only stores everything as it was sent. Render any layout from it later.
     Raw,
 }
 
@@ -138,6 +139,13 @@ pub struct RecordingOptions {
     /// `{time}`, `{id}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Where what was sent is stored until the MP4 is made from it. Defaults to
+    /// `raw/{room}/{time}-{id}.mkraw`. In `raw` mode this is what `path` is for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_path: Option<String>,
+    /// Don't delete that file once the MP4 is stored, so that other layouts can be made from it.
+    #[ts(as = "Option<bool>")]
+    pub keep_raw: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageTarget>,
     /// Where to send this recording's events. Without it they go where the room's go.
@@ -186,10 +194,11 @@ pub struct RecordingOptions {
     /// Track to record in `source` mode. Defaults to the camera.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<TrackSource>,
-    /// Also publish HLS from the same encode.
+    /// Publish a live HLS stream, composed while the meeting runs. Needs `file: false`: to have a
+    /// file too, start a second recording.
     #[ts(as = "Option<bool>")]
     pub hls: bool,
-    /// Write an MP4. Turn off for HLS only.
+    /// Make a file. Turn off for HLS.
     #[ts(as = "Option<bool>")]
     pub file: bool,
 }
@@ -197,9 +206,11 @@ pub struct RecordingOptions {
 impl Default for RecordingOptions {
     fn default() -> Self {
         Self {
-            mode: RecordingMode::Live,
+            mode: RecordingMode::Composed,
             layout: Layout::Grid,
             path: None,
+            raw_path: None,
+            keep_raw: false,
             storage: None,
             webhook_url: None,
             width: 1920,
@@ -250,11 +261,14 @@ impl RecordingOptions {
         if self.solo_audio && self.identity.is_none() {
             return Err("soloAudio needs an identity".into());
         }
-        if self.mode != RecordingMode::Live && !self.file {
-            return Err("this mode always makes a file".into());
+        if self.mode != RecordingMode::Composed && self.hls {
+            return Err("hls can't be combined with a mode".into());
         }
-        if self.mode != RecordingMode::Live && self.hls {
-            return Err("hls needs live mode".into());
+        if self.hls && self.file {
+            return Err("hls needs file: false. Start a second recording for the file".into());
+        }
+        if self.mode == RecordingMode::Raw && self.raw_path.is_some() {
+            return Err("in raw mode, path says where the file goes".into());
         }
         if self.audio_only && self.hls {
             return Err("hls needs video".into());
@@ -262,7 +276,7 @@ impl RecordingOptions {
         if parse_color(&self.background).is_none() {
             return Err("background must look like #rrggbb".into());
         }
-        if let Some(path) = &self.path {
+        for path in [&self.path, &self.raw_path].into_iter().flatten() {
             validate_path(path)?;
         }
         if let Some(url) = &self.webhook_url {
@@ -331,8 +345,12 @@ pub enum RecordingStatus {
     Starting,
     Active,
     Paused,
-    /// Finishing the file and upload.
+    /// Finishing the upload.
     Ending,
+    /// Everything is stored. The MP4 has yet to be made from it.
+    Queued,
+    /// The MP4 is being made.
+    Composing,
     Complete,
     Failed,
 }
@@ -340,6 +358,10 @@ pub enum RecordingStatus {
 impl RecordingStatus {
     pub fn is_finished(self) -> bool {
         matches!(self, Self::Complete | Self::Failed)
+    }
+    /// Nothing is being recorded any more, though the file may not be ready.
+    pub fn is_over(self) -> bool {
+        self.is_finished() || matches!(self, Self::Queued | Self::Composing)
     }
 }
 
@@ -360,6 +382,12 @@ pub struct RecordingInfo {
     #[ts(type = "number")]
     pub duration_ms: u64,
     pub files: Vec<RecordingFile>,
+    /// While `composing`: how much of the work is done, from 0 to 99 percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u32>,
+    /// What the MP4 is made from, as long as it exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_file: Option<RecordingFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hls_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,5 +452,15 @@ mod tests {
         check(|o| o.file = false);
         check(|o| o.mode = RecordingMode::Source);
         check(|o| o.layout = Layout::Custom { tiles: vec![] });
+        check(|o| o.hls = true);
+        check(|o| o.raw_path = Some("../x".into()));
+        check(|o| (o.mode, o.raw_path) = (RecordingMode::Raw, Some("x".into())));
+    }
+
+    #[test]
+    fn the_old_name_of_the_usual_mode_still_works() {
+        let o: RecordingOptions = serde_json::from_str(r#"{"mode":"live"}"#).unwrap();
+        assert_eq!(o.mode, RecordingMode::Composed);
+        assert_eq!(serde_json::to_value(o).unwrap()["mode"], "composed");
     }
 }

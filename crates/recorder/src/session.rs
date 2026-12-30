@@ -27,16 +27,16 @@ use crate::scene::{Scene, Shot};
 use crate::text::Fonts;
 use crate::video::VideoTrack;
 
-const DELAY: Duration = Duration::from_millis(400);
+pub(crate) const DELAY: Duration = Duration::from_millis(400);
 /// At the start and after a pause, wait this long for cameras before showing avatars.
 const WARM_UP: Duration = Duration::from_millis(1_500);
-const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
+pub(crate) const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 /// A still picture is repeated this often, because some players stall on longer gaps.
 const REPEAT_SECS: u64 = 1;
 /// How often copied video gets a keyframe. Players can only jump to those.
-const COPIED_KEYFRAMES: Duration = Duration::from_secs(10);
+pub(crate) const COPIED_KEYFRAMES: Duration = Duration::from_secs(10);
 /// Asks for the best that is published.
-const BEST: (u32, u32) = (3_840, 2_160);
+pub(crate) const BEST: (u32, u32) = (3_840, 2_160);
 const REPORT: Duration = Duration::from_secs(10);
 
 const TILE_COLOR: [u8; 3] = [0x20, 0x26, 0x2d];
@@ -47,12 +47,14 @@ pub enum Command {
     Stop,
     Pause(bool),
     Layout(Layout),
+    /// Throw the file away.
+    Abort,
 }
 
 #[derive(Clone)]
 pub struct Shared {
     pub info: Arc<Mutex<RecordingInfo>>,
-    /// `None` when rendering a raw recording.
+    /// `None` when composing from a raw recording.
     pub control: Option<RoomControl>,
 }
 
@@ -69,9 +71,28 @@ impl Shared {
         }
     }
 
-    pub fn finish(&self, result: Result<Vec<RecordingFile>, String>) {
+    /// The status of a job isn't that of the recording it is made from.
+    fn follow(&self, status: RecordingStatus) {
+        if self.control.is_some() {
+            self.update(|i| i.status = status);
+        }
+    }
+
+    /// Everything is stored, and the video is made from it later.
+    pub fn queue(&self, raw: RecordingFile) {
         self.update(|i| {
             i.ended_at = Some(now_ms());
+            i.duration_ms = raw.duration_ms;
+            i.raw_file = Some(raw);
+            i.status = RecordingStatus::Queued;
+        });
+        let i = self.info.lock();
+        info!(id = i.id, seconds = i.duration_ms / 1_000, "recording ended, video to be made");
+    }
+
+    pub fn finish(&self, result: Result<Vec<RecordingFile>, String>) {
+        self.update(|i| {
+            i.ended_at.get_or_insert_with(now_ms);
             match result {
                 Ok(files) => {
                     i.duration_ms = files.first().map_or(i.duration_ms, |f| f.duration_ms);
@@ -86,7 +107,8 @@ impl Shared {
         });
         let i = self.info.lock();
         let seconds = i.duration_ms / 1_000;
-        info!(id = i.id, status = ?i.status, seconds, error = i.error, "recording ended");
+        let what = if self.control.is_some() { "recording ended" } else { "composing ended" };
+        info!(id = i.id, status = ?i.status, seconds, error = i.error, "{what}");
     }
 
     pub fn set_demands(&self, demands: Vec<TapDemand>) {
@@ -211,11 +233,16 @@ impl Session {
     /// Runs until stopped. Returns once the encoder has everything.
     pub fn run(mut self, output: Output) {
         let result = self.record(&output).and_then(|()| self.last_sound(&output));
-        self.shared.update(|i| i.status = RecordingStatus::Ending);
+        self.shared.follow(RecordingStatus::Ending);
         let result = match result {
-            // Even after a failure, whatever got encoded is worth keeping.
             Ok(()) => output.finish(self.next),
-            Err(e) => output.finish(self.next).and(Err(e)),
+            // Viewers should see that the stream is over.
+            Err(e) if self.feed.is_live() => output.finish(self.next).and(Err(e)),
+            // It can be made again, so half a video is of no use.
+            Err(e) => {
+                drop(output);
+                Err(e)
+            }
         };
         if self.skipped > 0 {
             warn!(skipped = self.skipped, "the encoder could not keep up; some pictures were left out");
@@ -288,6 +315,7 @@ impl Session {
                     self.pause_in_feed = Some(on);
                     return false;
                 }
+                Ok(Input::Layout(l)) => self.scene.set_layout(l),
                 Ok(Input::Event(e)) => {
                     if let TapEvent::TrackPublished { key, info, .. } = &e {
                         self.kinds.insert(*key, info.kind);
@@ -332,6 +360,7 @@ impl Session {
             };
             match command {
                 Ok(Command::Stop) => return Ok(true),
+                Ok(Command::Abort) => return Err("stopped".into()),
                 Ok(Command::Layout(l)) => self.scene.set_layout(l),
                 Ok(Command::Pause(true)) if !matches!(self.state, State::Paused) => {
                     let end = self.feed.now();
@@ -341,13 +370,13 @@ impl Session {
                     self.state = State::Paused;
                     self.forget_media();
                     self.demand(vec![]);
-                    self.shared.update(|i| i.status = RecordingStatus::Paused);
+                    self.shared.follow(RecordingStatus::Paused);
                 }
                 Ok(Command::Pause(false)) if matches!(self.state, State::Paused) => {
                     let now = self.feed.now();
                     self.from = now;
                     self.state = State::WarmingUp(now);
-                    self.shared.update(|i| i.status = RecordingStatus::Active);
+                    self.shared.follow(RecordingStatus::Active);
                 }
                 Ok(Command::Pause(_)) => {}
                 // The handle is dropped when the server shuts down hard.
@@ -402,7 +431,7 @@ impl Session {
         self.time.origin = now - (self.time.picture_time(self.next) - self.time.origin);
         self.samples = self.samples.max(self.time.sample_at(now) / AAC_FRAME as i64 * AAC_FRAME as i64);
         self.state = State::Running;
-        if first {
+        if first && self.shared.control.is_some() {
             self.shared.update(|i| {
                 i.status = RecordingStatus::Active;
                 i.started_at = now_ms();
@@ -431,8 +460,9 @@ impl Session {
         }
         let keep: HashSet<u32> = demands.iter().map(|d| d.track).collect();
         for (key, v) in &mut self.videos {
-            // It will start with a new keyframe if it is needed again.
-            if !keep.contains(key) {
+            // It will start with a new keyframe if it is needed again. A raw recording has nobody to
+            // ask for one, but it has everyone's packets.
+            if !keep.contains(key) && self.feed.is_live() {
                 v.clear();
             }
         }

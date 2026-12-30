@@ -7,9 +7,9 @@
     "build": "tsc -p . --noEmit && vite build"
   },
   "dependencies": {
-    "@meetkit/client": "0.1.0",
-    "@meetkit/react": "0.1.0",
-    "@meetkit/server": "0.1.0",
+    "@meetkit/client": "0.2.0",
+    "@meetkit/react": "0.2.0",
+    "@meetkit/server": "0.2.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

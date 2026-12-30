@@ -1,6 +1,6 @@
 //! Decides where everyone goes. Pure arithmetic, no pictures.
 
-use meetkit_protocol::{Fit, Layout, PresenterPosition, TileContent};
+use meetkit_protocol::{Fit, Layout, PresenterPosition, TileContent, TrackSource};
 
 /// More tiles than this are too small to be worth showing.
 const MAX_GRID: usize = 25;
@@ -32,6 +32,15 @@ impl Rect {
 pub enum What {
     Camera,
     Screen,
+}
+
+impl What {
+    pub fn source(self) -> TrackSource {
+        match self {
+            Self::Camera => TrackSource::Camera,
+            Self::Screen => TrackSource::ScreenShare,
+        }
+    }
 }
 
 /// Someone who can be shown.

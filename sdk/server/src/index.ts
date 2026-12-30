@@ -7,6 +7,7 @@ import type {
   RecordingOptions,
   RoomConfig,
   RoomInfo,
+  ServerStatus,
   WebhookEvent,
 } from "./protocol.gen.js";
 
@@ -115,7 +116,10 @@ export class MeetKitServer {
     await this.call("POST", path, { payload: btoa(binary), ...options });
   }
 
-  /** Returns the recording's id. The `recording_ended` webhook tells you when the file is ready. */
+  /**
+   * Returns the recording's id. The video is made after the recording has ended, and the
+   * `recording_ended` webhook tells you when it is ready.
+   */
   async startRecording(room: string, options: RecordingOptions = {}): Promise<string> {
     return (await this.moderate(room, { type: "startRecording", options }))!;
   }
@@ -130,8 +134,10 @@ export class MeetKitServer {
   }
 
   /**
-   * Makes a video from a recording that was made with `mode: "raw"`. Do it as often as you like,
-   * with other layouts. `recording_ended` tells you when it is ready.
+   * Makes a video from a raw recording: one made with `mode: "raw"` or `keepRaw`, or one that was
+   * cut off because a server crashed. `source` is the path of the raw file, or the id that
+   * `startRecording` returned. If the recording had its own `storage`, pass that again.
+   * `recording_ended` tells you when it is ready.
    */
   renderRecording(
     source: string,
@@ -143,6 +149,14 @@ export class MeetKitServer {
 
   listRecordings(room: string): Promise<RecordingInfo[]> {
     return this.call("GET", `/v1/rooms/${encodeURIComponent(room)}/recordings`);
+  }
+
+  /**
+   * What the server is doing right now: calls, recordings, and videos that wait or are being made.
+   * The lengths of the lists are the numbers.
+   */
+  getStatus(): Promise<ServerStatus> {
+    return this.call("GET", "/v1/status");
   }
 
   /** Check that a webhook is genuine. Pass the body exactly as received, before parsing. */

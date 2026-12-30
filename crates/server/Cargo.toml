@@ -23,6 +23,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
 reqwest.workspace = true
+redis.workspace = true
 hmac.workspace = true
 sha1.workspace = true
 sha2.workspace = true
@@ -30,6 +31,7 @@ base64.workspace = true
 
 [dev-dependencies]
 meetkit-bot.workspace = true
+rusty-s3.workspace = true
 
 [[example]]
 name = "embed"

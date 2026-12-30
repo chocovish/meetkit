@@ -7,12 +7,14 @@ pub mod auth;
 pub mod messages;
 pub mod recording;
 pub mod room;
+pub mod status;
 pub mod webhook;
 
 pub use auth::{Claims, Grants, TokenError, sign_token, verify_token};
 pub use messages::*;
 pub use recording::*;
 pub use room::*;
+pub use status::*;
 pub use webhook::*;
 
 /// Bumped when a change would break an older SDK.

@@ -12,7 +12,7 @@ async function createWebinar(room) {
   const api = new MeetKitServer(process.env.VITE_MEETKIT_URL ?? "http://localhost:7880", credentials);
   // Direct connections for the first 300 viewers, a video stream for the rest.
   const hls = { layout: { type: "presentation" }, width: 1280, height: 720, file: false };
-  await api.createRoom(room, { kind: "webinar", hls, hlsAfter: 300 }).catch((e) => {
+  await api.createRoom(room, { kind: "webinar", hls, hlsAfter: 100 }).catch((e) => {
     if (e.status !== 409) throw e;
   });
 }

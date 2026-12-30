@@ -3,22 +3,26 @@
 //! The file starts with a magic number. Entries follow, each with its length, kind and arrival
 //! time in microseconds. A file that was cut off is usable up to there.
 
+use std::collections::HashMap;
 use std::io::{self, BufReader, Read};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use meetkit_core::Codec;
 use meetkit_core::tap::{TapDemand, TapEvent, TapPacket, TapReceiver};
 use meetkit_protocol::{
-    ParticipantInfo, RecordingFile, RecordingOptions, RecordingStatus, Stage, TrackInfo, now_ms,
+    Layout, ParticipantInfo, RecordingFile, RecordingMode, RecordingOptions, RecordingStatus, Stage,
+    TrackInfo, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::scene::Scene;
-use crate::session::{Command, Shared};
+use crate::session::{BEST, COPIED_KEYFRAMES, Command, DELAY, KEYFRAME_RETRY, Shared};
 use crate::storage::Writer;
+use crate::video::Reassembler;
 
 const MAGIC: &[u8; 8] = b"MKRAW\0\0\x01";
 const FLUSH_BYTES: usize = 256 << 10;
@@ -45,6 +49,8 @@ enum Note {
     Spotlight(Option<String>),
     Stage(Stage),
     Paused(bool),
+    /// Someone chose another layout.
+    Layout(Layout),
     /// The recording was ended on purpose.
     End,
 }
@@ -98,6 +104,48 @@ impl Log {
     }
 }
 
+/// Looks at the packets of one video like the composer will. Cameras only send a keyframe when they
+/// are asked to, and later it is too late to ask.
+struct Watch {
+    packets: Reassembler,
+    last_key: Instant,
+    asked: Option<Instant>,
+}
+
+impl Watch {
+    fn new(now: Instant) -> Self {
+        Self { packets: Reassembler::default(), last_key: now, asked: None }
+    }
+
+    /// `regularly` is for video that is copied, since players can only jump to keyframes.
+    fn needs_keyframe(&mut self, now: Instant, regularly: bool) -> bool {
+        while let Some(f) = self.packets.pop(now - DELAY) {
+            if f.key {
+                self.last_key = now;
+            }
+        }
+        let needed = self.packets.stuck() || (regularly && now > self.last_key + COPIED_KEYFRAMES);
+        if !needed || self.asked.is_some_and(|t| now < t + KEYFRAME_RETRY) {
+            return false;
+        }
+        self.asked = Some(now);
+        true
+    }
+}
+
+/// The tracks that the composer can need, and how large.
+fn wanted(o: &RecordingOptions, scene: &Scene) -> Vec<TapDemand> {
+    let everything = o.mode == RecordingMode::Raw || o.keep_raw;
+    let sound = scene.audio_tracks().map(|track| TapDemand { track, size: Some((0, 0)) });
+    let video = scene.video_tracks().filter_map(|track| {
+        // The best quality up to the size of the video, since it can't be had later.
+        let size = if scene.is_fixed(track) { BEST } else { (o.width, o.height) };
+        let used = !o.audio_only && (o.mode != RecordingMode::Source || scene.is_fixed(track));
+        (everything || used).then_some(TapDemand { track, size: Some(size) })
+    });
+    sound.chain(video).collect()
+}
+
 /// Stores a room's packets as they come.
 pub fn record(
     options: &RecordingOptions,
@@ -111,7 +159,9 @@ pub fn record(
         let mut log = Log::new(start);
         // Only used to know whose tracks are wanted.
         let mut scene = Scene::new(options, start);
-        let mut wanted = vec![];
+        let mut demands = vec![];
+        let mut videos: HashMap<u32, Watch> = HashMap::new();
+        let mut looked = start;
         let mut flushed = start;
         let mut pause: Option<Instant> = None;
         let mut paused_for = Duration::ZERO;
@@ -129,6 +179,9 @@ pub fn record(
                 Ok(TapEvent::Media(p)) => {
                     if pause.is_none() {
                         log.packet(&p);
+                        if p.codec != Codec::Opus {
+                            videos.entry(p.track).or_insert_with(|| Watch::new(start)).packets.push(p);
+                        }
                     }
                 }
                 Ok(TapEvent::Closed) | Err(RecvTimeoutError::Disconnected) => end = true,
@@ -136,14 +189,14 @@ pub fn record(
                     if let Some(n) = to_note(&e, &options.exclude) {
                         log.note(&n);
                     }
+                    if let TapEvent::TrackUnpublished { key } | TapEvent::TrackMuted { key, .. } = &e {
+                        videos.remove(key);
+                    }
                     scene.apply(e);
-                    let tracks: Vec<u32> = scene.audio_tracks().chain(scene.video_tracks()).collect();
-                    if tracks != wanted {
-                        // The best quality up to the requested size, since it can't be had later.
-                        let size = Some((options.width, options.height));
-                        let demand = |&track| TapDemand { track, size };
-                        shared.set_demands(tracks.iter().map(demand).collect());
-                        wanted = tracks;
+                    let now_wanted = wanted(options, &scene);
+                    if now_wanted != demands {
+                        shared.set_demands(now_wanted.clone());
+                        demands = now_wanted;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -160,15 +213,27 @@ pub fn record(
                             i.status = if on { RecordingStatus::Paused } else { RecordingStatus::Active }
                         });
                         if !on {
+                            videos.clear();
                             scene.video_tracks().for_each(|t| shared.request_keyframe(t));
                         }
                     }
+                    Ok(Command::Layout(l)) => log.note(&Note::Layout(l)),
                     Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
                         end = true;
                         break;
                     }
                     Ok(_) => {}
                     Err(TryRecvError::Empty) => break,
+                }
+            }
+            let now = Instant::now();
+            if now > looked + Duration::from_millis(100) && pause.is_none() {
+                looked = now;
+                let copied = options.mode == RecordingMode::Source;
+                for (track, video) in &mut videos {
+                    if video.needs_keyframe(now, copied && scene.is_fixed(*track)) {
+                        shared.request_keyframe(*track);
+                    }
                 }
             }
             let recorded =
@@ -192,7 +257,10 @@ pub fn record(
         let duration_ms = recorded.as_millis() as u64;
         writer.finish_plain().map(|(path, size)| RecordingFile { path, size, duration_ms })
     });
-    shared.finish(result.map(|f| vec![f]));
+    match result {
+        Ok(file) if options.mode != RecordingMode::Raw => shared.queue(file),
+        other => shared.finish(other.map(|f| vec![f])),
+    }
 }
 
 fn to_note(e: &TapEvent, exclude: &[String]) -> Option<Note> {
@@ -227,12 +295,15 @@ pub struct Replay {
     start: Instant,
     now: Instant,
     next: Option<(Instant, Item)>,
+    /// Bytes used so far.
+    used: Arc<AtomicU64>,
 }
 
 #[allow(clippy::large_enum_variant)] // one at a time
 enum Item {
     Event(TapEvent),
     Pause(bool),
+    Layout(Layout),
 }
 
 #[allow(clippy::large_enum_variant)] // one at a time
@@ -240,10 +311,13 @@ pub enum Input {
     Event(TapEvent),
     /// Someone paused or resumed the original recording here.
     Pause(bool),
+    /// Someone chose another layout here.
+    Layout(Layout),
 }
 
 impl Feed {
-    pub fn replay(input: Box<dyn Read + Send>) -> Result<Self, String> {
+    /// `used` tells how far it has got.
+    pub fn replay(input: Box<dyn Read + Send>, used: Arc<AtomicU64>) -> Result<Self, String> {
         let mut input = BufReader::with_capacity(1 << 20, input);
         let mut magic = [0; 8];
         input.read_exact(&mut magic).map_err(|e| format!("reading the raw recording: {e}"))?;
@@ -252,7 +326,7 @@ impl Feed {
         }
         // Some way ahead, so that subtracting never leaves the range of the clock.
         let start = Instant::now() + Duration::from_secs(60);
-        let mut r = Replay { input, start, now: start, next: None };
+        let mut r = Replay { input, start, now: start, next: None, used };
         r.next = r.read();
         Ok(Self::Replay(Box::new(r)))
     }
@@ -287,6 +361,7 @@ impl Feed {
                 Ok(match item {
                     Item::Event(e) => Input::Event(e),
                     Item::Pause(on) => Input::Pause(on),
+                    Item::Layout(l) => Input::Layout(l),
                 })
             }
         }
@@ -307,6 +382,7 @@ impl Replay {
             }
             let mut body = vec![0; len as usize];
             self.input.read_exact(&mut body).ok()?;
+            self.used.fetch_add(head.len() as u64 + len as u64, Relaxed);
             let item = match head[4] {
                 0 => match serde_json::from_slice(&body).ok()? {
                     Note::Joined(p) => TapEvent::ParticipantJoined(p),
@@ -322,6 +398,9 @@ impl Replay {
                     Note::Stage(s) => TapEvent::Stage(s),
                     Note::Paused(on) => {
                         return Some((self.start + Duration::from_micros(at), Item::Pause(on)));
+                    }
+                    Note::Layout(l) => {
+                        return Some((self.start + Duration::from_micros(at), Item::Layout(l)));
                     }
                     Note::End => TapEvent::Closed,
                 },
@@ -400,10 +479,11 @@ mod tests {
         log.packet(&packet);
         log.note(&Note::Paused(true));
         log.note(&Note::Speakers(vec![("ann".into(), 0.5)]));
+        log.note(&Note::Layout(Layout::Speaker));
         log.note(&Note::End);
         let all = log.buffer.clone();
         let read = |bytes: &[u8]| {
-            let mut feed = Feed::replay(Box::new(io::Cursor::new(bytes.to_vec()))).unwrap();
+            let mut feed = Feed::replay(Box::new(io::Cursor::new(bytes.to_vec())), Arc::default()).unwrap();
             let started = feed.now();
             // Nothing before its time.
             let early = feed.next(started + Duration::from_secs(4));
@@ -416,14 +496,15 @@ mod tests {
             (started, out)
         };
         let (started, items) = read(&all);
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         let Input::Event(TapEvent::Media(p)) = &items[0] else { panic!() };
         assert_eq!((p.track, p.seq, p.layer, p.marker), (7, 1 << 40, 2, true));
         assert_eq!((&p.payload[..], p.captured), (&[1u8, 2, 3][..], started - Duration::from_millis(30)));
         assert!(matches!(items[1], Input::Pause(true)));
-        assert!(matches!(items[3], Input::Event(TapEvent::Closed)));
-        assert_eq!(read(&all[..all.len() - 3]).1.len(), 3);
-        assert!(Feed::replay(Box::new(&b"ftypisom"[..])).is_err());
+        assert!(matches!(items[3], Input::Layout(Layout::Speaker)));
+        assert!(matches!(items[4], Input::Event(TapEvent::Closed)));
+        assert_eq!(read(&all[..all.len() - 3]).1.len(), 4);
+        assert!(Feed::replay(Box::new(&b"ftypisom"[..]), Arc::default()).is_err());
     }
 
     #[test]

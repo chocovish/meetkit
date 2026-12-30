@@ -202,7 +202,8 @@ pub struct RoomConfig {
     /// Record automatically once enough people have joined.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_record: Option<AutoRecord>,
-    /// Publish an HLS stream for viewers who don't need to interact.
+    /// Publish an HLS stream for viewers who don't need to interact. Unless it says `file: false`,
+    /// the room is recorded with the same options too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hls: Option<RecordingOptions>,
     /// Attendees beyond this number watch the HLS stream instead of connecting directly. Needs
