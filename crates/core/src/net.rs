@@ -13,6 +13,8 @@ use parking_lot::RwLock;
 use str0m::Candidate;
 use str0m::ice::StunMessage;
 use str0m::net::{Protocol, TcpType, Transmit};
+#[cfg(unix)]
+use tokio::io::Interest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -110,7 +112,7 @@ impl Net {
             } else {
                 config.udp_advertise.clone()
             };
-            udp_reader = Some(tokio::net::UdpSocket::from_std(socket.try_clone()?)?);
+            udp_reader = Some(UdpReader::new(socket.try_clone()?)?);
             info!(%bind, advertise = ?udp_local, "UDP media port open");
             udp = Some(socket);
         }
@@ -235,7 +237,7 @@ impl Net {
 
     async fn read_udp(
         self: Arc<Self>,
-        socket: tokio::net::UdpSocket,
+        socket: UdpReader,
         mut hints: mpsc::UnboundedReceiver<(SocketAddr, Route)>,
         stun_server: Option<String>,
     ) {
@@ -253,9 +255,9 @@ impl Net {
                 }
                 _ = cleanup.tick() => {
                     addresses.retain(|_, r| r.alive.load(Relaxed));
-                    if let Some(server) = &stun_server {
+                    if let (Some(server), Some(udp)) = (&stun_server, &self.udp) {
                         // Repeating this also keeps the mapping open.
-                        stun_id = ask_public_address(&socket, server).await;
+                        stun_id = ask_public_address(udp, server).await;
                     }
                     continue;
                 }
@@ -398,6 +400,41 @@ async fn read_frame(r: &mut (impl AsyncReadExt + Unpin), buf: &mut [u8]) -> io::
     }
 }
 
+/// Waits for packets, and only for those. Tokio's own socket also asks to hear when it can send
+/// again, so on Linux every packet we send would wake one of its threads.
+#[cfg(unix)]
+struct UdpReader(tokio::io::unix::AsyncFd<UdpSocket>);
+
+#[cfg(unix)]
+impl UdpReader {
+    fn new(socket: UdpSocket) -> io::Result<Self> {
+        // SAFETY: the socket owns its descriptor, and keeps the same one until it is dropped.
+        Ok(Self(unsafe { tokio::io::unix::AsyncFd::register_with_interest(socket, Interest::READABLE) }?))
+    }
+    async fn readable(&self) -> io::Result<()> {
+        self.0.readable().await.map(drop)
+    }
+    fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.0.try_io(Interest::READABLE, |s| s.recv_from(buf))
+    }
+}
+
+#[cfg(not(unix))]
+struct UdpReader(tokio::net::UdpSocket);
+
+#[cfg(not(unix))]
+impl UdpReader {
+    fn new(socket: UdpSocket) -> io::Result<Self> {
+        tokio::net::UdpSocket::from_std(socket).map(Self)
+    }
+    async fn readable(&self) -> io::Result<()> {
+        self.0.readable().await
+    }
+    fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.0.try_recv_from(buf)
+    }
+}
+
 fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     use socket2::{Domain, Socket, Type};
     let s = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
@@ -434,14 +471,14 @@ fn own_addresses(bind: IpAddr) -> Vec<IpAddr> {
     out
 }
 
-async fn ask_public_address(socket: &tokio::net::UdpSocket, server: &str) -> Option<[u8; 12]> {
+async fn ask_public_address(socket: &UdpSocket, server: &str) -> Option<[u8; 12]> {
     let addr = tokio::net::lookup_host(server).await.ok()?.find(SocketAddr::is_ipv4)?;
     let id: [u8; 12] = rand::random();
     let mut request = [0u8; 20];
     request[1] = 1; // Binding request
     request[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
     request[8..20].copy_from_slice(&id);
-    socket.send_to(&request, addr).await.ok()?;
+    socket.send_to(&request, addr).ok()?;
     Some(id)
 }
 
