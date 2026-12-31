@@ -10,6 +10,7 @@ import { MeetKitServer } from "@meetkit/server";
 import { freePort, join, startApp, startBrowser, temporaryFolder, until } from "./harness.mjs";
 
 const docker = async (...args) => (await promisify(execFile)("docker", args)).stdout.trim();
+const image = process.env.MEETKIT_TEST_IMAGE ?? "meetkit:dev";
 let app, chrome, edge;
 before(async () => {
   [app, chrome, edge] = await Promise.all([startApp(), startBrowser("chrome"), startBrowser("msedge")]);
@@ -20,7 +21,7 @@ async function container(publish, env) {
   const http = await freePort();
   const settings = Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
   const ports = [`127.0.0.1:${http}:7880`, ...publish].flatMap((p) => ["-p", p]);
-  const id = await docker("run", "-d", ...ports, ...settings, "meetkit:dev", "--dev");
+  const id = await docker("run", "-d", ...ports, ...settings, image, "--dev");
   const url = `http://127.0.0.1:${http}`;
   await until("the container", async () => (await fetch(`${url}/healthz`).catch(() => null))?.ok);
   return { id, url, remove: () => docker("rm", "-f", id) };
@@ -44,8 +45,8 @@ async function meet(server, params, during) {
   }
 }
 
-/** Tells anyone who asks which address their packets come from. */
-async function stunServer() {
+/** Tells anyone who asks which address their packets come from, or that they come from `address`. */
+async function stunServer(address) {
   const socket = dgram.createSocket("udp4");
   const seen = [];
   socket.on("message", (m, from) => {
@@ -59,7 +60,7 @@ async function stunServer() {
     r.writeUInt16BE(8, 22);
     r.writeUInt16BE(1, 24);
     r.writeUInt16BE(from.port ^ 0x2112, 26);
-    from.address.split(".").forEach((b, i) => (r[28 + i] = Number(b) ^ m[4 + i]));
+    (address ?? from.address).split(".").forEach((b, i) => (r[28 + i] = Number(b) ^ m[4 + i]));
     socket.send(r, from.port, from.address);
   });
   await new Promise((r) => socket.bind(0, "0.0.0.0", r));
@@ -106,11 +107,20 @@ describe("container", { concurrency: true }, () => {
   });
 
   test("UDP without an open port, with the help of a STUN server", async () => {
-    const [tcp, stun] = [await freePort(), await stunServer()];
-    const server = await container([`127.0.0.1:${tcp}:7000`], railway(tcp, `host.docker.internal:${stun.port}`));
+    // Docker only lets answers in, so the server has to contact the browsers first. For that they
+    // need a public address too: the one where containers find this machine.
+    const lookup = ["--entrypoint", "getent", image, "ahostsv4", "host.docker.internal"];
+    const [machine] = (await docker("run", "--rm", ...lookup)).split(/\s/);
+    const [tcp, stun, browserStun] = [await freePort(), await stunServer(), await stunServer(machine)];
+    const server = await container([`127.0.0.1:${tcp}:7000`], {
+      ...railway(tcp, `host.docker.internal:${stun.port}`),
+      MEETKIT_ICE_SERVERS: JSON.stringify([{ urls: [`stun:127.0.0.1:${browserStun.port}`] }]),
+    });
     await meet(server, { transport: "udp" }, async (transports) => {
       console.log("the STUN server saw", [...new Set(stun.seen)].join(" "));
       assert.deepEqual(transports, ["udp", "udp"]);
-    }).finally(stun.close);
+      // Contacting the browsers works without our own address, so check that separately.
+      assert.match(await docker("logs", server.id), /public UDP address found/);
+    }).finally(() => [stun, browserStun].forEach((s) => s.close()));
   });
 });

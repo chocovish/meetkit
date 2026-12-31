@@ -31,6 +31,8 @@ const MAX_QUEUED_PACKETS: usize = 10_000;
 /// and let bandwidth estimation react than to play ever later.
 const TCP_QUEUE: usize = 256;
 const TCP_IDENTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// In every STUN message, at the same place.
+const STUN_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
 #[derive(Debug, Clone)]
 pub struct NetConfig {
@@ -476,18 +478,41 @@ async fn ask_public_address(socket: &UdpSocket, server: &str) -> Option<[u8; 12]
     let id: [u8; 12] = rand::random();
     let mut request = [0u8; 20];
     request[1] = 1; // Binding request
-    request[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+    request[4..8].copy_from_slice(&STUN_COOKIE);
     request[8..20].copy_from_slice(&id);
     socket.send_to(&request, addr).ok()?;
     Some(id)
 }
 
+/// Reads the answer to `ask_public_address`. `StunMessage::parse` can't: it refuses answers without
+/// MESSAGE-INTEGRITY, and public STUN servers never send that, as they share no password with us.
+/// The random id shows that the answer is for us. We ask over IPv4, so only an IPv4 address fits.
 fn public_address(data: &[u8], expected: Option<[u8; 12]>) -> Option<SocketAddr> {
-    if data.get(8..20) != expected.as_ref().map(|id| &id[..]) {
+    let expected = expected?;
+    let (header, mut attributes) = data.split_first_chunk::<20>()?;
+    let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    if header[..2] != [1, 1] // Successful binding response
+        || header[4..8] != STUN_COOKIE
+        || header[8..] != expected
+        || length != attributes.len()
+        || length % 4 != 0
+    {
         return None;
     }
-    let msg = StunMessage::parse(data).ok()?;
-    if msg.is_successful_binding_response() { msg.mapped_address() } else { None }
+    while let Some((&[k0, k1, l0, l1], rest)) = attributes.split_first_chunk::<4>() {
+        let length = usize::from(u16::from_be_bytes([l0, l1]));
+        let value = rest.get(..length)?;
+        if [k0, k1] == [0, 0x20] {
+            // XOR-MAPPED-ADDRESS: a zero, the family (1 is IPv4), then port and address.
+            let &[_, 1, p0, p1, a, b, c, d] = value else { return None };
+            let [x0, x1, x2, x3] = STUN_COOKIE;
+            let ip = Ipv4Addr::new(a ^ x0, b ^ x1, c ^ x2, d ^ x3);
+            return Some((ip, u16::from_be_bytes([p0 ^ x0, p1 ^ x1])).into());
+        }
+        // Values are padded to a multiple of four.
+        attributes = rest.get(length.next_multiple_of(4)..)?;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -513,5 +538,83 @@ mod tests {
         let a = own_addresses(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         assert!(a.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert_eq!(own_addresses("10.1.2.3".parse().unwrap()), ["10.1.2.3".parse::<IpAddr>().unwrap()]);
+    }
+
+    const ID: [u8; 12] = *b"abcdefghijkl";
+
+    /// An answer as public servers send it, without MESSAGE-INTEGRITY.
+    fn stun_answer(attributes: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut body = vec![];
+        for (kind, value) in attributes {
+            body.extend(kind.to_be_bytes());
+            body.extend((value.len() as u16).to_be_bytes());
+            body.extend_from_slice(value);
+            body.resize(body.len().next_multiple_of(4), 0);
+        }
+        let mut data = vec![1, 1];
+        data.extend((body.len() as u16).to_be_bytes());
+        data.extend(STUN_COOKIE);
+        data.extend(ID);
+        data.extend(body);
+        data
+    }
+
+    /// 203.0.113.7:50000, mixed with the cookie.
+    const MAPPED: (u16, &[u8]) = (0x20, &[0, 1, 0xE2, 0x42, 0xEA, 0x12, 0xD5, 0x45]);
+
+    #[test]
+    fn reads_our_public_address_from_an_answer_without_integrity() {
+        let public = Some("203.0.113.7:50000".parse().unwrap());
+        assert_eq!(public_address(&stun_answer(&[MAPPED]), Some(ID)), public);
+        // Behind an attribute that needs padding, and before one we don't know.
+        let data = stun_answer(&[(0x8022, b"hello"), MAPPED, (0x8028, &[1, 2, 3, 4])]);
+        assert_eq!(public_address(&data, Some(ID)), public);
+    }
+
+    #[test]
+    fn ignores_stun_answers_we_did_not_ask_for() {
+        let data = stun_answer(&[MAPPED]);
+        assert_eq!(public_address(&data, Some(*b"another id!!")), None);
+        assert_eq!(public_address(&data, None), None);
+        assert_eq!(public_address(&[], None), None);
+        // A request, an error, and another cookie.
+        for (at, value) in [(0, 0), (1, 0x11), (4, 0)] {
+            let mut data = data.clone();
+            data[at] = value;
+            assert_eq!(public_address(&data, Some(ID)), None);
+        }
+    }
+
+    #[test]
+    fn malformed_stun_answers_are_ignored() {
+        let data = stun_answer(&[(0x8022, b"hello"), MAPPED]);
+        for len in 0..data.len() {
+            let mut cut = data[..len].to_vec();
+            assert_eq!(public_address(&cut, Some(ID)), None, "cut to {len}");
+            // The same, with a header that agrees with the shorter length.
+            if len >= 20 {
+                cut[2..4].copy_from_slice(&((len - 20) as u16).to_be_bytes());
+                assert_eq!(public_address(&cut, Some(ID)), None, "cut to {len}");
+            }
+        }
+        // Attributes that claim to be longer than the packet, or to have another size than they should.
+        for length in [0, 4, 7, 9, 20, u16::MAX] {
+            let mut data = stun_answer(&[MAPPED]);
+            data[22..24].copy_from_slice(&length.to_be_bytes());
+            assert_eq!(public_address(&data, Some(ID)), None, "length {length}");
+        }
+        assert_eq!(public_address(&stun_answer(&[]), Some(ID)), None);
+        // IPv6, which we didn't ask over.
+        let mut v6 = [0u8; 20];
+        v6[1] = 2;
+        assert_eq!(public_address(&stun_answer(&[(0x20, &v6)]), Some(ID)), None);
+        // Whatever a single wrong byte does, it must not panic.
+        for at in 0..data.len() {
+            for value in 0..=u8::MAX {
+                let mut data = data.clone();
+                data[at] = value;
+                public_address(&data, Some(ID));
+            }
+        }
     }
 }
