@@ -1449,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "meetkit-bot"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "meetkit-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "meetkit-bot",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "meetkit-openh264"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bzip2",
  "openh264",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "meetkit-protocol"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "meetkit-recorder"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "meetkit-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
