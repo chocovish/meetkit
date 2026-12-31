@@ -1,0 +1,76 @@
+/// AWS-LC through `native/rtc_shim.c`: DTLS handshakes and packet ciphers.
+namespace mk.native
+
+@repr(transparent) @derive(Copy)
+pub struct DtlsCtx { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct Dtls { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct Cipher { priv raw: u64 }
+
+/// A connection or cipher belongs to one worker at a time. The context is only read.
+pub shareable extern service Crypto {
+    fn dtls_ctx_new() -> Option<DtlsCtx> = "mk_dtls_ctx_new";
+    fn dtls_ctx_fingerprint(c: DtlsCtx, @ptr mut out: [u8]) = "mk_dtls_ctx_fingerprint";
+    fn dtls_new(c: DtlsCtx, client: i32) -> Option<Dtls> = "mk_dtls_new";
+    fn dtls_free(d: Dtls) = "mk_dtls_free";
+    fn dtls_input(d: Dtls, data: [u8]) -> i32 = "mk_dtls_input";
+    fn dtls_output(d: Dtls, mut out: [u8]) -> u32 = "mk_dtls_output";
+    fn dtls_timeout(d: Dtls) -> i64 = "mk_dtls_timeout";
+    fn dtls_on_timeout(d: Dtls) = "mk_dtls_on_timeout";
+    fn dtls_shutdown(d: Dtls) = "mk_dtls_shutdown";
+    fn dtls_finish(d: Dtls, @ptr mut fingerprint: [u8], @ptr mut keys: [u8]) -> u32 = "mk_dtls_finish";
+
+    fn cipher_gcm(key: [u8]) -> Option<Cipher> = "mk_cipher_gcm";
+    fn cipher_ctr(key: [u8], auth: [u8]) -> Option<Cipher> = "mk_cipher_ctr";
+    fn cipher_free(c: Cipher) = "mk_cipher_free";
+    fn gcm_seal(c: Cipher, @ptr iv: [u8], mut packet: [u8], head: u32) -> i32 = "mk_gcm_seal";
+    fn gcm_open(c: Cipher, @ptr iv: [u8], mut packet: [u8], head: u32, aad: [u8]) -> i32 = "mk_gcm_open";
+    fn ctr_crypt(c: Cipher, @ptr iv: [u8], mut data: [u8], head: u32) = "mk_ctr_crypt";
+    fn ctr_tag(c: Cipher, data: [u8], roc: [u8], @ptr mut out: [u8]) = "mk_ctr_tag";
+    fn aes_block(key: [u8], @ptr input: [u8], @ptr mut out: [u8]) = "mk_aes_block";
+    fn random(mut out: [u8]) = "mk_random";
+}
+
+/// Socket options and addresses that `std.sys.Net` doesn't offer.
+pub shareable extern service Sock {
+    fn sock_buffers(fd: i32, bytes: i32) = "mk_sock_buffers";
+    fn sock_nodelay(fd: i32) = "mk_sock_nodelay";
+    fn sock_addr(fd: i32, peer: i32, @ptr mut out: [u8]) -> i32 = "mk_sock_addr";
+}
+
+test "a client and a server agree on keys" {
+    provide { Crypto } {
+        let .Some(ctx) = Crypto.dtls_ctx_new() else { fail std.NotFound {} }
+        let .Some(client) = Crypto.dtls_new(ctx, 1) else { fail std.NotFound {} }
+        let .Some(server) = Crypto.dtls_new(ctx, 0) else { fail std.NotFound {} }
+        let buf = std.bytes.Bytes.zeroed(2_000)
+        let c = Crypto.dtls_input(client, [])
+        let s: i32 = 0
+        for _ in 0..6 {
+            while true {
+                let n = Crypto.dtls_output(client, mut buf.slice_mut(0, 2_000)).to_u64()
+                if n == 0 { break }
+                s = Crypto.dtls_input(server, buf.view_range(0, n))
+            }
+            while true {
+                let n = Crypto.dtls_output(server, mut buf.slice_mut(0, 2_000)).to_u64()
+                if n == 0 { break }
+                c = Crypto.dtls_input(client, buf.view_range(0, n))
+            }
+        }
+        assert c == 1
+        assert s == 1
+        let own = std.bytes.Bytes.zeroed(32)
+        let (seen, keys_c, keys_s) = (std.bytes.Bytes.zeroed(32), std.bytes.Bytes.zeroed(88), std.bytes.Bytes.zeroed(88))
+        Crypto.dtls_ctx_fingerprint(ctx, mut own.slice_mut(0, 32))
+        assert Crypto.dtls_finish(client, mut seen.slice_mut(0, 32), mut keys_c.slice_mut(0, 88)) == 8
+        assert Crypto.dtls_finish(server, mut seen.slice_mut(0, 32), mut keys_s.slice_mut(0, 88)) == 8
+        assert seen.view_of() == own.view_of()
+        assert keys_c.view_of() == keys_s.view_of()
+        Crypto.dtls_free(client)
+        Crypto.dtls_free(server)
+    }
+}

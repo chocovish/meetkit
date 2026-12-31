@@ -1,0 +1,124 @@
+/// WebSockets (RFC 6455), the server's side.
+namespace mk.server
+
+/// Largest message a client may send, in one frame or several.
+pub const MAX_MESSAGE: u64 = 262_144
+
+/// The answer to `Sec-WebSocket-Key`.
+pub fn ws_accept(key: str) -> str {
+    let joined = std.bytes.Bytes.with_capacity(key.len() + 36)
+    joined.push_str(key)
+    joined.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    std.enc.base64_str(std.crypto.sha1(joined.view_of()), std.enc.Base64.Standard)
+}
+
+/// Puts frames together to messages.
+pub struct Decoder { priv message: std.bytes.Bytes, priv text: bool, priv open: bool }
+
+pub fn Decoder.new() -> Decoder { Decoder { message: std.bytes.Bytes.new(), text: false, open: false } }
+
+pub enum Received {
+    More
+    Text { text: str }
+    Binary
+    Ping { data: std.bytes.Bytes }
+    Pong
+    /// `code` is what the client sent, or 0.
+    Close { code: u16 }
+    /// The client broke the protocol. Nothing after it can be trusted.
+    Broken
+}
+
+/// Takes the next message or control frame out of `input`.
+pub fn Decoder.next(mut d: Decoder, mut input: Input) -> Received {
+    while true {
+        let have = input.len()
+        if have < 2 { return .More }
+        let (b0, b1) = (input.rest()[0], input.rest()[1])
+        let fin = b0 >= 0x80
+        let opcode = b0 & 0x0f
+        // Clients must mask, and nobody asked for an extension.
+        if (b0 & 0x70) != 0 || b1 < 0x80 { return .Broken }
+        let short = (b1 & 0x7f).to_u64()
+        let at: u64 = 2
+        let len = short
+        if short == 126 {
+            if have < 4 { return .More }
+            at = 4
+            len = std.bytes.load_u16_be(input.rest(), 2).to_u64()
+        } else if short == 127 {
+            if have < 10 { return .More }
+            at = 10
+            len = std.bytes.load_u64_be(input.rest(), 2)
+        }
+        let is_control = opcode >= 8
+        if is_control {
+            if !fin || short > 125 || opcode > 10 { return .Broken }
+        } else {
+            if opcode > 2 || (opcode == 0) != d.open { return .Broken }
+            if len > MAX_MESSAGE || len + d.message.len() > MAX_MESSAGE { return .Broken }
+        }
+        // `len` is at most `MAX_MESSAGE` from here on.
+        let end = at + 4 + len
+        if have < end { return .More }
+        let control = std.bytes.Bytes.new()
+        if is_control {
+            control.push_bytes(input.rest()[at + 4..end])
+            unmask(mut control.slice_mut(0, len), input.rest()[at..at + 4])
+        } else {
+            let from = d.message.len()
+            d.message.push_bytes(input.rest()[at + 4..end])
+            unmask(mut d.message.slice_mut(from, from + len), input.rest()[at..at + 4])
+        }
+        input.take(end)
+        if opcode == 8 {
+            if len == 0 { return .Close(0) }
+            if len == 1 || !std.bytes.is_valid_utf8(control.view_range(2, len)) { return .Broken }
+            let code = std.bytes.load_u16_be(control.view_of(), 0)
+            return .Close(if is_allowed_code(code) { code } else { 1002 })
+        }
+        if opcode == 9 { return .Ping(move control) }
+        if opcode == 10 { return .Pong }
+        if opcode > 0 { d.text = opcode == 1 }
+        d.open = !fin
+        if fin {
+            let message = std.mem.replace(mut d.message, std.bytes.Bytes.new())
+            if !d.text { return .Binary }
+            return try { .Text(std.bytes.Bytes.into_str(move message)?) } catch { std.Malformed { .. } => .Broken }
+        }
+    }
+    .More
+}
+
+priv fn unmask(mut data: [u8], key: [u8]) {
+    for i in 0..data.len() { data[i] = data[i] ^ key[i & 3] }
+}
+
+priv fn is_allowed_code(c: u16) -> bool {
+    (c >= 1000 && c <= 1003) || (c >= 1007 && c <= 1013) || (c >= 3000 && c <= 4999)
+}
+
+/// Appends one whole frame. Servers don't mask.
+pub fn ws_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    let n = payload.len()
+    out.push_byte(0x80 | opcode)
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n < 65_536 {
+        out.push_byte(126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+}
+
+pub fn ws_text(mut out: std.bytes.Bytes, text: str) { ws_frame(mut out, 1, text) }
+
+/// Appends a close frame. Code 0 sends none.
+pub fn ws_close(mut out: std.bytes.Bytes, code: u16) {
+    let p = std.bytes.Bytes.new()
+    if code > 0 { p.push_u16_be(code) }
+    ws_frame(mut out, 8, p.view_of())
+}

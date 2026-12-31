@@ -1,0 +1,210 @@
+/// WebSocket messages. JSON, one message per frame.
+namespace mk.proto
+
+/// A client message and the id to acknowledge it under.
+pub struct ClientEnvelope {
+    pub id: Option<u32>
+    pub message: ClientMessage
+}
+
+@derive(std.Json)
+priv struct EnvelopeId { id: Option<u32> = .None }
+
+/// Reads one WebSocket text frame. An unknown message type is a failure like any other.
+pub fn ClientEnvelope.parse(text: str) -> ClientEnvelope fails { std.json.Bad } {
+    let head = std.json.decode<EnvelopeId>(text)?
+    let message = std.json.decode<ClientMessage>(text)?
+    ClientEnvelope { id: head.id, message: move message }
+}
+
+@derive(std.Json) @std.Json(tag: "type", rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum ClientMessage {
+    Join { token: str, protocol: u32, resume: Option<str> = .None, auto_subscribe: AutoSubscribe = .All, delivery: Delivery = .Webrtc }
+    SetDelivery { delivery: Delivery }
+    Publish { sdp: str, tracks: Vec<PublishTrack>, fresh: bool = false }
+    Unpublish { sid: str }
+    SetMuted { sid: str, muted: bool }
+    Answer { offer_id: u32, sdp: str }
+    RestartIce { fresh: bool = false }
+    Candidate { target: PeerTarget, candidate: str }
+    Subscriptions { tracks: Vec<TrackDemand> }
+    SendData { topic: Option<str> = .None, payload: str, to: Vec<str> = [] }
+    Chat { text: str, to: Option<str> = .None }
+    React { emoji: str }
+    RaiseHand { raised: bool }
+    AskQuestion { text: str, anonymous: bool = false }
+    UpvoteQuestion { question_id: str, upvoted: bool }
+    VotePoll { poll_id: str, choices: Vec<u32> }
+    UpdateSelf { name: Option<str> = .None, metadata: Option<str> = .None, attributes: Option<Map<str, str>> = .None }
+    Moderate { action: ModerationAction }
+    Ping { t: f64 }
+    Leave
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum AutoSubscribe { All, Audio, None }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum Delivery { Webrtc, Hls }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum PeerTarget { Publisher, Subscriber }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct PublishTrack {
+    pub mid: str
+    pub source: TrackSource
+    @std.Json(omit_empty: true) pub name: Option<str> = .None
+    pub muted: bool = false
+    pub layers: Vec<Layer> = []
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct TrackDemand { pub sid: str, pub subscribed: bool, pub width: u32 = 0, pub height: u32 = 0 }
+
+@derive(std.Json) @std.Json(tag: "type", rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum ModerationAction {
+    Mute { identity: str, sid: Option<str> = .None, source: Option<TrackSource> = .None }
+    MuteAll
+    RequestUnmute { identity: str, source: TrackSource }
+    Remove { identity: str, reason: Option<str> = .None, ban: bool = false }
+    SetRole { identity: str, role: Role }
+    SetPermissions { identity: str, can_publish_sources: Vec<TrackSource> }
+    Admit { identity: str }
+    AdmitAll
+    Deny { identity: str }
+    SetLocked { locked: bool }
+    SetWaitingRoom { enabled: bool }
+    Spotlight { identity: Option<str> = .None }
+    LowerHand { identity: str }
+    SetChat { enabled: Option<bool> = .None, slow_mode: Option<u32> = .None }
+    DeleteChat { message_id: str }
+    SetMetadata { metadata: str }
+    AnswerQuestion { question_id: str, answer: Option<str> = .None }
+    DismissQuestion { question_id: str }
+    CreatePoll { question: str, options: Vec<str>, multiple: bool = false, live_results: bool = false }
+    ClosePoll { poll_id: str }
+    GoLive
+    End
+    StartRecording { options: RecordingOptions }
+    StopRecording { recording_id: str }
+    PauseRecording { recording_id: str, paused: bool }
+    SetRecordingLayout { recording_id: str, layout: Layout }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct ChatMessage {
+    pub id: str
+    pub from: str
+    pub from_name: str
+    pub text: str
+    pub sent_at: u64
+    @std.Json(omit_empty: true) pub to: Option<str>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Question {
+    pub id: str
+    pub text: str
+    @std.Json(omit_empty: true) pub from: Option<str>
+    @std.Json(omit_empty: true) pub from_name: Option<str>
+    pub asked_at: u64
+    pub upvotes: u32
+    pub answered: bool
+    @std.Json(omit_empty: true) pub answer: Option<str>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Poll {
+    pub id: str
+    pub question: str
+    pub options: Vec<str>
+    pub multiple: bool
+    pub open: bool
+    @std.Json(omit_empty: true) pub results: Option<Vec<u32>>
+    pub voters: u32
+}
+
+@derive(std.Json)
+pub struct Speaker { pub identity: str, pub level: f32 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct SlotMapping {
+    pub mid: str
+    pub kind: TrackKind
+    @std.Json(omit_empty: true) pub sid: Option<str>
+    @std.Json(omit_empty: true) pub identity: Option<str>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct IceServer {
+    pub urls: Vec<str>
+    @std.Json(omit_empty: true) pub username: Option<str> = .None
+    @std.Json(omit_empty: true) pub credential: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WaitingParticipant { pub identity: str, pub name: str, pub since: u64 }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum DisconnectReason {
+    ClientLeft, DuplicateIdentity, Removed, Banned, Denied, RoomEnded, RoomFull, RoomLocked,
+    ServerShutdown, InvalidToken, UnsupportedProtocol, ConnectionLost
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct JoinedState {
+    pub room: RoomInfo
+    pub me: ParticipantInfo
+    pub participants: Vec<ParticipantInfo>
+    pub resume_token: str
+    pub resumed: bool
+    pub delivery: Delivery
+    pub ice_servers: Vec<IceServer>
+    pub codecs: Vec<VideoCodec>
+    pub ping_interval: u32
+    pub server_time: u64
+    pub chat: Vec<ChatMessage>
+    pub questions: Vec<Question>
+    pub polls: Vec<Poll>
+    pub recordings: Vec<RecordingInfo>
+    pub waiting: Vec<WaitingParticipant>
+}
+
+@derive(std.Json)
+pub struct PublishedTrack { pub mid: str, pub sid: str }
+
+@derive(std.Json) @std.Json(tag: "type", rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum ServerMessage {
+    Joined { @std.Json(flatten: true) state: JoinedState }
+    Waiting
+    Disconnected { reason: DisconnectReason, @std.Json(omit_empty: true) message: Option<str> }
+    Ack { id: u32, @std.Json(omit_empty: true) error: Option<str>, @std.Json(omit_empty: true) created: Option<str> }
+    Pong { t: f64 }
+    PublisherAnswer { sdp: str, tracks: Vec<PublishedTrack> }
+    SubscriberOffer { offer_id: u32, sdp: str, fresh: bool }
+    Slots { slots: Vec<SlotMapping> }
+    WantedLayers { sid: str, rids: Vec<str> }
+    TrackPaused { sid: str, paused: bool }
+    ParticipantJoined { participant: ParticipantInfo }
+    ParticipantUpdated { participant: ParticipantInfo }
+    ParticipantLeft { identity: str }
+    ParticipantCount { participants: u32, attendees: u32 }
+    TrackPublished { identity: str, track: TrackInfo }
+    TrackUnpublished { identity: str, sid: str }
+    TrackMuted { identity: str, sid: str, muted: bool }
+    ActiveSpeakers { speakers: Vec<Speaker> }
+    ConnectionQuality { identity: str, quality: ConnectionQuality }
+    Data { @std.Json(omit_empty: true) from: Option<str>, @std.Json(omit_empty: true) topic: Option<str>, payload: str }
+    Chat { message: ChatMessage }
+    ChatDeleted { message_id: str }
+    Reaction { from: str, emoji: str }
+    Question { question: Question }
+    QuestionRemoved { question_id: str }
+    Poll { poll: Poll }
+    RoomUpdated { room: RoomInfo }
+    WaitingRoom { waiting: Vec<WaitingParticipant> }
+    Recording { recording: RecordingInfo }
+    ForceMuted { sid: str, by: Option<str> }
+    UnmuteRequested { source: TrackSource, by: Option<str> }
+}

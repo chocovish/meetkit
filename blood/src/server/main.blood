@@ -1,0 +1,169 @@
+/// Starts the threads and stops them.
+namespace mk
+
+/// Hosts commonly allow 30 seconds before they kill the process.
+priv const STOP_LIMIT: u64 = 25_000_000_000
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Process } {
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+    match mk.server.Command.parse(args) {
+        .Help => {
+            let _ = try std.sys.Stdio.write_out(mk.server.HELP)
+            0
+        }
+        .Render { .. } => {
+            std.sys.Stdio.eprintln("Error: this server can't make videos")
+            1
+        }
+        .Serve(dev) => {
+            let log = mk.server.Log.from_env()
+            let ended = provide { std.os.Libc, mk.native.Crypto, mk.native.Sock, mk.native.Client, std.tasks.PoolTasks } { try serve(dev, log) }
+            match ended {
+                .Ok(_) => 0
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("Error: ${e.message}")
+                    1
+                }
+            }
+        }
+    }
+}
+
+/// Runs the server until it is told to stop.
+priv fn serve(dev: bool, log: mk.server.Log)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Process, std.os.Libc, mk.native.Crypto, mk.native.Sock, mk.native.Client, std.tasks.Tasks }
+    fails { mk.server.ConfigError } {
+    let c = mk.server.Config.from_env(dev)?
+    for w in c.warnings { log.warn(w, []) }
+    // Before the first thread starts, so that no thread is interrupted by one.
+    std.sys.Process.ignore_sigpipe()
+    let signals = std.sys.Signals.open([.Term, .Int]) catch { e => fail failed("could not watch for signals", e) }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+
+    let tcp_at: Vec<std.sys.SocketAddr> = []
+    if c.tcp_advertise_host is .Some(host) { tcp_at = mk.server.resolve(host)? }
+    let udp_at: Vec<std.sys.SocketAddr> = []
+    for host in c.udp_advertise_hosts { for a in mk.server.resolve(host)? { udp_at.push(a) } }
+    let media = mk.server.open_media(c, udp_at, tcp_at, log) catch { e => fail failed("could not open media ports", e) }
+    let http_fd = mk.server.listen_tcp(c.bind) catch { e => fail failed("could not open ${c.bind.text()}", e) }
+    let address = mk.server.socket_address(http_fd, false) ?? c.bind
+
+    let .Some(dtls) = mk.native.Crypto.dtls_ctx_new() else { fail mk.server.ConfigError { message: "could not create a DTLS certificate" } }
+    let fingerprint: [u8; 32] = [0; 32]
+    mk.native.Crypto.dtls_ctx_fingerprint(dtls, mut fingerprint)
+    let core = mk.core.CoreConfig {
+        udp_fd: media.udp_fd, dtls, fingerprint, sends_checks: c.stun_server is .Some(_),
+        unix_offset_us: std.num.max(std.time.wall_ns(), 0).to_u64() / 1_000 - mk.now_us(), reconnect_grace_us: 20_000_000,
+        ice_servers: c.static_ice_servers.clone(), turn_urls: c.turn_urls.clone(), turn_secret: c.turn_secret.clone(),
+        turn_ttl_secs: mk.server.TURN_LIFETIME_SECS,
+        // A room can name an address of its own.
+        hooks_on: true, log,
+    }
+
+    let workers = if c.workers > 0 { c.workers } else { std.num.clamp(cpu_limit(), 1, 8) }
+    let front = mk.server.Front.new(http_fd, media.tcp_fd, c) catch { e => fail failed("could not start", e) }
+    let waker = front.waker() catch { e => fail failed("could not start", e) }
+    let x = new_wires(workers, move waker, media.candidates)
+
+    scope {
+        let hooks = fork { mk.server.run_hooks(x, c) }
+        let others: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..workers { others.push(fork { mk.core.run_shard(x, core, i.to_u32()) }) }
+        others.push(fork { read_udp(x, core, c, log) })
+        if c.tcp_advertise_host is .Some(host) { others.push(fork { mk.server.follow_address(x, host, tcp_at, log) }) }
+
+        log.info("MeetKit is ready", [("address", address.text()), ("role", role_name(c.role))])
+        let served = try front.run(x, c, log, signals, STOP_LIMIT)
+        if served is .Err(e) { log.error("the server failed", [("error", e.kind.message())]) }
+        // Losing the last events would leave your backend waiting for them.
+        x.hooks.close()
+        let deadline = std.sys.Clock.now() + 4_000_000_000
+        while !hooks.is_finished() && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
+        // Not by returning: that would wait for a worker whose rooms didn't close in time.
+        std.sys.Process.exit(if served is .Ok(_) { 0 } else { 1 })
+        hooks.join_ok()
+        for t in move others { t.join_ok() }
+    }
+    free_wires(move x)
+}
+
+priv fn read_udp(x: mk.core.Wires, core: mk.core.CoreConfig, c: mk.server.Config, log: mk.server.Log)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, mk.native.Crypto } {
+    if (try mk.server.run_reader(x, core, c, log)) is .Err(e) { log.error("media over UDP failed", [("error", e.kind.message())]) }
+}
+
+priv fn failed(what: str, e: std.sys.IoError) -> mk.server.ConfigError {
+    mk.server.ConfigError { message: "$what: ${e.kind.message()}" }
+}
+
+priv fn role_name(r: mk.proto.ServerRole) -> str {
+    match r { .All => "All", .Rtc => "Rtc", .Recorder => "Recorder" }
+}
+
+pub fn new_wires(workers: u64, move waker: std.sys.Waker, candidates: [mk.rtc.LocalCandidate]) -> mk.core.Wires {
+    let shards: Vec<mk.core.Inbox> = []
+    for _ in 0..workers {
+        shards.push(mk.core.Inbox { chan: std.sync.Channel.new(0), queued: std.sync.Atomic.new(0), rooms: std.sync.Atomic.new(0) })
+    }
+    mk.core.Wires {
+        shards: move shards, front: std.sync.Channel.new(0), front_waker: move waker, hooks: std.sync.Channel.new(0),
+        routes: std.sync.Mutex.new(mk.core.Routes.new()), candidates: std.sync.Mutex.new(candidates.to_vec()),
+        counters: mk.core.Counters {
+            bytes_in: std.sync.Atomic.new(0), bytes_out: std.sync.Atomic.new(0), dropped: std.sync.Atomic.new(0),
+            participants: std.sync.Atomic.new(0), tracks: std.sync.Atomic.new(0),
+        },
+        stopping: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn free_wires(move x: mk.core.Wires) {
+    let mk.core.Wires { shards, front, front_waker, hooks, routes, candidates, .. } = move x
+    for inbox in move shards {
+        let mk.core.Inbox { chan, .. } = move inbox
+        chan.release()
+    }
+    front.release()
+    front_waker.release()
+    hooks.release()
+    let _ = std.sync.Mutex.into_inner(move routes)
+    let _ = std.sync.Mutex.into_inner(move candidates)
+}
+
+/// How many CPUs this process may use: those it may run on, or fewer when its container has a
+/// smaller share.
+priv fn cpu_limit() -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let n = std.os.cpu_count()
+    let own = std.sys.Fs.read_text("/proc/self/cgroup") ?? ""
+    for line in own.lines() {
+        if !line.starts_with("0::/") { continue }
+        // Every group above counts too.
+        let path = line[3..].clone()
+        while true {
+            let limit: Option<str> = try std.sys.Fs.read_text("/sys/fs/cgroup$path/cpu.max")
+            if limit is .Some(text) && cpu_share(text) is .Some(share) { n = std.num.min(n, share) }
+            let cut = std.bytes.rfind_byte(path, '/') ?? 0
+            if path.len() == 0 { break }
+            path = path[..cut].clone()
+        }
+    }
+    n
+}
+
+/// Whole CPUs in a `cpu.max` file: microseconds of CPU time, then the period they are for.
+priv fn cpu_share(text: str) -> Option<u64> {
+    let parts = text.trim().split(" ")
+    if parts.len() != 2 { return .None }
+    let .Some(quota) = (try std.num.parse_u64(parts[0])).ok() else { return .None }
+    let .Some(period) = (try std.num.parse_u64(parts[1])).ok() else { return .None }
+    if period == 0 { return .None }
+    .Some(std.num.max(quota / period, 1))
+}
+
+test "a container's share of the CPUs" {
+    assert cpu_share("max 100000\n") == .None
+    assert cpu_share("250000 100000\n") == .Some(2)
+    assert cpu_share("50000 100000\n") == .Some(1)
+    assert cpu_share("") == .None
+}

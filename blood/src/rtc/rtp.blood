@@ -1,0 +1,289 @@
+/// RTP packets: headers with their extensions, and which kind of packet a datagram is.
+namespace mk.rtc
+
+pub const RTP_HEADER: u64 = 12
+
+@derive(Copy, Eq)
+pub enum PacketKind { Stun, Dtls, Rtp, Rtcp, Unknown }
+
+/// Tells the protocols on our one port apart by their first bytes (RFC 7983, RFC 5761).
+@inline pub fn packet_kind(data: [u8]) -> PacketKind {
+    if data.len() < 3 { return .Unknown }
+    let first = data[0]
+    if first >= 128 && first < 192 {
+        let pt = data[1] & 0x7f
+        return if pt >= 64 && pt < 96 { .Rtcp } else { .Rtp }
+    }
+    if first >= 20 && first < 64 { return .Dtls }
+    if first < 2 && data.len() >= STUN_HEADER { .Stun } else { .Unknown }
+}
+
+/// The numbers agreed for the header extensions we know, 1 to 16. 0 if not agreed.
+@derive(Copy, Eq)
+pub struct RtpExtIds {
+    pub audio_level: u8 = 0
+    pub transport_cc: u8 = 0
+    pub mid: u8 = 0
+    pub rid: u8 = 0
+    pub repaired_rid: u8 = 0
+}
+
+/// Only the two-byte form can carry numbers above 14.
+priv fn RtpExtIds.needs_two_bytes(x: RtpExtIds) -> bool {
+    x.audio_level > 14 || x.transport_cc > 14 || x.mid > 14 || x.rid > 14 || x.repaired_rid > 14
+}
+
+/// Bytes `at..at + len` of a packet. Empty if there is nothing.
+@derive(Copy, Eq)
+pub struct ByteSpan { pub at: u32 = 0, pub len: u32 = 0 }
+
+@inline pub fn ByteSpan.is_empty(s: ByteSpan) -> bool { s.len == 0 }
+@inline pub fn ByteSpan.of(s: ByteSpan, data: [u8]) -> [u8] from { data } { data[s.at.to_u64()..s.at.to_u64() + s.len.to_u64()] }
+
+@derive(Copy)
+pub struct RtpHeader {
+    pub marker: bool
+    /// The payload ends with padding. See `rtp_payload_len`.
+    pub padding: bool
+    pub pt: u8
+    pub seq: u16
+    pub timestamp: u32
+    pub ssrc: u32
+    /// Where the payload starts: the header's length.
+    pub payload_at: u32
+    /// dBov, 0 to -127.
+    pub audio_level: Option<i8>
+    pub voice_activity: Option<bool>
+    pub transport_cc: Option<u16>
+    /// Always valid UTF-8, as are the next two.
+    pub mid: ByteSpan
+    pub rid: ByteSpan
+    pub repaired_rid: ByteSpan
+}
+
+/// Reads the header, which SRTP leaves readable. `None` if it isn't RTP or doesn't fit.
+pub fn parse_rtp(data: [u8], ids: RtpExtIds) -> Option<RtpHeader> {
+    if data.len() < RTP_HEADER || (data[0] & 0xc0) != 0x80 { return .None }
+    let at = RTP_HEADER + (data[0] & 0x0f).to_u64() * 4
+    let h = RtpHeader {
+        marker: (data[1] & 0x80) != 0, padding: (data[0] & 0x20) != 0, pt: data[1] & 0x7f,
+        seq: std.bytes.load_u16_be(data, 2), timestamp: std.bytes.load_u32_be(data, 4), ssrc: std.bytes.load_u32_be(data, 8),
+        payload_at: 0, audio_level: .None, voice_activity: .None, transport_cc: .None,
+        mid: ByteSpan {}, rid: ByteSpan {}, repaired_rid: ByteSpan {},
+    }
+    if at > data.len() { return .None }
+    if (data[0] & 0x10) != 0 {
+        if data.len() - at < 4 { return .None }
+        let profile = std.bytes.load_u16_be(data, at)
+        let end = at + 4 + std.bytes.load_u16_be(data, at + 2).to_u64() * 4
+        if end > data.len() { return .None }
+        if profile == 0xbede {
+            parse_extensions(mut h, data, at + 4, end, ids, false)
+        } else if (profile & 0xfff0) == 0x1000 {
+            parse_extensions(mut h, data, at + 4, end, ids, true)
+        } else {
+            return .None
+        }
+        at = end
+    }
+    h.payload_at = at.to_u32()
+    .Some(h)
+}
+
+/// Reads elements until the end or the first that doesn't fit. Those before it still count.
+priv fn parse_extensions(mut h: RtpHeader, data: [u8], from: u64, end: u64, ids: RtpExtIds, two_bytes: bool) {
+    let at = from
+    while at < end {
+        let first = data[at]
+        if first == 0 {
+            // Padding between elements.
+            at += 1
+            continue
+        }
+        let id = if two_bytes { first } else { first >> 4 }
+        let len = (first & 0x0f).to_u64() + 1
+        if two_bytes {
+            if end - at < 2 { return }
+            len = data[at + 1].to_u64()
+            at += 2
+        } else {
+            // 15 is reserved and ends the list.
+            if id == 15 { return }
+            at += 1
+        }
+        if len > end - at { return }
+        if id != 0 && len > 0 {
+            if id == ids.audio_level {
+                h.audio_level = .Some(0i8 - (data[at] & 0x7f).to_i8())
+                h.voice_activity = .Some((data[at] & 0x80) != 0)
+            } else if id == ids.transport_cc {
+                if len >= 2 { h.transport_cc = .Some(std.bytes.load_u16_be(data, at)) }
+            } else if id == ids.mid || id == ids.rid || id == ids.repaired_rid {
+                if std.bytes.is_valid_utf8(data[at..at + len]) {
+                    let name = ByteSpan { at: at.to_u32(), len: len.to_u32() }
+                    if id == ids.mid { h.mid = name } else if id == ids.rid { h.rid = name } else { h.repaired_rid = name }
+                }
+            }
+        }
+        at += len
+    }
+}
+
+/// Length of a decrypted payload without its padding. `None` if the padding is longer than the
+/// payload.
+pub fn rtp_payload_len(h: RtpHeader, payload: [u8]) -> Option<u64> {
+    let len = payload.len()
+    if !h.padding || len == 0 { return .Some(len) }
+    let pad = payload[len - 1].to_u64()
+    if pad > len { .None } else { .Some(len - pad) }
+}
+
+/// What goes into the header of a packet we send.
+@derive(Copy)
+pub struct RtpOut {
+    pub pt: u8
+    pub marker: bool = false
+    pub padding: bool = false
+    pub seq: u16
+    pub timestamp: u32
+    pub ssrc: u32
+    /// Written only together with `voice_activity`.
+    pub audio_level: Option<i8> = .None
+    pub voice_activity: Option<bool> = .None
+    pub transport_cc: Option<u16> = .None
+}
+
+/// Appends a header and returns its length. Extensions without an agreed number are left out,
+/// and so is an empty `mid`.
+pub fn write_rtp_header(mut out: std.bytes.Bytes, h: RtpOut, ids: RtpExtIds, mid: str) -> u64 {
+    let start = out.len()
+    out.push_byte(if h.padding { 0xb0 } else { 0x90 })
+    out.push_byte(h.pt & 0x7f | (if h.marker { 0x80u8 } else { 0u8 }))
+    out.push_u16_be(h.seq)
+    out.push_u32_be(h.timestamp)
+    out.push_u32_be(h.ssrc)
+    let two_bytes = ids.needs_two_bytes()
+    out.push_u16_be(if two_bytes { 0x1000 } else { 0xbede })
+    out.push_u16_be(0)
+    let from = out.len()
+    // In the order of their numbers.
+    let last: u8 = 0
+    for _ in 0..3 {
+        let next = next_extension(ids, last)
+        if next == 0 { break }
+        last = next
+        if next == ids.audio_level {
+            if h.audio_level is .Some(level) && h.voice_activity is .Some(voice) {
+                push_extension_head(mut out, next, 1, two_bytes)
+                let below = (if level < 0 { 0i64 - level.to_i64() } else { level.to_i64() }).to_u8() & 0x7f
+                out.push_byte(if voice { below | 0x80 } else { below })
+            }
+        } else if next == ids.transport_cc {
+            if h.transport_cc is .Some(seq) {
+                push_extension_head(mut out, next, 2, two_bytes)
+                out.push_u16_be(seq)
+            }
+        } else if mid.len() > 0 && mid.len() <= 16 {
+            push_extension_head(mut out, next, mid.len(), two_bytes)
+            out.push_str(mid)
+        }
+    }
+    for _ in 0..(4 - (out.len() - from) % 4) % 4 { out.push_byte(0) }
+    out.put_u16_be(from - 2, ((out.len() - from) / 4).to_u16())
+    out.len() - start
+}
+
+/// The lowest number above `last` among the extensions we send, 0 if there is none.
+priv fn next_extension(ids: RtpExtIds, last: u8) -> u8 {
+    let best: u8 = 0
+    if ids.audio_level > last { best = ids.audio_level }
+    if ids.transport_cc > last && (best == 0 || ids.transport_cc < best) { best = ids.transport_cc }
+    if ids.mid > last && (best == 0 || ids.mid < best) { best = ids.mid }
+    best
+}
+
+@inline priv fn push_extension_head(mut out: std.bytes.Bytes, id: u8, len: u64, two_bytes: bool) {
+    if two_bytes {
+        out.push_byte(id)
+        out.push_byte(len.to_u8())
+    } else {
+        out.push_byte(id << 4 | (len - 1).to_u8())
+    }
+}
+
+/// Appends a payload of nothing but padding, for packets that only probe the network. `len` is
+/// rounded up to whole blocks of 16 and kept within 16 to 240. The header needs `padding`.
+pub fn write_padding(mut out: std.bytes.Bytes, len: u64) {
+    let size: u64 = if len > 240 { 240 } else if len == 0 { 16 } else { (len + 15) / 16 * 16 }
+    out.resize(out.len() + size, 0)
+    out.set(out.len() - 1, size.to_u8())
+}
+
+/// Extends a 16-bit sequence number to the closest one around `previous`.
+@inline pub fn extend_u16(previous: Option<u64>, seq: u16) -> u64 { extend(previous, seq.to_u64(), 16) }
+
+/// The same for 32-bit numbers, such as RTP timestamps.
+@inline pub fn extend_u32(previous: Option<u64>, value: u32) -> u64 { extend(previous, value.to_u64(), 32) }
+
+/// A number from before the first turn becomes a huge one, close to the end of its range.
+@overflow(wrap)
+priv fn extend(previous: Option<u64>, value: u64, bits: u32) -> u64 {
+    let .Some(last) = previous else { return value }
+    let half = 1u64 << (bits - 1)
+    let turn = last >> bits
+    let low = last & ((1u64 << bits) - 1)
+    if low < half {
+        if value > half + low { turn = (turn - 1) & (18_446_744_073_709_551_615u64 >> bits) }
+    } else if low - half > value {
+        turn += 1
+    }
+    (turn << bits) + value
+}
+
+/// Remembers which of the last 128 sequence numbers arrived, against packets sent again by an
+/// attacker. Ask with `accepts`, and `add` only what proved authentic.
+@derive(Copy)
+pub struct ReplayWindow {
+    priv highest: u64
+    /// Bit `i` stands for `highest - i`, `far` for 64 and more.
+    priv near: u64
+    priv far: u64
+}
+
+/// `seq` is the first number seen. It counts as arrived.
+pub fn ReplayWindow.starting(seq: u64) -> ReplayWindow { ReplayWindow { highest: seq, near: 1, far: 0 } }
+
+/// Refuses everything up to and including `seq`.
+pub fn ReplayWindow.after(seq: u64) -> ReplayWindow {
+    ReplayWindow { highest: seq, near: 18_446_744_073_709_551_615, far: 18_446_744_073_709_551_615 }
+}
+
+pub fn ReplayWindow.accepts(w: ReplayWindow, seq: u64) -> bool {
+    if seq > w.highest { return true }
+    let age = w.highest - seq
+    if age < 64 { return (w.near >> age & 1) == 0 }
+    age < 128 && (w.far >> (age - 64) & 1) == 0
+}
+
+pub fn ReplayWindow.add(mut w: ReplayWindow, seq: u64) {
+    if seq > w.highest {
+        let step = seq - w.highest
+        w.highest = seq
+        if step >= 128 {
+            w.near = 1
+            w.far = 0
+        } else if step >= 64 {
+            w.far = w.near << (step - 64)
+            w.near = 1
+        } else {
+            w.far = w.far << step | w.near >> (64 - step)
+            w.near = w.near << step | 1
+        }
+        return
+    }
+    let age = w.highest - seq
+    if age < 64 { w.near |= 1u64 << age } else if age < 128 { w.far |= 1u64 << (age - 64) }
+}
+
+/// Highest number seen, to extend the next one from.
+@inline pub fn ReplayWindow.last(w: ReplayWindow) -> u64 { w.highest }

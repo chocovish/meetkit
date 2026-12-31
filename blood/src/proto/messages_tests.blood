@@ -1,0 +1,43 @@
+namespace mk.proto
+
+test "envelopes parse with and without an id" {
+    let e = ClientEnvelope.parse("{\"id\":4,\"type\":\"raiseHand\",\"raised\":true}")?
+    assert e.id == .Some(4)
+    assert e.message is .RaiseHand(true)
+    let l = ClientEnvelope.parse("{\"type\":\"leave\"}")?
+    assert l.id == .None
+    assert l.message is .Leave
+}
+
+test "nested moderation parses" {
+    let e = ClientEnvelope.parse("{\"type\":\"moderate\",\"action\":{\"type\":\"setRole\",\"identity\":\"bob\",\"role\":\"cohost\"}}")?
+    let .Moderate(action) = e.message else { fail std.NotFound {} }
+    let .SetRole { identity, role } = action else { fail std.NotFound {} }
+    assert identity == "bob"
+    assert role == Role.CoHost
+}
+
+test "defaults and unknown fields" {
+    let c = std.json.decode<RoomConfig>("{\"audioSlots\":5}")?
+    assert c.audio_slots == 5
+    assert c.departure_timeout == 20
+    assert c.codecs.len() == 2
+    assert (try std.json.decode<RoomConfig>("{\"nope\":5}")).is_err()
+    let j = ClientEnvelope.parse("{\"type\":\"join\",\"token\":\"t\",\"protocol\":1,\"extra\":{}}")?
+    let .Join { auto_subscribe, .. } = j.message else { fail std.NotFound {} }
+    assert auto_subscribe == AutoSubscribe.All
+}
+
+test "server messages match what the Rust server writes" {
+    assert std.json.encode(ServerMessage.Ack { id: 3, error: .None, created: .Some("x") }) == "{\"type\":\"ack\",\"id\":3,\"created\":\"x\"}"
+    assert std.json.encode(ServerMessage.ForceMuted { sid: "a", by: .None }) == "{\"type\":\"forceMuted\",\"sid\":\"a\",\"by\":null}"
+    assert std.json.encode(ServerMessage.Pong(1.5)) == "{\"type\":\"pong\",\"t\":1.5}"
+    assert std.json.encode(ServerMessage.Waiting) == "{\"type\":\"waiting\"}"
+}
+
+test "storage keeps the key name region" {
+    let t = std.json.decode<StorageTarget>("{\"type\":\"s3\",\"endpoint\":\"e\",\"bucket\":\"b\",\"region\":\"auto\",\"accessKey\":\"a\",\"secretKey\":\"s\"}")?
+    let .S3 { r#region, path_style, .. } = t else { fail std.NotFound {} }
+    assert r#region == "auto"
+    assert path_style
+}

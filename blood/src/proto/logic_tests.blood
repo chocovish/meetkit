@@ -1,0 +1,147 @@
+namespace mk.proto
+
+priv fn claims() -> Claims {
+    Claims { iss: "key", sub: "alice", exp: 1_000, grants: Grants { room: .Some("r"), room_join: true } }
+}
+
+priv fn keys() -> Vec<ApiKey> { [ApiKey { key: "other", secret: "no" }, ApiKey { key: "key", secret: "secret" }] }
+
+priv fn error_of(token: str, now: u64) -> Option<TokenError> { (try verify_token(token, now, keys())).err() }
+
+test "tokens round trip" {
+    let c = claims()
+    c.attributes.insert("team", "blue")
+    c.grants.role = .Some(.CoHost)
+    c.grants.can_publish_sources = .Some([.Microphone])
+    let back = verify_token(sign_token(c, "secret"), 900, keys())?
+    assert std.json.encode(back) == std.json.encode(c)
+}
+
+test "a token has the JSON the Rust server writes" {
+    let token = sign_token(claims(), "secret")
+    let parts = token.split(".")
+    let body = std.enc.base64_decode_vec(parts[1], .UrlNoPad)?.into_str()?
+    assert body == "{\"iss\":\"key\",\"sub\":\"alice\",\"exp\":1000,\"grants\":{\"room\":\"r\",\"roomJoin\":true}}"
+}
+
+test "a token made elsewhere verifies" {
+    // From https://jwt.io's example algorithm: HS256 over these exact bytes with the secret "secret".
+    let head = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJrZXkiLCJzdWIiOiJib2IiLCJleHAiOjEwMDAsImV4dHJhIjpbXX0"
+    let mac = std.enc.base64_str(std.crypto.hmac_sha256("secret", head), .UrlNoPad)
+    let c = verify_token("$head.$mac", 900, keys())?
+    assert c.sub == "bob"
+}
+
+test "wrong secrets, expired and future tokens are refused" {
+    assert error_of(sign_token(claims(), "other"), 900) == .Some(.Signature)
+    let t = sign_token(claims(), "secret")
+    assert error_of(t, 1_030).is_none()
+    assert error_of(t, 1_031) == .Some(.Expired)
+    let future = claims()
+    future.nbf = .Some(500)
+    assert error_of(sign_token(future, "secret"), 400) == .Some(.NotYetValid)
+    let unknown = claims()
+    unknown.iss = "x"
+    assert error_of(sign_token(unknown, "secret"), 900) == .Some(.UnknownKey)
+    // Times at the end of the range must not trap.
+    let forever = claims()
+    forever.exp = std.u64.MAX
+    forever.nbf = .Some(0)
+    assert error_of(sign_token(forever, "secret"), 900).is_none()
+}
+
+test "unsigned and tampered tokens are refused" {
+    let parts = sign_token(claims(), "secret").split(".")
+    let none = std.enc.base64_str("{\"alg\":\"none\"}", .UrlNoPad)
+    assert error_of("$none.${parts[1]}.", 900) == .Some(.Algorithm)
+    let admin = claims()
+    admin.grants.room_admin = true
+    let forged = sign_token(admin, "x").split(".")
+    assert error_of("${parts[0]}.${forged[1]}.${parts[2]}", 900) == .Some(.Signature)
+    assert error_of("${parts[0]}.${parts[1]}.", 900) == .Some(.Signature)
+    for junk in ["", ".", "..", "a.b", "a.b.c", "a.b.c.d", "é.é.é"] { assert error_of(junk, 900) == .Some(.Malformed) }
+    assert TokenError.Expired.message() == "token has expired"
+}
+
+test "empty JSON is a valid grid recording" {
+    let o = std.json.decode<RecordingOptions>("{}")?
+    assert o.layout is .Grid
+    o.validate()?
+}
+
+test "unsafe paths are refused" {
+    for p in ["../x", "a/../b", "/etc/x", "a//b", "C:/x", "a\\b", "", "a/./b", "a\nb", "a/"] {
+        assert (try validate_path(p)).is_err()
+    }
+    validate_path("videos/org/video/original.mp4")?
+    let e = (try validate_path("a/../b")).err()
+    assert e is .Some(r) && r.reason == "invalid path \"a/../b\""
+}
+
+test "bad recording options are refused" {
+    let bad: Vec<RecordingOptions> = [
+        RecordingOptions { width: 1921 },
+        RecordingOptions { fps: 0 },
+        RecordingOptions { background: "red" },
+        RecordingOptions { file: false },
+        RecordingOptions { mode: .Source },
+        RecordingOptions { solo_audio: true },
+        RecordingOptions { layout: .Custom([]) },
+        RecordingOptions { layout: .Custom([CustomTile { x: 0.5, y: 0.0, width: 0.6, height: 1.0, content: .ScreenShare }]) },
+        RecordingOptions { hls: true },
+        RecordingOptions { raw_path: .Some("../x") },
+        RecordingOptions { mode: .Raw, raw_path: .Some("x") },
+        RecordingOptions { webhook_url: .Some("ftp://x") },
+    ]
+    for o in bad { assert (try o.validate()).is_err() }
+    RecordingOptions { layout: .Custom([CustomTile { x: 0.0, y: 0.0, width: 1.0, height: 1.0, content: .ScreenShare }]) }.validate()?
+}
+
+test "colours parse" {
+    assert parse_color("#1a2B3c") == .Some([0x1a, 0x2b, 0x3c])
+    for s in ["#12345", "#1234567", "123456", "#12345g", "#1234é"] { assert parse_color(s).is_none() }
+}
+
+test "webhook addresses" {
+    validate_webhook_url("https://example.com/hook?x=1")?
+    validate_webhook_url("http://10.0.0.1:8080")?
+    for u in ["", "example.com", "https://", "https:///x", "http://a b", "http://a\n"] {
+        assert (try validate_webhook_url(u)).is_err()
+    }
+}
+
+test "rooms are checked before they are made" {
+    validate_room("standup", RoomConfig {})?
+    let long = "x".repeat(129)
+    for name in ["", long, "a\tb"] {
+        assert !valid_room_name(name)
+        assert (try validate_room(name, RoomConfig {})).is_err()
+    }
+    assert valid_room_name("standup")
+    let bad: Vec<RoomConfig> = [
+        RoomConfig { codecs: [] },
+        RoomConfig { hls_after: 5 },
+        RoomConfig { webhook_url: .Some("nope") },
+        RoomConfig { hls: .Some(RecordingOptions { audio_only: true }) },
+        RoomConfig { auto_record: .Some(AutoRecord { options: RecordingOptions { fps: 1 } }) },
+    ]
+    for c in bad { assert (try validate_room("r", c)).is_err() }
+    // A room's stream and its file are two recordings, so asking for both is fine here.
+    validate_room("r", RoomConfig { hls: .Some(RecordingOptions {}), hls_after: 5 })?
+}
+
+test "ids are random and readable" {
+    provide { mk.native.Crypto, std.sys.Clock.Live } {
+        let (a, b) = (new_id("TR"), new_id("TR"))
+        assert a.starts_with("TR_") && a.len() == 17 && a != b
+        assert now_ms() > 1_700_000_000_000 && now_secs() > 1_700_000_000
+    }
+}
+
+test "TURN credentials match the coturn scheme" {
+    let s = turn_credentials(["turn:x"], "north", 1_433_895_918, "ann")
+    let user = s.username ?? ""
+    assert user.starts_with("1433895918:") && !user.contains("ann") && user.len() == 23
+    assert s.credential == .Some(std.enc.base64_str(std.crypto.hmac_sha1("north", user), .Standard))
+    assert (s.credential ?? "").len() == 28
+}

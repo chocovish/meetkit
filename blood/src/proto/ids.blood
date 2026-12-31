@@ -1,0 +1,23 @@
+/// Ids and the time of day. `std.sys.Clock` and `mk.native.Crypto` can be used from any thread.
+namespace mk.proto
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.time.wall_ns(), 0).to_u64() / 1_000_000 }
+
+/// Seconds since the Unix epoch.
+pub fn now_secs() -> u64 needs { std.sys.Clock } { now_ms() / 1_000 }
+
+const ID_CHARS: str = "abcdefghijkmnpqrstuvwxyz23456789"
+
+/// Short random id with a type prefix, like `TR_k3v9…`.
+pub fn new_id(prefix: str) -> str needs { mk.native.Crypto } {
+    let random: [u8; 14] = [0; 14]
+    mk.native.Crypto.random(mut random)
+    let id = "${prefix}_"
+    for b in random {
+        // There are 32 characters, so all are equally likely.
+        let at = (b & 31).to_u64()
+        id.push(ID_CHARS[at..at + 1])
+    }
+    id
+}

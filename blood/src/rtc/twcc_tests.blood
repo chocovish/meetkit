@@ -1,0 +1,139 @@
+namespace mk.rtc
+
+priv fn sent_log(keep: u64, count: u64, gap: u64) -> (SentLog, u64) {
+    let l = SentLog.new(keep)
+    let now = TT0
+    for i in 0..count {
+        l.add(i, .None, 0, now)
+        now += gap
+    }
+    (l, now)
+}
+
+priv const TT0: u64 = 5_000_000
+
+/// In `Report.deltas`: did not arrive.
+priv const NO_SHOW: i64 = 1_000_000
+
+/// Packets from `base` on, with the time between arrivals in units of 250 us.
+priv struct Report {
+    base: u16
+    reference: u32
+    deltas: Vec<i64>
+}
+
+priv fn steady(base: u16, count: u64) -> Report { Report { base: base, reference: 35, deltas: Vec.filled(count, 10) } }
+
+/// Writes the report, each packet with a chunk of its own, and applies it.
+priv fn apply_report(mut l: SentLog, r: Report, now: u64, mut news: Vec<SentPacket>) -> bool {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(1)
+    out.push_u32_be(2)
+    out.push_u16_be(r.base)
+    out.push_u16_be(r.deltas.len().to_u16())
+    out.push_u32_be(r.reference << 8)
+    for d in r.deltas { out.push_u16_be(if d == NO_SHOW { 1 } else { 0x4001 }) }
+    for d in r.deltas {
+        if d != NO_SHOW { out.push_u16_be((d & 0xffff).to_u16()) }
+    }
+    let data = out.view_of()
+    let .Some(f) = parse_twcc(data, 0, data.len()) else { return false }
+    l.apply(f, data, now, mut news)
+}
+
+priv fn seqs(news: Vec<SentPacket>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for p in news { out.push(p.seq) }
+    out
+}
+
+test "a report gives its packets once, lost ones again" {
+    let (l, now) = sent_log(25, 25, 15)
+    let news: Vec<SentPacket> = Vec.new()
+    let r = steady(0, 8)
+    r.deltas[3] = NO_SHOW
+    assert apply_report(mut l, r, now, mut news)
+    assert seqs(news) == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert news[3].arrived_at.is_none()
+    assert news[2].arrived_at == .Some(now + 35 * 64_000 + 7_500)
+    assert news[4].arrived_at == .Some(now + 35 * 64_000 + 10_000)
+    assert apply_report(mut l, steady(2, 3), now + 50, mut news)
+    assert seqs(news) == [3]
+    assert news[0].heard_at == now + 50
+}
+
+test "arrival times follow the deltas, also backwards" {
+    let (l, now) = sent_log(25, 12, 15)
+    let news: Vec<SentPacket> = Vec.new()
+    let r = Report { base: 0, reference: 1_337, deltas: [10, 15, 7, NO_SHOW, 280, 3, 13, NO_SHOW, NO_SHOW, -37, 32, 89] }
+    assert apply_report(mut l, r, now, mut news)
+    let base = now + 1_337 * 64_000
+    let sums: Vec<u64> = Vec.new()
+    for p in news {
+        if p.arrived_at is .Some(at) { sums.push((at - base) / 250) }
+    }
+    assert sums == [10, 25, 32, 312, 315, 328, 291, 323, 412]
+}
+
+test "reports about forgotten packets" {
+    let (l, now) = sent_log(25, 50, 15)
+    let news: Vec<SentPacket> = Vec.new()
+    assert !apply_report(mut l, steady(0, 8), now, mut news)
+    assert apply_report(mut l, steady(20, 8), now, mut news)
+    assert seqs(news) == [25, 26, 27]
+    assert apply_report(mut l, steady(48, 8), now, mut news)
+    assert seqs(news) == [48, 49]
+    assert !apply_report(mut l, steady(60, 8), now, mut news)
+}
+
+test "a report from before the first packet is ignored" {
+    let (l, now) = sent_log(25, 4, 0)
+    let news: Vec<SentPacket> = Vec.new()
+    assert !apply_report(mut l, steady(65_534, 4), now, mut news)
+    assert news.len() == 0
+    let empty = SentLog.new(25)
+    assert !apply_report(mut empty, steady(0, 4), now, mut news)
+}
+
+test "a report deep in the log" {
+    let (l, now) = sent_log(1_000, 1_000, 15)
+    let news: Vec<SentPacket> = Vec.new()
+    assert apply_report(mut l, steady(990, 8), now, mut news)
+    assert seqs(news) == [990, 991, 992, 993, 994, 995, 996, 997]
+}
+
+test "loss and round trip time" {
+    let (l, now) = sent_log(25, 9, 15_000)
+    assert l.loss(150_000, now).is_none()
+    assert l.rtt().is_none()
+    now += 5_000
+    let news: Vec<SentPacket> = Vec.new()
+    let r = steady(0, 9)
+    r.deltas[0] = NO_SHOW
+    r.deltas[4] = NO_SHOW
+    r.deltas[6] = NO_SHOW
+    assert apply_report(mut l, r, now, mut news)
+    let .Some(loss) = l.loss(150_000, now + 20_000) else { fail std.NotFound {} }
+    assert loss == 0.25f32
+    assert l.rtt() == .Some(20_000)
+}
+
+test "extending sequence numbers" {
+    assert twcc_extend(0, 1) == 1
+    assert twcc_extend(65_535, 0) == 65_536
+    assert twcc_extend(65_500, 2) == 65_538
+    assert twcc_extend(2, 1) == 1
+    assert twcc_extend(65_538, 1) == 65_537
+    assert twcc_extend(3, 3) == 3
+    assert twcc_extend(65_500, 65_500) == 65_500
+    assert twcc_extend(0, 32_769) == std.u64.MAX - 32_766
+}
+
+test "arrival times go on when the reference time turns over" {
+    let (l, now) = sent_log(25, 8, 15)
+    let news: Vec<SentPacket> = Vec.new()
+    assert apply_report(mut l, Report { base: 0, reference: 0xff_ffff, deltas: [0, 256] }, now, mut news)
+    let before = news[1].arrived_at ?? 0
+    assert apply_report(mut l, Report { base: 2, reference: 1, deltas: [0] }, now, mut news)
+    assert news[0].arrived_at == .Some(before + 64_000)
+}

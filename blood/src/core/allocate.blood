@@ -1,0 +1,96 @@
+/// Shares a viewer's bandwidth between the videos they are watching.
+namespace mk.core
+
+/// One video a viewer wants.
+pub struct Request {
+    /// Higher goes first.
+    pub priority: u8
+    /// Expected bits per second of each layer, smallest first.
+    pub rates: Vec<u64>
+    /// Best layer worth sending for the size on screen.
+    pub max_layer: u64
+    /// Layer being sent now, used to avoid flapping.
+    pub current: Option<u64>
+}
+
+pub struct Allocation {
+    /// Layer per request, in order. `.None` means paused.
+    pub layers: Vec<Option<u64>>
+    /// Rate needed for everyone's best layer.
+    pub ideal: u64
+    /// Rate needed for the next upgrade, or `ideal` when nothing is missing.
+    pub next_step: u64
+}
+
+/// Extra room required before moving up, so an estimate hovering at the edge doesn't flap.
+const UPGRADE_MARGIN: f64 = 1.10
+
+priv fn fits(budget: u64, need: u64, holding: bool) -> bool {
+    need.to_f64() * (if holding { 1.0 } else { UPGRADE_MARGIN }) <= budget.to_f64()
+}
+
+priv fn Request.top(r: Request) -> u64 { std.num.min(r.max_layer, r.rates.len() - 1) }
+
+/// Everyone gets their smallest layer first, in priority order. What is left buys upgrades, one
+/// step at a time, again in priority order.
+pub fn allocate(budget: u64, requests: [Request]) -> Allocation {
+    // Highest priority first, and in the order given within one. There are at most a few dozen.
+    let order: Vec<u64> = Vec.with_capacity(requests.len())
+    for i in 0..requests.len() {
+        if requests[i].rates.is_empty() { continue }
+        order.push(i)
+        let at = order.len() - 1
+        while at > 0 && requests[order[at - 1]].priority < requests[i].priority {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = i
+    }
+
+    let layers: Vec<Option<u64>> = Vec.filled(requests.len(), .None)
+    let ideal: u64 = 0
+    let used: u64 = 0
+    let next_step: Option<u64> = .None
+    for i in order {
+        let r: view Request = requests[i]
+        ideal += r.rates[r.top()]
+        let need = used + r.rates[0]
+        if fits(budget, need, r.current.is_some()) {
+            layers[i] = .Some(0)
+            used = need
+        } else if next_step.is_none() {
+            next_step = .Some(need)
+        }
+    }
+    let upgraded = true
+    while upgraded {
+        upgraded = false
+        for i in order {
+            let r: view Request = requests[i]
+            let .Some(at) = layers[i] else { continue }
+            if at >= r.top() { continue }
+            let (next, now) = (r.rates[at + 1], r.rates[at])
+            let need = used + (if next > now { next - now } else { 0 })
+            if fits(budget, need, r.current is .Some(c) && c > at) {
+                layers[i] = .Some(at + 1)
+                used = need
+                upgraded = true
+            } else if next_step.is_none() {
+                next_step = .Some(need)
+            }
+        }
+    }
+    Allocation { layers: move layers, ideal, next_step: std.num.min(next_step ?? ideal, ideal) }
+}
+
+/// Smallest layer that still looks sharp at the given size.
+pub fn layer_for_size(layers: [mk.proto.Layer], width: u32, height: u32) -> u64 {
+    // A tile a little larger than the layer is fine; scaling up by 20% is hard to notice.
+    let grow: f32 = 1.2
+    for i in 0..layers.len() {
+        if layers[i].width.to_f32() * grow >= width.to_f32() || layers[i].height.to_f32() * grow >= height.to_f32() {
+            return i
+        }
+    }
+    if layers.len() > 0 { layers.len() - 1 } else { 0 }
+}

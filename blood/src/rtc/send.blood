@@ -1,0 +1,461 @@
+/// What a connection sends: media in the order and at the pace of `Egress`, packets again that were
+/// asked for, padding, and reports.
+namespace mk.rtc
+
+/// Packets kept to be sent again, and for how long.
+priv const CACHE_PACKETS: u64 = 1_024
+priv const CACHE_AGE: u64 = 3_000_000
+/// Share of what a line sends that may be repeats. Above it requests are dropped.
+priv const RESEND_SHARE: f32 = 0.5
+priv const RESEND_SHARE_INTERVAL: u64 = 50_000
+/// To fill up, an old packet is better than a blank one if this much is wanted.
+priv const BLANK_BELOW: u32 = 50
+/// Largest payload repeated to fill up: packets are at most 1,280 bytes, of which 80 are headers.
+priv const FILL_PAYLOAD: u64 = 1_200
+/// An RTCP packet of 1,150 bytes before encryption.
+priv const RTCP_SPACE: u64 = 1_128
+priv const TWCC_SPACE: u64 = 1_050
+priv const AUDIO_REPORT_INTERVAL: u64 = 5_000_000
+priv const VIDEO_REPORT_INTERVAL: u64 = 1_000_000
+priv const NACK_INTERVAL: u64 = 33_000
+priv const TWCC_INTERVAL: u64 = 50_000
+priv const DLRR_ITEMS: u64 = 50
+/// Seconds from 1900, where NTP starts, to 1970.
+priv const NTP_1970: u64 = 2_208_988_800
+
+@derive(Copy)
+pub struct Waiting { pub at: u64, pub w: Write }
+
+/// A packet somebody asked for, of `size` bytes.
+@derive(Copy)
+pub struct Resend { pub at: u64, pub seq: u64, pub size: u64 }
+
+/// An m-line that we send on.
+pub struct TxLine {
+    pub line: u32
+    pub queue: u32
+    pub ssrc: u32
+    /// For repeats, 0 without.
+    pub rtx: u32
+    mid: str
+    cname: str
+    audio: bool
+    ids: RtpExtIds
+    pub waiting: std.VecDeque<Waiting>
+    pub resends: std.VecDeque<Resend>
+    cache: RtxCache
+    rtx_seq: u64 = 0
+    sent: ByteHistory
+    resent: ByteHistory
+    share: f32 = 0.0
+    share_at: u64 = 0
+    /// Payload type whose repeats carry padding: the last one sent.
+    padding_pt: Option<u8>
+    /// Payload type of packets that only probe.
+    probe_pt: u8
+    packets: u32 = 0
+    octets: u32 = 0
+    /// RTP time and capture time of the last packet.
+    pub last_time: Option<(u32, u64)> = .None
+    /// Of what was sent last, 0 before that.
+    clock: u32 = 0
+    pub report_due: u64 = 0
+    rtt: Option<u64> = .None
+    /// The other side knows which line the SSRC belongs to.
+    acked: bool = false
+    asked_keyframe: bool = false
+}
+
+pub fn TxLine.new(line: u32, queue: u32, l: MediaLine, padding_pt: Option<u8>, probe_pt: u8) -> TxLine {
+    TxLine {
+        line, queue, ssrc: l.ssrc, rtx: l.rtx, mid: l.mid.clone(), cname: l.cname(), audio: l.kind == .Audio, ids: l.ids,
+        waiting: std.VecDeque.new(), resends: std.VecDeque.new(), cache: RtxCache.new(CACHE_PACKETS, CACHE_AGE),
+        sent: ByteHistory.new(), resent: ByteHistory.new(), padding_pt: if l.rtx != 0 { padding_pt } else { .None }, probe_pt,
+    }
+}
+
+/// Fills the place of a line that is gone.
+pub fn TxLine.none() -> TxLine {
+    TxLine {
+        line: NONE, queue: PROBE_QUEUE, ssrc: 0, rtx: 0, mid: "", cname: "", audio: true, ids: RtpExtIds {},
+        waiting: std.VecDeque.new(), resends: std.VecDeque.new(), cache: RtxCache.new(CACHE_PACKETS, CACHE_AGE),
+        sent: ByteHistory.new(), resent: ByteHistory.new(), padding_pt: .None, probe_pt: 0,
+    }
+}
+
+/// Gives back all packets.
+pub fn TxLine.clear(mut t: TxLine, mut pool: Pool) {
+    while t.waiting.pop_front() is .Some(x) { pool.release(x.w.payload) }
+    t.resends.clear()
+    t.cache.clear(mut pool)
+}
+
+/// When the oldest packet still in the queue came.
+priv fn TxLine.oldest(t: TxLine) -> u64 {
+    let oldest = NEVER
+    if t.waiting.front() is .Some(x) { oldest = x.at }
+    if t.resends.front() is .Some(x) { oldest = std.num.min(oldest, x.at) }
+    oldest
+}
+
+/// Whether repeats have used up their share.
+priv fn TxLine.repeats_too_much(mut t: TxLine, now: u64) -> bool {
+    if since(now, t.share_at) >= RESEND_SHARE_INTERVAL {
+        let again = t.resent.sum(now)
+        let all = again + t.sent.sum(now)
+        t.share = if all == 0 { 0.0 } else { again.to_f32() / all.to_f32() }
+        t.share_at = now
+    }
+    t.share > RESEND_SHARE
+}
+
+/// Notes which packets were asked for.
+pub fn TxLine.on_nack(mut t: TxLine, pid: u16, blp: u16, now: u64, mut egress: Egress) {
+    let .Some(last) = t.cache.last_seq() else { return }
+    let wanted = NackSeqs { pid, blp }
+    while wanted.next() is .Some(number) {
+        let seq = extend_u16(.Some(last), number)
+        let .Some(x) = t.cache.get(seq) else { continue }
+        // One that waits to be sent counts as sent in the future.
+        if x.resent_at is .Some(at) && since(now, at) < (t.rtt ?? DEFAULT_RTT) { continue }
+        t.cache.resent(seq, NEVER)
+        let size = x.w.payload.len.to_u64()
+        t.resends.push_back(Resend { at: now, seq, size })
+        egress.enqueued(t.queue, size, now)
+    }
+}
+
+/// Our NTP time as 32.32 fixed point.
+pub fn Conn.ntp(c: Conn, now: u64) -> u64 {
+    let unix = now + c.unix_offset
+    (((unix / 1_000_000 + NTP_1970) & 0xffff_ffff) << 32) + (unix % 1_000_000 << 32) / 1_000_000
+}
+
+/// Round trip time from what came back of our clock (RFC 3550, 6.4.1). `last` is the middle of the
+/// NTP time that was sent, `delay` how long the other side kept it, in 65536ths of a second.
+pub fn Conn.round_trip(c: Conn, last: u32, delay: u32, now: u64) -> Option<u64> {
+    if delay == 0 { return .None }
+    let middle = c.ntp(now) >> 16 & 0xffff_ffff
+    let away = last.to_u64() + delay.to_u64()
+    if middle < away { return .None }
+    .Some((middle - away) * 1_000_000 >> 16)
+}
+
+/// Sends what the pacer allows now, and reports what that says about the network.
+pub fn Conn.send_media(mut c: Conn, mut io: Io, mut events: Vec<Event>, now: u64) needs { mk.native.Crypto } {
+    let .Some(path) = c.ice.path else { return }
+    if c.senders.is_empty() { return }
+    let time = now
+    while c.egress.next(time, c.probe_line, true) is .Some(turn) {
+        if turn.queue == PROBE_QUEUE { c.send_probe(mut io, path, turn, time) } else { c.send_one(mut io, path, turn, time) }
+        time += 1
+    }
+    while c.egress.take_estimate(c.probe_line) is .Some(bitrate) { events.push(.Estimate { bitrate }) }
+}
+
+/// Sends the next packet of a queue: a repeat, a new one, or padding.
+priv fn Conn.send_one(mut c: Conn, mut io: Io, path: IcePath, turn: Turn, now: u64) needs { mk.native.Crypto } {
+    let place = if turn.queue.to_u64() < c.sender_of_queue.len() { c.sender_of_queue[turn.queue.to_u64()] } else { NONE }
+    if place == NONE {
+        c.egress.drop_padding(turn.queue)
+        return
+    }
+    let s = place.to_u64()
+
+    if !c.senders[s].resends.is_empty() {
+        let too_much = c.senders[s].repeats_too_much(now)
+        while c.senders[s].resends.pop_front() is .Some(r) {
+            c.egress.dequeued(turn.queue, r.size, r.at, c.senders[s].oldest())
+            if too_much {
+                // It may be asked for again.
+                c.senders[s].cache.resent(r.seq, 0)
+                continue
+            }
+            let .Some(x) = c.senders[s].cache.get(r.seq) else { continue }
+            c.senders[s].cache.resent(r.seq, now)
+            c.senders[s].resent.push(now, r.size)
+            c.senders[s].packets = c.senders[s].packets.wrapping_add(1)
+            c.senders[s].octets = c.senders[s].octets.wrapping_add(r.size.to_u32())
+            c.send_repeat(mut io, path, s, x.w, turn, .Resend, now)
+            return
+        }
+    }
+
+    if c.senders[s].waiting.pop_front() is .Some(x) {
+        c.egress.dequeued(turn.queue, x.w.payload.len.to_u64(), x.at, c.senders[s].oldest())
+        c.send_new(mut io, path, s, x.w, turn, now)
+        return
+    }
+
+    let pt = c.senders[s].padding_pt
+    if turn.padding == 0 || pt is .None {
+        c.egress.drop_padding(turn.queue)
+        return
+    }
+    if turn.padding > BLANK_BELOW && c.senders[s].cache.below(std.num.min(turn.padding.to_u64() * 2, FILL_PAYLOAD)) is .Some(w) {
+        c.send_repeat(mut io, path, s, w, turn, .Padding { charged: w.payload.len }, now)
+        return
+    }
+    let .Some(rtx_pt) = c.rtx_pt_of(pt ?? 0) else {
+        c.egress.drop_padding(turn.queue)
+        return
+    }
+    let seq = c.senders[s].next_rtx_seq()
+    c.send_blank(mut io, path, s, RtpOut { pt: rtx_pt, padding: true, seq: seq.to_u16(), timestamp: 0, ssrc: c.senders[s].rtx }, seq, turn, now)
+}
+
+priv fn TxLine.next_rtx_seq(mut t: TxLine) -> u64 {
+    let seq = t.rtx_seq
+    t.rtx_seq += 1
+    seq
+}
+
+/// Payload type for repeats of `pt`.
+priv fn Conn.rtx_pt_of(c: Conn, pt: u8) -> Option<u8> {
+    for a in c.agreed.codecs { if a.p.pt == pt { return a.p.rtx } }
+    .None
+}
+
+/// Sends a packet for the first time.
+priv fn Conn.send_new(mut c: Conn, mut io: Io, path: IcePath, s: u64, w: Write, turn: Turn, now: u64) needs { mk.native.Crypto } {
+    let known = false
+    let repeats = false
+    let clock: u32 = 0
+    for a in c.agreed.codecs {
+        if a.p.pt != w.pt && a.p.red != .Some(w.pt) { continue }
+        known = true
+        clock = a.p.clock
+        repeats = a.p.rtx is .Some(_) && a.p.pt == w.pt
+        break
+    }
+    if !known {
+        io.pool.release(w.payload)
+        return
+    }
+    let size = w.payload.len
+    c.senders[s].clock = clock
+    c.senders[s].sent.push(now, size.to_u64())
+    c.senders[s].packets = c.senders[s].packets.wrapping_add(1)
+    c.senders[s].octets = c.senders[s].octets.wrapping_add(size)
+
+    let start = io.out.bytes.len()
+    let t: view TxLine = c.senders[s]
+    let head = write_rtp_header(mut io.out.bytes, RtpOut {
+        pt: w.pt, marker: w.marker, seq: w.seq.to_u16(), timestamp: w.timestamp, ssrc: t.ssrc,
+        audio_level: w.audio_level, voice_activity: w.voice_activity, transport_cc: .Some(turn.twcc),
+    }, t.ids, if t.acked && t.rtx == 0 { "" } else { t.mid })
+    push_media(mut io, w)
+    c.finish_rtp(mut io, path, start, head, w.seq)
+    c.egress.sent(turn.queue, size.to_u64(), .Media, c.senders[s].ids.transport_cc != 0, now)
+
+    if repeats { c.senders[s].padding_pt = if c.senders[s].rtx != 0 { .Some(w.pt) } else { .None } }
+    if w.nackable && repeats && c.senders[s].rtx != 0 { c.senders[s].cache.push(w, now, mut io.pool) } else { io.pool.release(w.payload) }
+}
+
+/// Sends a packet of the cache again (RFC 4588).
+priv fn Conn.send_repeat(mut c: Conn, mut io: Io, path: IcePath, s: u64, w: Write, turn: Turn, kind: SentKind, now: u64) needs { mk.native.Crypto } {
+    // Only packets with such a payload type get into the cache.
+    let .Some(pt) = c.rtx_pt_of(w.pt) else {
+        c.egress.drop_padding(turn.queue)
+        return
+    }
+    let seq = c.senders[s].next_rtx_seq()
+    let start = io.out.bytes.len()
+    let t: view TxLine = c.senders[s]
+    let head = write_rtp_header(mut io.out.bytes, RtpOut {
+        pt, marker: w.marker, seq: seq.to_u16(), timestamp: w.timestamp, ssrc: t.rtx,
+        audio_level: w.audio_level, voice_activity: w.voice_activity, transport_cc: .Some(turn.twcc),
+    }, t.ids, t.mid)
+    io.out.bytes.push_u16_be(w.seq.to_u16())
+    push_media(mut io, w)
+    c.finish_rtp(mut io, path, start, head, seq)
+    c.egress.sent(turn.queue, w.payload.len.to_u64() + 2, kind, c.senders[s].ids.transport_cc != 0, now)
+}
+
+/// Sends an empty packet with SSRC 0, when no line can carry padding.
+priv fn Conn.send_probe(mut c: Conn, mut io: Io, path: IcePath, turn: Turn, now: u64) needs { mk.native.Crypto } {
+    let place = if c.probe_line is .Some(line) { c.sender_of_line[line.to_u64()] } else { NONE }
+    if turn.padding == 0 || place == NONE {
+        c.egress.drop_padding(PROBE_QUEUE)
+        return
+    }
+    let s = place.to_u64()
+    let seq = c.probe_seq
+    c.probe_seq += 1
+    c.send_blank(mut io, path, s, RtpOut { pt: c.senders[s].probe_pt, padding: true, seq: seq.to_u16(), timestamp: 0, ssrc: 0 }, seq, turn, now)
+}
+
+/// Sends an empty packet with the extensions of a line.
+priv fn Conn.send_blank(mut c: Conn, mut io: Io, path: IcePath, s: u64, h: RtpOut, seq: u64, turn: Turn, now: u64) needs { mk.native.Crypto } {
+    let start = io.out.bytes.len()
+    let head = write_rtp_header(mut io.out.bytes, RtpOut { transport_cc: .Some(turn.twcc), ..h }, c.senders[s].ids, c.senders[s].mid)
+    let (size, charged) = blank_padding(turn.queue, turn.padding)
+    write_padding(mut io.out.bytes, size.to_u64())
+    c.finish_rtp(mut io, path, start, head, seq)
+    c.egress.sent(turn.queue, size.to_u64(), .Padding { charged }, c.senders[s].ids.transport_cc != 0, now)
+}
+
+/// Appends the payload with the changes for this viewer.
+@inline priv fn push_media(mut io: Io, w: Write) {
+    let at = io.out.bytes.len()
+    io.out.bytes.push_bytes(io.pool.bytes(w.payload))
+    let .Some(patch) = w.vp8 else { return }
+    for i in 0..std.num.min(patch.len.to_u64(), VP8_PATCH_BYTES) {
+        let offset = patch.offsets[i].to_u64()
+        if offset < w.payload.len.to_u64() { io.out.bytes.set(at + offset, patch.bytes[i]) }
+    }
+}
+
+@inline priv fn Conn.finish_rtp(mut c: Conn, mut io: Io, path: IcePath, start: u64, head: u64, index: u64) needs { mk.native.Crypto } {
+    c.keys[0].protect_rtp(mut io.out.bytes, start, head, index)
+    io.out.finish(start, path.to, path.tcp)
+}
+
+/// Encrypts and queues what has been written since `start`, or drops it if it can't leave.
+/// Returns where the next packet starts.
+pub fn Conn.seal_rtcp(mut c: Conn, mut io: Io, start: u64) -> u64 needs { mk.native.Crypto } {
+    if io.out.bytes.len() == start { return start }
+    if c.is_secured() && c.ice.path is .Some(path) {
+        c.keys[0].protect_rtcp(mut io.out.bytes, start)
+        io.out.finish(start, path.to, path.tcp)
+    } else {
+        io.out.bytes.truncate(start)
+    }
+    io.out.bytes.len()
+}
+
+/// Starts another packet if `need` more bytes don't fit into the one from `start`.
+pub fn Conn.make_room(mut c: Conn, mut io: Io, start: u64, need: u64) -> u64 needs { mk.native.Crypto } {
+    if io.out.bytes.len() - start + need > RTCP_SPACE { c.seal_rtcp(mut io, start) } else { start }
+}
+
+/// Feedback about transport-wide sequence numbers is due then.
+pub fn Conn.twcc_due(c: Conn) -> u64 {
+    if c.agreed.twcc_feedback && c.twcc_in.has_unreported() { c.last_twcc + TWCC_INTERVAL } else { NEVER }
+}
+
+/// Sends the reports and requests that are due.
+pub fn Conn.report(mut c: Conn, mut io: Io, now: u64) needs { mk.native.Crypto } {
+    let regular = c.reports_due <= now
+    let nack = c.nack_due <= now
+    let twcc = c.twcc_due() <= now
+    if !regular && !nack && !twcc { return }
+
+    let own = c.default_ssrc
+    for t in c.senders { if own == c.default_ssrc && t.line != NONE { own = t.ssrc } }
+    let start = io.out.bytes.len()
+    if regular {
+        start = c.report_sent(mut io, start, own, now)
+        start = c.report_received(mut io, start, own, now)
+    }
+    if nack { start = c.request_missing(mut io, start, own, now) }
+    if regular {
+        for i in 0..c.streams.len() {
+            if !c.streams[i].wants_keyframe { continue }
+            c.streams[i].wants_keyframe = false
+            start = c.make_room(mut io, start, 12)
+            write_pli(mut io.out.bytes, own, c.streams[i].ssrc)
+        }
+    }
+    if twcc {
+        c.last_twcc = now
+        let media: u32 = 0
+        for x in c.streams { if media == 0 && x.line != NONE { media = x.ssrc } }
+        start = c.make_room(mut io, start, TWCC_SPACE / 4)
+        let _ = c.twcc_in.write_report(mut io.out.bytes, own, media, std.num.min(TWCC_SPACE, RTCP_SPACE - (io.out.bytes.len() - start)))
+    }
+    let _ = c.seal_rtcp(mut io, start)
+
+    if regular {
+        c.reports_due = NEVER
+        for t in c.senders { if t.line != NONE { c.reports_due = std.num.min(c.reports_due, t.report_due) } }
+        for x in c.streams { if x.line != NONE { c.reports_due = std.num.min(c.reports_due, x.report_due) } }
+    }
+}
+
+/// Sender reports, with answers to the clocks of those who can't measure otherwise.
+priv fn Conn.report_sent(mut c: Conn, mut io: Io, from: u64, own: u32, now: u64) -> u64 needs { mk.native.Crypto } {
+    let start = from
+    let wrote = false
+    let ntp = c.ntp(now)
+    for i in 0..c.senders.len() {
+        let t: view TxLine = c.senders[i]
+        if t.line == NONE || t.report_due > now { continue }
+        let rtp_time: u32 = 0
+        if t.last_time is .Some(x) && t.clock != 0 && x.1 <= now { rtp_time = x.0.wrapping_add(((now - x.1) * t.clock.to_u64() / 1_000_000).to_u32()) }
+        let need = 28 + 16 + std.num.min(t.cname.len(), 255)
+        start = c.make_room(mut io, start, need)
+        write_sender_report(mut io.out.bytes, c.senders[i].ssrc, ntp, rtp_time, c.senders[i].packets, c.senders[i].octets, [])
+        write_sdes(mut io.out.bytes, c.senders[i].ssrc, c.senders[i].cname)
+        c.senders[i].report_due = now + (if c.senders[i].audio { AUDIO_REPORT_INTERVAL } else { VIDEO_REPORT_INTERVAL })
+        wrote = true
+    }
+    if !wrote || c.clocks.is_empty() { return start }
+    c.answers.clear()
+    while c.answers.len() < DLRR_ITEMS && c.clocks.pop_front() is .Some(x) {
+        c.answers.push(DlrrItem { ssrc: x.ssrc, last_rr: x.middle, delay: ntp_delay(now, x.at) })
+    }
+    start = c.make_room(mut io, start, 12 + c.answers.len() * 12)
+    write_dlrr(mut io.out.bytes, own, c.answers)
+    start
+}
+
+/// Time since `then` in 65536ths of a second.
+priv fn ntp_delay(now: u64, then: u64) -> u32 { ((since(now, then) << 16) / 1_000_000).to_u32() }
+
+/// Receiver reports. All layers of a line together.
+priv fn Conn.report_received(mut c: Conn, mut io: Io, from: u64, own: u32, now: u64) -> u64 needs { mk.native.Crypto } {
+    let start = from
+    c.blocks.clear()
+    let any = false
+    for i in 0..c.streams.len() {
+        let line = c.streams[i].line
+        if line == NONE { continue }
+        let due = false
+        for x in c.streams { if x.line == line && x.report_due <= now { due = true } }
+        if due { c.streams[i].reporting = true }
+    }
+    for x in mut c.streams {
+        if !x.reporting { continue }
+        x.reporting = false
+        any = true
+        // Without repeats it is sound, as far as we can tell.
+        x.report_due = now + (if x.rtx is .None { AUDIO_REPORT_INTERVAL } else { VIDEO_REPORT_INTERVAL })
+        let .Some(r) = x.reg.report() else { continue }
+        let (last_sr, last_sr_delay): (u32, u32) = if x.clock_seen is .Some(s) { (s.middle, ntp_delay(now, s.at)) } else { (0, 0) }
+        c.blocks.push(ReceptionReport {
+            ssrc: x.ssrc, fraction_lost: r.fraction_lost, packets_lost: r.lost, max_seq: r.max_seq, jitter: r.jitter, last_sr, last_sr_delay,
+        })
+    }
+    if !any { return start }
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + 31, c.blocks.len())
+        start = c.make_room(mut io, start, 8 + (end - at) * 24)
+        write_receiver_report(mut io.out.bytes, own, c.blocks[at..end])
+        at = end
+        if at == c.blocks.len() { break }
+    }
+    start = c.make_room(mut io, start, 20)
+    write_reference_time(mut io.out.bytes, own, c.ntp(now))
+    start
+}
+
+/// Asks for packets that didn't come.
+priv fn Conn.request_missing(mut c: Conn, mut io: Io, from: u64, own: u32, now: u64) -> u64 needs { mk.native.Crypto } {
+    let start = from
+    c.last_nack = now
+    c.nack_due = NEVER
+    for i in 0..c.streams.len() {
+        if c.streams[i].line == NONE { continue }
+        c.missing.clear()
+        let rtt = c.streams[i].rtt
+        c.streams[i].reg.nack.collect(now, rtt, mut c.missing)
+        if !c.missing.is_empty() {
+            start = c.make_room(mut io, start, 12 + c.missing.len() * 4)
+            write_nack(mut io.out.bytes, own, c.streams[i].ssrc, c.missing)
+        }
+        if c.streams[i].reg.nack.pending() { c.nack_due = now + NACK_INTERVAL }
+    }
+    start
+}

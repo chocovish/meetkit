@@ -1,0 +1,588 @@
+/// Tracks, and the connections that carry them.
+///
+/// Viewers get a fixed set of audio m-lines and a growing set of video m-lines ("slots"). Tracks
+/// move in and out of slots without renegotiation, which keeps large rooms quiet.
+namespace mk.core
+
+/// More videos than this on one screen are too small to be useful.
+const MAX_VIDEO_SLOTS: u64 = 49
+const MAX_TRACKS_PER_PERSON: u64 = 8
+/// Room for one small video. Only real congestion makes a viewer do without it.
+const VIDEO_FLOOR: u64 = 180_000
+
+/// How bad a network looks: lost packets and extra delay, and how long to remember that.
+@derive(Copy)
+priv struct Trouble { loss: f32, delay: u64, memory: u64 }
+
+/// Signs that a connection has more to carry than it can. The first is reason for smaller video,
+/// the second for none at all.
+const STRAINED: Trouble = Trouble { loss: 0.02, delay: 80_000, memory: 5_000_000 }
+const CONGESTED: Trouble = Trouble { loss: 0.08, delay: 300_000, memory: 20_000_000 }
+/// Looking for more bandwidth fills the connection with padding. When it gets this bad while we
+/// look, the padding is probably the reason. Remembered for the first rest, which doubles each
+/// time it happens again soon.
+const JAMMED: Trouble = Trouble { loss: 0.15, delay: 80_000, memory: 5_000_000 }
+const LONGEST_REST: u64 = 60_000_000
+
+@derive(Copy)
+pub struct Demand { pub subscribed: bool, pub width: u32, pub height: u32 }
+
+pub struct Track {
+    pub key: u32
+    pub sid: str
+    pub owner: u32
+    pub source: mk.proto.TrackSource
+    pub muted: bool
+    pub name: Option<str>
+    pub peer: u64
+    /// The m-line it comes in on.
+    pub line: u32
+    pub sizes: Vec<mk.proto.Layer>
+    /// One for each of `sizes`.
+    pub layers: Vec<LayerState>
+    pub loudness: Loudness
+    pub history: History
+    /// Participant and slot index of everyone receiving this.
+    pub viewers: Vec<(u32, u16)>
+    /// Layers the sender has been told to send, as bits.
+    pub wanted: u8
+    pub unwanted_since: Option<u64>
+}
+
+pub struct Slot {
+    pub line: u32
+    pub mid: str
+    pub track: Option<u32>
+    /// The client has accepted this m-line.
+    pub ready: bool
+    pub munger: Munger
+    pub pick: Pick
+    /// Whether the client knows this is paused for lack of bandwidth.
+    pub paused: bool
+}
+
+priv struct PendingOffer { id: u32, sdp: str, fresh: bool }
+
+/// The connection that carries media to one participant.
+pub struct Subscriber {
+    /// 0 when there is none.
+    pub peer: u64
+    pub audio: Vec<Slot>
+    pub video: Vec<Slot>
+    pub video_needed: u64
+    pub pending: Option<PendingOffer>
+    pub renegotiate: bool
+    pub estimate: u64
+    /// Bitrates last given to the connection.
+    pub bwe: (u64, u64)
+    pub strained: Option<u64>
+    pub congested: Option<u64>
+    /// Until when not to look for more bandwidth, and how long that rest is.
+    pub rest: Option<(u64, u64)>
+}
+
+pub struct MediaState {
+    /// Viewers whose slots must be worked out again.
+    pub refresh: Set<u32>
+    /// Audio tracks, loudest first.
+    pub ranked: Vec<u32>
+    /// Identities of who is speaking, loudest first.
+    pub speakers: Vec<str>
+    pub ticks: u64
+    pub next_offer: u32
+}
+
+fn MediaState.new() -> MediaState { MediaState { refresh: Set.new(), ranked: [], speakers: [], ticks: 0, next_offer: 0 } }
+
+@inline fn Track.is_video(t: Track) -> bool { t.source.kind() == .Video }
+
+fn Track.info(t: Track) -> mk.proto.TrackInfo {
+    mk.proto.TrackInfo {
+        sid: t.sid.clone(),
+        kind: t.source.kind(),
+        source: t.source,
+        name: t.name.clone(),
+        muted: t.muted,
+        layers: if t.is_video() { t.sizes.clone() } else { [] },
+    }
+}
+
+priv fn Slot.new(line: u32, clock_rate: u32, first_seq: u16) -> Slot {
+    Slot { line, mid: "", track: .None, ready: false, munger: Munger.new(clock_rate, first_seq), pick: Pick.new(), paused: false }
+}
+
+fn Slot.assign(mut s: Slot, track: Option<u32>) {
+    s.track = track
+    s.pick = Pick.new()
+    s.paused = false
+}
+
+fn Subscriber.none() -> Subscriber {
+    Subscriber {
+        peer: 0, audio: [], video: [], video_needed: 2, pending: .None, renegotiate: false,
+        estimate: INITIAL_BITRATE, bwe: (0, 0), strained: .None, congested: .None, rest: .None,
+    }
+}
+
+/// Bits per second there are for video, of which `used` are being sent. Estimates follow what is
+/// sent and one bad measurement can halve them, so after a still picture or a burst of jitter
+/// they are far below what the network can do. Don't act on that without other signs.
+fn Subscriber.video_budget(s: Subscriber, audio: u64, used: u64, now: u64) -> u64 {
+    let budget = since(audio, s.estimate)
+    if !(s.congested is .Some(t) && since(t, now) < CONGESTED.memory) { budget = std.num.max(budget, VIDEO_FLOOR) }
+    if !(s.strained is .Some(t) && since(t, now) < STRAINED.memory) { budget = std.num.max(budget, used) }
+    budget
+}
+
+fn Subscriber.note_network(mut s: Subscriber, loss: f32, delay: u64, now: u64) {
+    if loss > STRAINED.loss || delay > STRAINED.delay { s.strained = .Some(now) }
+    if loss > CONGESTED.loss || delay > CONGESTED.delay { s.congested = .Some(now) }
+    let looking = s.bwe.0 > 0 && !s.is_resting(now)
+    if looking && (loss > JAMMED.loss || delay > JAMMED.delay) {
+        let hold = JAMMED.memory
+        if s.rest is .Some((end, last)) && since(end, now) < LONGEST_REST { hold = std.num.min(last * 2, LONGEST_REST) }
+        s.rest = .Some((now + hold, hold))
+    }
+}
+
+fn Subscriber.is_resting(s: Subscriber, now: u64) -> bool { s.rest is .Some((end, _)) && now < end }
+
+fn Subscriber.pending_offer(s: Subscriber) -> Option<mk.proto.ServerMessage> {
+    let .Some(p) = s.pending else { return .None }
+    .Some(.SubscriberOffer { offer_id: p.id, sdp: p.sdp.clone(), fresh: p.fresh })
+}
+
+priv fn Subscriber.assign(mut s: Subscriber, kind: mk.proto.TrackKind, index: u64, track: Option<u32>) {
+    if kind == .Audio {
+        if index < s.audio.len() { s.audio[index].assign(track) }
+    } else if index < s.video.len() {
+        s.video[index].assign(track)
+    }
+}
+
+/// What a viewer wants of a track: `.None` when not subscribed, a zero size when off screen.
+fn demand_of(v: Participant, t: Track) -> Option<(u32, u32)> {
+    if !v.permissions.can_subscribe || v.delivery != .Webrtc || !v.sees.contains(t.owner) { return .None }
+    if v.demands.get_cloned(t.key) is .Some(d) { return if d.subscribed { .Some((d.width, d.height)) } else { .None } }
+    let wanted = match v.auto_subscribe {
+        .All => true,
+        .Audio => !t.is_video(),
+        .None => false,
+    }
+    if !wanted { return .None }
+    .Some(if t.source == .ScreenShare { (1920, 1080) } else { (640, 360) })
+}
+
+fn is_on_screen(size: Option<(u32, u32)>) -> bool { size is .Some((w, h)) && w > 0 && h > 0 }
+
+// -------------------------------------------------------------------- publishing
+
+fn Room.on_publish(
+    mut r: Room, mut cx: Ctx, key: u32, sdp: str, tracks: Vec<mk.proto.PublishTrack>, fresh: bool,
+) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } fails { mk.proto.Refusal } {
+    let i = r.person(key)
+    for t in tracks {
+        if !r.people.items[i].permissions.can_publish_sources.contains(t.source) {
+            refuse<()>("you may not publish ${t.source.label()}")?
+        }
+    }
+    if fresh {
+        for k in r.people.items[i].tracks.clone() { r.unpublish(mut cx, k) }
+        let old = r.people.items[i].publisher
+        r.people.items[i].publisher = 0
+        if old != 0 { r.close_peer(mut cx, old) }
+    }
+    if r.people.items[i].tracks.len() + tracks.len() > MAX_TRACKS_PER_PERSON { refuse<()>("too many tracks")? }
+
+    let existing = r.people.items[i].publisher
+    let id = existing
+    if !r.peers.has(existing) {
+        let peer = Peer.new(mut cx, r.key, key, .Publisher, r.config.codecs)
+        id = peer.id
+        r.peers.insert(id, move peer)
+    }
+    let at = r.peers.at(id) ?? std.u64.MAX
+    let answer = r.peers.items[at].conn.accept_offer(sdp, cx.now) catch {
+        mk.rtc.SdpError { reason } => {
+            if id != existing { r.close_peer(mut cx, id) }
+            return refuse("offer refused: $reason")?
+        }
+    }
+    r.people.items[i].publisher = id
+    r.peers.items[at].renegotiated()
+    r.peers.items[at].refresh_ufrag(mut cx)
+    r.mark(at)
+
+    let published: Vec<mk.proto.PublishedTrack> = []
+    let added: Vec<u32> = []
+    for t in tracks {
+        let sid = mk.proto.new_id("TR")
+        published.push(mk.proto.PublishedTrack { mid: t.mid.clone(), sid: sid.clone() })
+        let line = r.peers.items[at].conn.line_of(t.mid) ?? std.u32.MAX
+        added.push(r.add_track(mut cx, i, id, line, t, move sid))
+    }
+    r.tell(mut cx, key, .PublisherAnswer { sdp: answer, tracks: move published })
+    for k in added { r.announce_track(mut cx, k) }
+}
+
+priv fn Room.add_track(mut r: Room, mut cx: Ctx, owner: u64, peer: u64, line: u32, t: mk.proto.PublishTrack, move sid: str) -> u32 {
+    let key = r.next_key
+    r.next_key += 1
+    let sizes: Vec<mk.proto.Layer> = if t.source.kind() == .Video { t.layers.clone() } else { [] }
+    // Pick uses one bit per layer, and browsers never send more than three.
+    sizes.truncate(4)
+    if sizes.is_empty() { sizes.push(mk.proto.Layer { width: 1280, height: 720 }) }
+    let count = sizes.len()
+    r.tracks.insert(key.to_u64(), Track {
+        key,
+        sid: move sid,
+        owner: r.people.items[owner].key,
+        source: t.source,
+        muted: t.muted,
+        name: t.name.clone(),
+        peer,
+        line,
+        sizes: move sizes,
+        layers: Vec.filled(count, LayerState.new(cx.now)),
+        loudness: Loudness.new(),
+        history: History.new(),
+        viewers: [],
+        wanted: ((1 << count) - 1).to_u8(),
+        unwanted_since: .None,
+    })
+    r.people.items[owner].tracks.push(key)
+    cx.tracks += 1
+    key
+}
+
+priv fn Room.announce_track(mut r: Room, mut cx: Ctx, key: u32) needs { std.sys.Clock, mk.native.Crypto } {
+    let .Some(at) = r.tracks.at(key.to_u64()) else { return }
+    let owner = r.tracks.items[at].owner
+    if !r.tracks.items[at].is_video() { r.media.ranked.push(key) }
+    let info = r.tracks.items[at].info()
+    r.broadcast_about(mut cx, owner, .TrackPublished {
+        identity: r.people.items[r.person(owner)].identity.clone(), track: info.clone(),
+    })
+    for v in r.people.items { if v.sees.contains(owner) { let _ = r.media.refresh.insert(v.key) } }
+    r.emit_about(mut cx, .TrackPublished, owner, .Some(info))
+}
+
+fn Room.unpublish(mut r: Room, mut cx: Ctx, key: u32) needs { std.sys.Clock, mk.native.Crypto } {
+    let .Some(t) = r.tracks.remove(key.to_u64()) else { return }
+    t.history.clear(mut cx.io.pool)
+    for (viewer, slot) in t.viewers {
+        let .Some(v) = r.people.at(viewer.to_u64()) else { continue }
+        r.people.items[v].sub.assign(t.source.kind(), slot.to_u64(), .None)
+        let _ = r.media.refresh.insert(viewer)
+    }
+    for p in mut r.people.items { let _ = p.demands.remove(key) }
+    if r.peers.at(t.peer) is .Some(at) { r.peers.items[at].sources.retain({ s => s.track != key }) }
+    r.media.ranked.retain({ k => k != key })
+    cx.tracks -= 1
+
+    let .Some(owner) = r.people.at(t.owner.to_u64()) else { return }
+    r.people.items[owner].tracks.retain({ k => k != key })
+    r.broadcast_about(mut cx, t.owner, .TrackUnpublished {
+        identity: r.people.items[owner].identity.clone(), sid: t.sid.clone(),
+    })
+    r.emit_about(mut cx, .TrackUnpublished, t.owner, .Some(t.info()))
+}
+
+fn Room.set_muted(mut r: Room, mut cx: Ctx, key: u32, muted: bool) {
+    let .Some(at) = r.tracks.at(key.to_u64()) else { return }
+    if r.tracks.items[at].muted == muted { return }
+    r.tracks.items[at].muted = muted
+    r.tracks.items[at].loudness.silence()
+    for l in mut r.tracks.items[at].layers { if l.wanted_since.is_some() { l.wanted_since = .Some(cx.now) } }
+    for (viewer, _) in r.tracks.items[at].viewers { let _ = r.media.refresh.insert(viewer) }
+    let owner = r.tracks.items[at].owner
+    r.broadcast_about(mut cx, owner, .TrackMuted {
+        identity: r.people.items[r.person(owner)].identity.clone(), sid: r.tracks.items[at].sid.clone(), muted,
+    })
+}
+
+/// Stops forwarding at once, whether or not the client cooperates.
+fn Room.force_mute(mut r: Room, mut cx: Ctx, key: u32, by: Option<str>) {
+    r.set_muted(mut cx, key, true)
+    let .Some(at) = r.tracks.at(key.to_u64()) else { return }
+    r.tell(mut cx, r.tracks.items[at].owner, .ForceMuted { sid: r.tracks.items[at].sid.clone(), by: by.clone() })
+}
+
+// -------------------------------------------------------------------- subscribing
+
+/// Replaces the connection that carries media to a participant, or ends it for someone who should
+/// not have one.
+fn Room.start_subscriber(mut r: Room, mut cx: Ctx, key: u32) needs { std.sys.Net, mk.native.Crypto } {
+    r.release_slots(key)
+    let i = r.person(key)
+    let old = r.people.items[i].sub.peer
+    r.people.items[i].sub = Subscriber.none()
+    if old != 0 { r.close_peer(mut cx, old) }
+    if !r.people.items[i].permissions.can_subscribe || r.people.items[i].delivery == .Hls { return }
+    let peer = Peer.new(mut cx, r.key, key, .Subscriber, r.config.codecs)
+    r.people.items[i].sub.peer = peer.id
+    r.peers.insert(peer.id, move peer)
+    r.negotiate(mut cx, key, false)
+    let _ = r.media.refresh.insert(key)
+}
+
+/// The client lost its connection and wants to recover.
+fn Room.restart_subscriber(mut r: Room, mut cx: Ctx, key: u32, fresh: bool) needs { std.sys.Net, mk.native.Crypto } {
+    let s: view Subscriber = r.people.items[r.person(key)].sub
+    let healthy = s.pending.is_none() && r.peers.at(s.peer) is .Some(at) && !r.peers.items[at].dead
+    if healthy && !fresh { r.negotiate(mut cx, key, true) } else { r.start_subscriber(mut cx, key) }
+}
+
+/// Offers any missing m-lines, and new ICE credentials when `restart` is set.
+fn Room.negotiate(mut r: Room, mut cx: Ctx, key: u32, restart: bool) needs { mk.native.Crypto } {
+    let i = r.person(key)
+    let .Some(at) = r.peers.at(r.people.items[i].sub.peer) else { return }
+    if r.people.items[i].sub.pending.is_some() {
+        r.people.items[i].sub.renegotiate = true
+        return
+    }
+    r.people.items[i].sub.renegotiate = false
+    let fresh = r.people.items[i].sub.audio.is_empty() && r.people.items[i].sub.video.is_empty()
+    if fresh {
+        for n in 0..std.num.clamp(r.config.audio_slots, 1, 10).to_u64() {
+            let line = r.peers.items[at].conn.add_line(.Audio, "a$n", "audio$n")
+            r.people.items[i].sub.audio.push(Slot.new(line, 48_000, first_seq(mut cx)))
+        }
+    }
+    for n in r.people.items[i].sub.video.len()..std.num.min(r.people.items[i].sub.video_needed, MAX_VIDEO_SLOTS) {
+        let line = r.peers.items[at].conn.add_line(.Video, "v$n", "video$n")
+        r.people.items[i].sub.video.push(Slot.new(line, 90_000, first_seq(mut cx)))
+    }
+    if restart { r.peers.items[at].conn.restart_ice() }
+    let .Some(sdp) = r.peers.items[at].conn.offer(cx.now) else { return }
+    for s in mut r.people.items[i].sub.audio { if s.mid.is_empty() { s.mid = r.peers.items[at].conn.mid(s.line) } }
+    for s in mut r.people.items[i].sub.video { if s.mid.is_empty() { s.mid = r.peers.items[at].conn.mid(s.line) } }
+    r.media.next_offer += 1
+    r.people.items[i].sub.pending = .Some(PendingOffer { id: r.media.next_offer, sdp, fresh })
+    r.peers.items[at].refresh_ufrag(mut cx)
+    if r.people.items[i].sub.pending_offer() is .Some(offer) { r.tell(mut cx, key, offer) }
+    r.mark(at)
+}
+
+/// Receivers start with a rollover count of zero, so stay well below the first one.
+priv fn first_seq(mut cx: Ctx) -> u16 { (1 + cx.rng.below(29_999)).to_u16() }
+
+fn Room.on_answer(mut r: Room, mut cx: Ctx, key: u32, offer_id: u32, sdp: str) needs { std.sys.Net, mk.native.Crypto } fails { mk.proto.Refusal } {
+    let i = r.person(key)
+    // Answers to an offer that has been replaced are of no use.
+    if !(r.people.items[i].sub.pending is .Some(p) && p.id == offer_id) { return }
+    r.people.items[i].sub.pending = .None
+    let .Some(at) = r.peers.at(r.people.items[i].sub.peer) else { return refuse("the connection is gone")? }
+    r.peers.items[at].conn.accept_answer(sdp, cx.now) catch {
+        mk.rtc.SdpError { reason } => {
+            cx.log.push(LogLine {
+                warning: true, message: "answer refused: $reason",
+                fields: [("room", cx.quoted(r.name)), ("identity", cx.quoted(r.people.items[i].identity))],
+            })
+            r.start_subscriber(mut cx, key)
+            return refuse("answer refused: $reason")?
+        }
+    }
+    for s in mut r.people.items[i].sub.audio { s.ready = true }
+    for s in mut r.people.items[i].sub.video { s.ready = true }
+    r.peers.items[at].renegotiated()
+    // An accepted restart switches to the credentials from the offer.
+    r.peers.items[at].refresh_ufrag(mut cx)
+    r.mark(at)
+    if r.people.items[i].sub.renegotiate { r.negotiate(mut cx, key, false) }
+    let _ = r.media.refresh.insert(key)
+}
+
+/// Browsers hide local addresses behind .local names, which are of no use. We learn the real
+/// address when the browser contacts us.
+fn Room.on_candidate(mut r: Room, key: u32, target: mk.proto.PeerTarget, candidate: str) {
+    let i = r.person(key)
+    let id = if target == .Publisher { r.people.items[i].publisher } else { r.people.items[i].sub.peer }
+    let .Some(at) = r.peers.at(id) else { return }
+    r.peers.items[at].conn.add_candidate(candidate)
+    r.mark(at)
+}
+
+fn Room.on_subscriptions(mut r: Room, key: u32, demands: Vec<mk.proto.TrackDemand>) {
+    let i = r.person(key)
+    for d in demands {
+        let .Some(t) = r.tracks.items.find_index({ t => t.sid == d.sid }) else { continue }
+        let demand = Demand { subscribed: d.subscribed, width: std.num.min(d.width, 7_680), height: std.num.min(d.height, 7_680) }
+        r.people.items[i].demands.insert(r.tracks.items[t].key, demand)
+    }
+    let _ = r.media.refresh.insert(key)
+}
+
+fn Room.withdraw_track(mut r: Room, viewer: u32, track: u32) {
+    let .Some(at) = r.tracks.at(track.to_u64()) else { return }
+    let .Some(n) = r.tracks.items[at].viewers.find_index({ v => v.0 == viewer }) else { return }
+    let slot = r.tracks.items[at].viewers[n].1
+    let _ = try r.tracks.items[at].viewers.swap_remove(n)
+    if r.people.at(viewer.to_u64()) is .Some(v) {
+        r.people.items[v].sub.assign(r.tracks.items[at].source.kind(), slot.to_u64(), .None)
+    }
+}
+
+fn Room.release_slots(mut r: Room, viewer: u32) {
+    for t in mut r.tracks.items { t.viewers.retain({ v => v.0 != viewer }) }
+}
+
+priv fn Room.put_in_slot(mut r: Room, viewer: u64, kind: mk.proto.TrackKind, index: u64, track: u32) {
+    let key = r.people.items[viewer].key
+    let old = if kind == .Audio { r.people.items[viewer].sub.audio[index].track } else { r.people.items[viewer].sub.video[index].track }
+    if old is .Some(k) && r.tracks.at(k.to_u64()) is .Some(at) {
+        r.tracks.items[at].viewers.retain({ v => v.0 != key })
+    }
+    r.people.items[viewer].sub.assign(kind, index, .Some(track))
+    if kind == .Audio { r.people.items[viewer].sub.audio[index].pick = Pick.only() }
+    if r.tracks.at(track.to_u64()) is .Some(at) { r.tracks.items[at].viewers.push((key, index.to_u16())) }
+}
+
+/// Brings a viewer's slots in line with what they may see and want to see.
+fn Room.refresh(mut r: Room, mut cx: Ctx, viewer: u32) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let .Some(i) = r.people.at(viewer.to_u64()) else { return }
+    if r.people.items[i].sub.peer == 0 { return }
+
+    let gone: Vec<u32> = []
+    for slots in [r.people.items[i].sub.audio.view_of(), r.people.items[i].sub.video.view_of()] {
+        for s in slots {
+            let .Some(k) = s.track else { continue }
+            let keep = r.tracks.at(k.to_u64()) is .Some(at) && demand_of(r.people.items[i], r.tracks.items[at]).is_some()
+            if !keep { gone.push(k) }
+        }
+    }
+    for k in gone { r.withdraw_track(viewer, k) }
+
+    let on_screen: Vec<u32> = []
+    for t in r.tracks.items {
+        if t.is_video() && is_on_screen(demand_of(r.people.items[i], t)) { on_screen.push(t.key) }
+    }
+    on_screen.sort()
+    // Prefer empty slots over taking one from an off-screen video. Those keep their slot until
+    // someone else needs it, so scrolling back is instant.
+    let free: Vec<u64> = []
+    let held: Vec<u32> = []
+    for n in 0..r.people.items[i].sub.video.len() {
+        if r.people.items[i].sub.video[n].track is .Some(k) { held.push(k) } else { free.push(n) }
+    }
+    for n in 0..r.people.items[i].sub.video.len() {
+        if r.people.items[i].sub.video[n].track is .Some(k) && !on_screen.contains(k) { free.push(n) }
+    }
+    let used: u64 = 0
+    for k in on_screen {
+        if held.contains(k) { continue }
+        if used == free.len() { break }
+        r.put_in_slot(i, .Video, free[used], k)
+        used += 1
+    }
+
+    let before = r.people.items[i].sub.video.len()
+    if on_screen.len() > before && before < MAX_VIDEO_SLOTS {
+        // Grow in steps to avoid an offer for every person who joins.
+        r.people.items[i].sub.video_needed = (on_screen.len() + 3) / 4 * 4
+        r.negotiate(mut cx, viewer, false)
+        // There are free slots now.
+        if r.people.items[i].sub.video.len() > before { return r.refresh(mut cx, viewer) }
+    }
+    let _ = r.assign_audio(i, cx.now)
+    r.reallocate(mut cx, i)
+    r.send_slots(mut cx, viewer)
+}
+
+/// Gives the loudest speakers this viewer may hear a slot. True if anything changed.
+fn Room.assign_audio(mut r: Room, viewer: u64, now: u64) -> bool {
+    let n = r.people.items[viewer].sub.audio.len()
+    if n == 0 { return false }
+    let wanted: [u32; 10] = [0; 10]
+    let count: u64 = 0
+    for k in r.media.ranked {
+        if count == n { break }
+        if r.tracks.at(k.to_u64()) is .Some(at) && demand_of(r.people.items[viewer], r.tracks.items[at]).is_some() {
+            wanted[count] = k
+            count += 1
+        }
+    }
+    let changed = false
+    for w in 0..count {
+        let k = wanted[w]
+        let empty: Option<u64> = .None
+        let unwanted: Option<u64> = .None
+        let has = false
+        for s in 0..n {
+            if r.people.items[viewer].sub.audio[s].track is .Some(t) {
+                if t == k { has = true }
+                if unwanted.is_none() && !wanted[..count].any({ w => w == t }) { unwanted = .Some(s) }
+            } else if empty.is_none() {
+                empty = .Some(s)
+            }
+        }
+        if has { continue }
+        // Only a real voice may take a slot away. Background noise may not.
+        let speaking = r.tracks.at(k.to_u64()) is .Some(at) && r.tracks.items[at].loudness.is_speaking(now)
+        let place = if empty.is_none() && speaking { unwanted } else { empty }
+        if place is .Some(s) {
+            r.put_in_slot(viewer, .Audio, s, k)
+            changed = true
+        }
+    }
+    changed
+}
+
+fn Room.send_slots(r: Room, mut cx: Ctx, viewer: u32) {
+    let s: view Subscriber = r.people.items[r.person(viewer)].sub
+    if s.peer == 0 { return }
+    let slots: Vec<mk.proto.SlotMapping> = Vec.with_capacity(s.audio.len() + s.video.len())
+    for x in s.audio { slots.push(r.describe_slot(x, .Audio)) }
+    for x in s.video { slots.push(r.describe_slot(x, .Video)) }
+    r.tell(mut cx, viewer, .Slots(move slots))
+}
+
+priv fn Room.describe_slot(r: Room, s: Slot, kind: mk.proto.TrackKind) -> mk.proto.SlotMapping {
+    let m = mk.proto.SlotMapping { mid: s.mid.clone(), kind, sid: .None, identity: .None }
+    if s.track is .Some(k) && r.tracks.at(k.to_u64()) is .Some(at) {
+        m.sid = .Some(r.tracks.items[at].sid.clone())
+        m.identity = .Some(r.people.items[r.person(r.tracks.items[at].owner)].identity.clone())
+    }
+    m
+}
+
+// -------------------------------------------------------------------- connections
+
+/// Has the connection polled in the next flush. Needed after every change to it.
+@inline fn Room.mark(mut r: Room, at: u64) {
+    if !r.peers.items[at].dirty {
+        r.peers.items[at].dirty = true
+        r.dirty.push(r.peers.items[at].id)
+    }
+}
+
+fn Room.poll_peer(mut r: Room, mut cx: Ctx, id: u64) needs { std.sys.Net, mk.native.Crypto } {
+    let .Some(at) = r.peers.at(id) else { return }
+    let events = std.mem.take(mut r.scratch)
+    r.peers.items[at].dirty = false
+    r.peers.items[at].poll(mut cx, mut events)
+    r.on_events(mut cx, id, events, cx.now)
+    events.clear()
+    r.scratch = move events
+}
+
+fn Room.close_peer(mut r: Room, mut cx: Ctx, id: u64) needs { std.sys.Net, mk.native.Crypto } {
+    if r.peers.remove(id) is .Some(peer) { peer.close(mut cx) }
+}
+
+/// Finishes the work of a batch of messages: catches up on changes, then sends.
+pub fn Room.flush(mut r: Room, mut cx: Ctx) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    loop {
+        if !r.media.refresh.is_empty() {
+            let viewers = r.media.refresh.items()
+            r.media.refresh.clear()
+            for v in viewers { r.refresh(mut cx, v) }
+        }
+        if !r.keyframes.is_empty() { r.send_keyframe_requests(cx.now) }
+        if (try r.dirty.pop()).ok() is .Some(id) {
+            r.poll_peer(mut cx, id)
+        } else if r.media.refresh.is_empty() && r.keyframes.is_empty() {
+            return
+        }
+    }
+}

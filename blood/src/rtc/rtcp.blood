@@ -1,0 +1,675 @@
+/// RTCP: reports, requests and transport feedback (RFC 3550, 3611, 4585, 5104 and
+/// draft-holmer-rmcat-transport-wide-cc-extensions-01).
+namespace mk.rtc
+
+priv const RTCP_SR: u8 = 200
+priv const RTCP_RR: u8 = 201
+priv const RTCP_SDES: u8 = 202
+priv const RTCP_BYE: u8 = 203
+priv const RTCP_TRANSPORT: u8 = 205
+priv const RTCP_PAYLOAD: u8 = 206
+priv const RTCP_XR: u8 = 207
+/// The count field has five bits.
+priv const RTCP_MAX_ITEMS: u64 = 31
+
+/// What a receiver says about one stream.
+@derive(Copy, Eq)
+pub struct ReceptionReport {
+    pub ssrc: u32
+    /// Since the last report, in 256ths.
+    pub fraction_lost: u8
+    /// 24 bits.
+    pub packets_lost: u32
+    pub max_seq: u32
+    pub jitter: u32
+    /// Middle bits of the NTP time of the last sender report, 0 if there was none.
+    pub last_sr: u32
+    /// Time since that report, in 65536ths of a second.
+    pub last_sr_delay: u32
+}
+
+/// One statement out of a packet. `from` is who says it, `ssrc` what it is about.
+@derive(Copy)
+pub enum Rtcp {
+    SenderReport { ssrc: u32, ntp: u64, rtp_time: u32, packets: u32, octets: u32 }
+    /// One block of a sender or receiver report.
+    Report { from: u32, block: ReceptionReport }
+    /// `pid` is missing, and `pid + 1 + i` for every bit `i` of `blp`. See `NackSeqs`.
+    Nack { from: u32, ssrc: u32, pid: u16, blp: u16 }
+    Pli { from: u32, ssrc: u32 }
+    Fir { from: u32, ssrc: u32 }
+    Bye { ssrc: u32 }
+    Twcc { feedback: TwccFeedback }
+    /// The other side's clock, to be answered with `write_dlrr`.
+    ReferenceTime { from: u32, ntp: u64 }
+    /// The answer to our `write_reference_time`.
+    Dlrr { ssrc: u32, last_rr: u32, delay: u32 }
+}
+
+/// Goes through the packets of a datagram. Skips what we have no use for, and ends at the first
+/// packet that doesn't fit.
+@derive(Copy)
+pub struct RtcpReader {
+    priv next_packet: u64 = 0
+    /// What is left of the packet being read.
+    priv at: u64 = 0
+    priv end: u64 = 0
+    priv typ: u8 = 0
+    /// Items still to come; for XR the items left of a DLRR block.
+    priv left: u64 = 0
+    priv from: u32 = 0
+    priv ssrc: u32 = 0
+}
+
+pub fn RtcpReader.new() -> RtcpReader { RtcpReader {} }
+
+/// The next statement. Pass the same decrypted datagram every time.
+pub fn RtcpReader.next(mut r: RtcpReader, data: [u8]) -> Option<Rtcp> {
+    loop {
+        if r.typ == RTCP_XR {
+            if r.next_extended(data) is .Some(x) { return .Some(x) }
+        } else if r.left > 0 {
+            r.left -= 1
+            let at = r.at
+            match r.typ {
+                RTCP_BYE => {
+                    r.at += 4
+                    return .Some(.Bye { ssrc: std.bytes.load_u32_be(data, at) })
+                }
+                RTCP_TRANSPORT => {
+                    r.at += 4
+                    return .Some(.Nack { from: r.from, ssrc: r.ssrc, pid: std.bytes.load_u16_be(data, at), blp: std.bytes.load_u16_be(data, at + 2) })
+                }
+                RTCP_PAYLOAD => {
+                    r.at += 8
+                    return .Some(.Fir { from: r.from, ssrc: std.bytes.load_u32_be(data, at) })
+                }
+                _ => {
+                    r.at += 24
+                    return .Some(.Report { from: r.from, block: ReceptionReport {
+                        ssrc: std.bytes.load_u32_be(data, at),
+                        fraction_lost: data[at + 4],
+                        packets_lost: std.bytes.load_u32_be(data, at + 4) & 0xff_ffff,
+                        max_seq: std.bytes.load_u32_be(data, at + 8),
+                        jitter: std.bytes.load_u32_be(data, at + 12),
+                        last_sr: std.bytes.load_u32_be(data, at + 16),
+                        last_sr_delay: std.bytes.load_u32_be(data, at + 20),
+                    } })
+                }
+            }
+        }
+
+        r.typ = 0
+        let start = r.next_packet
+        if data.len() < start + 4 || (data[start] & 0xc0) != 0x80 { return .None }
+        let end = start + 4 + std.bytes.load_u16_be(data, start + 2).to_u64() * 4
+        if end > data.len() { return .None }
+        r.next_packet = end
+        if (data[start] & 0x20) != 0 {
+            let pad = data[end - 1].to_u64()
+            if pad > end - start - 4 { return .None }
+            end -= pad
+        }
+        if r.open_packet(data, start, end) is .Some(x) { return .Some(x) }
+    }
+}
+
+/// Starts on the packet at `start`, and returns what it says at once.
+priv fn RtcpReader.open_packet(mut r: RtcpReader, data: [u8], start: u64, end: u64) -> Option<Rtcp> {
+    let count = (data[start] & 0x1f).to_u64()
+    let typ = data[start + 1]
+    let body = start + 4
+    let len = end - body
+    r.end = end
+    if typ == RTCP_BYE {
+        if len < count * 4 { return .None }
+        r.typ = typ
+        r.at = body
+        r.left = count
+        return .None
+    }
+    if len < 4 { return .None }
+    r.from = std.bytes.load_u32_be(data, body)
+    if typ == RTCP_SR {
+        if len < 24 { return .None }
+        r.typ = typ
+        r.at = body + 24
+        r.left = least(count, (len - 24) / 24)
+        return .Some(.SenderReport {
+            ssrc: r.from, ntp: std.bytes.load_u64_be(data, body + 4), rtp_time: std.bytes.load_u32_be(data, body + 12),
+            packets: std.bytes.load_u32_be(data, body + 16), octets: std.bytes.load_u32_be(data, body + 20),
+        })
+    }
+    if typ == RTCP_RR {
+        r.typ = typ
+        r.at = body + 4
+        r.left = least(count, (len - 4) / 24)
+        return .None
+    }
+    if typ == RTCP_XR {
+        r.typ = typ
+        r.at = body + 4
+        r.left = 0
+        return .None
+    }
+    if len < 8 || (typ != RTCP_TRANSPORT && typ != RTCP_PAYLOAD) { return .None }
+    r.ssrc = std.bytes.load_u32_be(data, body + 4)
+    // For these the count says what kind of feedback it is.
+    if typ == RTCP_TRANSPORT && count == 1 {
+        r.typ = typ
+        r.at = body + 8
+        r.left = least((len - 8) / 4, RTCP_MAX_ITEMS)
+    } else if typ == RTCP_TRANSPORT && count == 15 {
+        let .Some(feedback) = parse_twcc(data, body, end) else { return .None }
+        return .Some(.Twcc { feedback })
+    } else if typ == RTCP_PAYLOAD && count == 1 {
+        return .Some(.Pli { from: r.from, ssrc: r.ssrc })
+    } else if typ == RTCP_PAYLOAD && count == 4 {
+        r.typ = typ
+        r.at = body + 8
+        r.left = least((len - 8) / 8, RTCP_MAX_ITEMS)
+    }
+    .None
+}
+
+/// The next statement of an extended report (RFC 3611).
+priv fn RtcpReader.next_extended(mut r: RtcpReader, data: [u8]) -> Option<Rtcp> {
+    loop {
+        let at = r.at
+        if r.left > 0 {
+            r.left -= 1
+            r.at += 12
+            return .Some(.Dlrr {
+                ssrc: std.bytes.load_u32_be(data, at), last_rr: std.bytes.load_u32_be(data, at + 4),
+                delay: std.bytes.load_u32_be(data, at + 8),
+            })
+        }
+        if r.end - at < 4 { return .None }
+        let kind = data[at]
+        let len = std.bytes.load_u16_be(data, at + 2).to_u64() * 4
+        if len > r.end - at - 4 { return .None }
+        r.at = at + 4
+        if kind == 5 {
+            // Items have 12 bytes. What is left over reads as an unknown block or nothing.
+            r.left = len / 12
+        } else {
+            r.at += len
+            if kind == 4 && len >= 8 { return .Some(.ReferenceTime { from: r.from, ntp: std.bytes.load_u64_be(data, at + 4) }) }
+        }
+    }
+}
+
+@inline priv fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Goes through the sequence numbers that a NACK item asks for.
+@derive(Copy)
+pub struct NackSeqs { pub pid: u16, pub blp: u16, priv started: bool = false }
+
+@overflow(wrap)
+pub fn NackSeqs.next(mut n: NackSeqs) -> Option<u16> {
+    if !n.started {
+        n.started = true
+        return .Some(n.pid)
+    }
+    if n.blp == 0 { return .None }
+    let bit = n.blp.trailing_zeros()
+    n.blp &= n.blp - 1
+    .Some(n.pid + 1 + bit)
+}
+
+priv fn begin_rtcp(mut out: std.bytes.Bytes, typ: u8, count: u64, from: u32) -> u64 {
+    let start = out.len()
+    out.push_byte(0x80 | count.to_u8())
+    out.push_byte(typ)
+    out.push_u16_be(0)
+    out.push_u32_be(from)
+    start
+}
+
+/// Writes the length, once everything is there.
+priv fn end_rtcp(mut out: std.bytes.Bytes, start: u64) {
+    out.put_u16_be(start + 2, ((out.len() - start) / 4 - 1).to_u16())
+}
+
+priv fn push_report(mut out: std.bytes.Bytes, b: ReceptionReport) {
+    out.push_u32_be(b.ssrc)
+    out.push_u32_be(b.fraction_lost.to_u32() << 24 | b.packets_lost & 0xff_ffff)
+    out.push_u32_be(b.max_seq)
+    out.push_u32_be(b.jitter)
+    out.push_u32_be(b.last_sr)
+    out.push_u32_be(b.last_sr_delay)
+}
+
+/// Appends a sender report. Reports about others that don't fit go into receiver reports.
+pub fn write_sender_report(mut out: std.bytes.Bytes, from: u32, ntp: u64, rtp_time: u32, packets: u32, octets: u32, blocks: [ReceptionReport]) {
+    let n = least(blocks.len(), RTCP_MAX_ITEMS)
+    let start = begin_rtcp(mut out, RTCP_SR, n, from)
+    out.push_u64_be(ntp)
+    out.push_u32_be(rtp_time)
+    out.push_u32_be(packets)
+    out.push_u32_be(octets)
+    for i in 0..n { push_report(mut out, blocks[i]) }
+    end_rtcp(mut out, start)
+    if n < blocks.len() { write_receiver_report(mut out, from, blocks[n..blocks.len()]) }
+}
+
+/// Appends receiver reports, one per 31 blocks but at least one.
+pub fn write_receiver_report(mut out: std.bytes.Bytes, from: u32, blocks: [ReceptionReport]) {
+    let at: u64 = 0
+    loop {
+        let n = least(blocks.len() - at, RTCP_MAX_ITEMS)
+        let start = begin_rtcp(mut out, RTCP_RR, n, from)
+        for i in at..at + n { push_report(mut out, blocks[i]) }
+        end_rtcp(mut out, start)
+        at += n
+        if at == blocks.len() { return }
+    }
+}
+
+/// Appends the name that ties our streams together. At most 255 bytes of it.
+pub fn write_sdes(mut out: std.bytes.Bytes, ssrc: u32, cname: str) {
+    let start = begin_rtcp(mut out, RTCP_SDES, 1, ssrc)
+    let name: [u8] = cname
+    let n = least(name.len(), 255)
+    out.push_byte(1)
+    out.push_byte(n.to_u8())
+    out.push_bytes(name[0..n])
+    // One zero ends the list, more fill the word.
+    out.push_byte(0)
+    for _ in 0..(4 - (out.len() - start) % 4) % 4 { out.push_byte(0) }
+    end_rtcp(mut out, start)
+}
+
+/// Appends requests to send packets of `ssrc` again. `missing` must be in ascending order.
+pub fn write_nack(mut out: std.bytes.Bytes, from: u32, ssrc: u32, missing: [u64]) {
+    let i: u64 = 0
+    while i < missing.len() {
+        let start = begin_rtcp(mut out, RTCP_TRANSPORT, 1, from)
+        out.push_u32_be(ssrc)
+        let entries: u64 = 0
+        while i < missing.len() && entries < RTCP_MAX_ITEMS {
+            let pid = missing[i]
+            let blp: u16 = 0
+            i += 1
+            while i < missing.len() && missing[i] > pid && missing[i] - pid <= 16 {
+                blp |= 1u16 << (missing[i] - pid - 1).to_u16()
+                i += 1
+            }
+            out.push_u16_be(pid.to_u16())
+            out.push_u16_be(blp)
+            entries += 1
+        }
+        end_rtcp(mut out, start)
+    }
+}
+
+/// Appends a request for a keyframe.
+pub fn write_pli(mut out: std.bytes.Bytes, from: u32, ssrc: u32) {
+    let start = begin_rtcp(mut out, RTCP_PAYLOAD, 1, from)
+    out.push_u32_be(ssrc)
+    end_rtcp(mut out, start)
+}
+
+/// Appends the older request for a keyframe. `seq` goes up with every new request.
+pub fn write_fir(mut out: std.bytes.Bytes, from: u32, ssrc: u32, seq: u8) {
+    let start = begin_rtcp(mut out, RTCP_PAYLOAD, 4, from)
+    out.push_u32_be(ssrc)
+    out.push_u32_be(ssrc)
+    out.push_u32_be(seq.to_u32() << 24)
+    end_rtcp(mut out, start)
+}
+
+/// Appends the end of a stream.
+pub fn write_bye(mut out: std.bytes.Bytes, ssrc: u32) {
+    let start = begin_rtcp(mut out, RTCP_BYE, 1, ssrc)
+    end_rtcp(mut out, start)
+}
+
+/// Appends our clock, so that a receiver that sends nothing can measure the round trip too.
+pub fn write_reference_time(mut out: std.bytes.Bytes, from: u32, ntp: u64) {
+    let start = begin_rtcp(mut out, RTCP_XR, 0, from)
+    out.push_u32_be(0x0400_0002)
+    out.push_u64_be(ntp)
+    end_rtcp(mut out, start)
+}
+
+@derive(Copy)
+pub struct DlrrItem { pub ssrc: u32, pub last_rr: u32, pub delay: u32 }
+
+/// Appends the answers to other sides' clocks.
+pub fn write_dlrr(mut out: std.bytes.Bytes, from: u32, items: [DlrrItem]) {
+    let start = begin_rtcp(mut out, RTCP_XR, 0, from)
+    out.push_u16_be(0x0500)
+    out.push_u16_be((items.len() * 3).to_u16())
+    for i in 0..items.len() {
+        out.push_u32_be(items[i].ssrc)
+        out.push_u32_be(items[i].last_rr)
+        out.push_u32_be(items[i].delay)
+    }
+    end_rtcp(mut out, start)
+}
+
+// Transport-wide feedback
+
+priv const TWCC_MISSING: u8 = 0
+priv const TWCC_SMALL: u8 = 1
+priv const TWCC_LARGE: u8 = 2
+/// The run length has 13 bits.
+priv const TWCC_MAX_RUN: u64 = 0x1fff
+
+/// When the packets `base_seq..base_seq + count` arrived. Already checked: every chunk and delta
+/// is there. `arrivals` goes through them.
+@derive(Copy)
+pub struct TwccFeedback {
+    pub from: u32
+    pub ssrc: u32
+    pub base_seq: u16
+    pub count: u16
+    /// 24 bits, in steps of 64 ms. It turns over after 12 days: see `start`.
+    pub reference_time: u32
+    pub feedback_count: u8
+    priv chunks_at: u32
+    priv deltas_at: u32
+}
+
+/// Reads the feedback whose body is `data[at..end]`.
+priv fn parse_twcc(data: [u8], at: u64, end: u64) -> Option<TwccFeedback> {
+    if end - at < 16 { return .None }
+    let count = std.bytes.load_u16_be(data, at + 10)
+    let chunks_at = at + 16
+    let next = chunks_at
+    let covered: u64 = 0
+    let deltas: u64 = 0
+    while covered < count.to_u64() {
+        if end - next < 2 { return .None }
+        let chunk = std.bytes.load_u16_be(data, next)
+        next += 2
+        if (chunk & 0x8000) == 0 {
+            let n = (chunk & 0x1fff).to_u64()
+            covered += n
+            let status = chunk >> 13
+            if status == 1 { deltas += n } else if status == 2 { deltas += 2 * n }
+        } else if (chunk & 0x4000) == 0 {
+            covered += 14
+            deltas += (chunk & 0x3fff).popcount().to_u64()
+        } else {
+            covered += 7
+            for i in 0..7u16 {
+                let status = chunk >> (2 * i) & 3
+                if status == 1 { deltas += 1 } else if status == 2 { deltas += 2 }
+            }
+        }
+    }
+    if deltas > end - next { return .None }
+    .Some(TwccFeedback {
+        from: std.bytes.load_u32_be(data, at), ssrc: std.bytes.load_u32_be(data, at + 4), base_seq: std.bytes.load_u16_be(data, at + 8), count,
+        reference_time: std.bytes.load_u32_be(data, at + 12) >> 8, feedback_count: data[at + 15],
+        chunks_at: chunks_at.to_u32(), deltas_at: next.to_u32(),
+    })
+}
+
+/// The reference time as a number that doesn't turn over: the closest to that of the feedback
+/// before. In steps of 64 ms, and negative if this one is from before the first.
+pub fn TwccFeedback.start(f: TwccFeedback, previous: Option<i64>) -> i64 {
+    let .Some(last) = previous else { return f.reference_time.to_i64() }
+    // Two's complement makes this right for negative numbers too.
+    let ahead = (f.reference_time.to_i64() - last) & 0xff_ffff
+    if ahead < 0x80_0000 { last + ahead } else { last + ahead - 0x100_0000 }
+}
+
+/// One packet of a feedback. `arrival` is in microseconds of the receiver's clock, `None` if the
+/// packet didn't arrive.
+@derive(Copy)
+pub struct TwccArrival { pub seq: u16, pub arrival: Option<i64> }
+
+@derive(Copy)
+pub struct TwccArrivals {
+    priv chunk_at: u64
+    priv delta_at: u64
+    priv chunk: u16 = 0
+    /// Statuses taken from the chunk, and how many it has.
+    priv used: u64 = 0
+    priv size: u64 = 0
+    priv left: u16
+    priv seq: u16
+    priv time: i64
+}
+
+/// `start` is from the function of that name.
+pub fn TwccFeedback.arrivals(f: TwccFeedback, start: i64) -> TwccArrivals {
+    TwccArrivals { chunk_at: f.chunks_at.to_u64(), delta_at: f.deltas_at.to_u64(), left: f.count, seq: f.base_seq, time: start * 64_000 }
+}
+
+/// The next packet. `data` is the datagram the feedback came in.
+pub fn TwccArrivals.next(mut a: TwccArrivals, data: [u8]) -> Option<TwccArrival> {
+    if a.left == 0 { return .None }
+    a.left -= 1
+    // A run may be of length 0.
+    while a.used == a.size {
+        a.chunk = std.bytes.load_u16_be(data, a.chunk_at)
+        a.chunk_at += 2
+        a.used = 0
+        a.size = if (a.chunk & 0x8000) == 0 { (a.chunk & 0x1fff).to_u64() } else if (a.chunk & 0x4000) == 0 { 14 } else { 7 }
+    }
+    let status = if (a.chunk & 0x8000) == 0 { a.chunk >> 13 }
+        else if (a.chunk & 0x4000) == 0 { a.chunk >> (13 - a.used).to_u16() & 1 }
+        else { a.chunk >> (12 - 2 * a.used).to_u16() & 3 }
+    a.used += 1
+    let seq = a.seq
+    a.seq = seq.wrapping_add(1)
+    if status == 1 {
+        a.time += data[a.delta_at].to_i64() * 250
+        a.delta_at += 1
+        return .Some(TwccArrival { seq, arrival: .Some(a.time) })
+    }
+    if status == 2 {
+        a.time += std.bytes.load_i16_be(data, a.delta_at).to_i64() * 250
+        a.delta_at += 2
+        return .Some(TwccArrival { seq, arrival: .Some(a.time) })
+    }
+    .Some(TwccArrival { seq, arrival: .None })
+}
+
+@derive(Copy)
+priv struct TwccReceipt { seq: u64, time: u64 }
+
+/// Something to write into a report: a packet that arrived with its delta, or `count` missing.
+@derive(Copy)
+priv struct TwccPending { status: u8, count: u64, delta: i64 }
+
+/// Remembers when packets arrived, and writes the feedback about it.
+pub struct TwccReceiver {
+    /// In order of their sequence numbers.
+    priv receipts: Vec<TwccReceipt>
+    /// The first one that hasn't been reported.
+    priv unreported: u64 = 0
+    /// Our time 0: when the first packet we ever reported arrived.
+    priv start: Option<u64> = .None
+    priv reports: u8 = 0
+    priv first_seq: Option<u64> = .None
+    priv highest: u64 = 0
+    priv received: u64 = 0
+    priv expected_before: u64 = 0
+    priv received_before: u64 = 0
+    /// Kept between reports for their memory.
+    priv pending: Vec<TwccPending>
+    priv deltas: std.bytes.Bytes
+}
+
+/// Receipts kept after they were reported, to recognise packets that arrive twice.
+priv const TWCC_KEEP: u64 = 100
+
+pub fn TwccReceiver.new() -> TwccReceiver {
+    TwccReceiver { receipts: Vec.new(), pending: Vec.new(), deltas: std.bytes.Bytes.new() }
+}
+
+/// Notes the arrival of a packet with this number in its header.
+pub fn TwccReceiver.add(mut r: TwccReceiver, number: u16, now: u64) {
+    let n = r.receipts.len()
+    let last: Option<u64> = if n == 0 { .None } else { .Some(r.receipts[n - 1].seq) }
+    let seq = extend_u16(last, number)
+    // From before number 0: that can't be reported.
+    if last is .Some(x) && seq > x && seq - x > 32_768 { return }
+    record_twcc(mut r, seq, now)
+}
+
+/// Notes an arrival under its extended number.
+priv fn record_twcc(mut r: TwccReceiver, seq: u64, now: u64) {
+    if r.first_seq is .None { r.first_seq = .Some(seq) }
+    r.received += 1
+    if seq > r.highest { r.highest = seq }
+
+    let n = r.receipts.len()
+    let at = n
+    if n > 0 && r.receipts[n - 1].seq >= seq {
+        at = 0
+        while at < n {
+            let middle = at + (n - at) / 2
+            if r.receipts[middle].seq < seq { at = middle + 1 } else { n = middle }
+        }
+        // The same number twice.
+        if r.receipts[at].seq == seq { return }
+    }
+    // A report can't go back further than this.
+    if r.start is .Some(start) && start > now && start - now >= 8_192_000 { return }
+    let _ = (try r.receipts.insert_copy(at, TwccReceipt { seq, time: now })).ok()
+    if at < r.unreported { r.unreported = at }
+}
+
+pub fn TwccReceiver.has_unreported(r: TwccReceiver) -> bool { r.receipts.len() > r.unreported }
+
+/// The part of the packets sent since the last call that didn't arrive. `None` if there were none.
+pub fn TwccReceiver.loss(mut r: TwccReceiver) -> Option<f32> {
+    let .Some(first) = r.first_seq else { return .None }
+    let expected = r.highest - first
+    if expected < 18_446_744_073_709_551_615 { expected += 1 }
+    let sent = expected - r.expected_before
+    let arrived = r.received - r.received_before
+    r.expected_before = expected
+    r.received_before = r.received
+    if sent == 0 { return .None }
+    let lost = if arrived < sent { sent - arrived } else { 0 }
+    .Some(lost.to_f32() / sent.to_f32())
+}
+
+/// Appends one feedback of at most `max_bytes` about what hasn't been reported. False if there
+/// is nothing to write, or not enough space. There may be more: call again while
+/// `has_unreported`.
+pub fn TwccReceiver.write_report(mut r: TwccReceiver, mut out: std.bytes.Bytes, from: u32, ssrc: u32, max_bytes: u64) -> bool {
+    if !r.has_unreported() || max_bytes < 27 { return false }
+    let first = r.receipts[r.unreported]
+    if r.start is .None { r.start = .Some(first.time) }
+    let start = r.start ?? 0
+    let reference = if first.time > start { (first.time - start) / 64_000 } else { 0 }
+    r.collect_pending(first.seq, (start + reference * 64_000).to_i64())
+
+    let at = begin_rtcp(mut out, RTCP_TRANSPORT, 15, from)
+    out.push_u32_be(ssrc)
+    out.push_u16_be(first.seq.to_u16())
+    out.push_u16_be(0)
+    out.push_u32_be((reference & 0xff_ffff).to_u32() << 8 | r.reports.to_u32())
+    r.deltas.clear()
+
+    // 2 for a chunk, 2 for a large delta, 3 to fill the last word.
+    let run_room: u64 = 7
+    // The same with the deltas of a whole vector.
+    let vector_room: u64 = 19
+    let room = max_bytes - 20
+    let next: u64 = 0
+    let count: u64 = 0
+    while next < r.pending.len() && room >= run_room {
+        let status = r.pending[next].status
+        let run = fill_chunk(r.pending, next, status, TWCC_MAX_RUN)
+        let ones = fill_chunk(r.pending, next, TWCC_MISSING, 14)
+        let twos = fill_chunk(r.pending, next, TWCC_LARGE, 7)
+        // A vector if it says more than a run.
+        let size: u64 = if run >= ones && run >= twos || room < vector_room { 0 } else if ones >= twos { 14 } else { 7 }
+        let left = if size == 0 { run } else if size == 14 { ones } else { twos }
+        let bits: u16 = 0
+        let filled: u64 = 0
+        while left > 0 && (size > 0 || room >= run_room) {
+            let p = r.pending[next]
+            let n = least(p.count, left)
+            left -= n
+            filled += n
+            if size == 14 { bits = bits << n.to_u16() | p.status.to_u16() } else if size == 7 { bits = bits << (2 * n).to_u16() | p.status.to_u16() }
+            if p.status == TWCC_SMALL {
+                r.deltas.push_byte(p.delta.to_u8())
+                room -= 1
+            } else if p.status == TWCC_LARGE {
+                r.deltas.push_u16_be(p.delta.to_u16())
+                room -= 2
+            }
+            if n < p.count {
+                r.pending[next].count = p.count - n
+            } else {
+                next += 1
+                if p.status != TWCC_MISSING { r.unreported += 1 }
+            }
+        }
+        count += filled
+        if size == 14 {
+            // What follows the last packet counts as missing.
+            out.push_u16_be(0x8000 | bits << (14 - filled).to_u16())
+        } else if size == 7 {
+            out.push_u16_be(0xc000 | bits << (2 * (7 - filled)).to_u16())
+        } else {
+            out.push_u16_be(status.to_u16() << 13 | filled.to_u16())
+        }
+        room -= 2
+    }
+    out.put_u16_be(at + 14, count.to_u16())
+    out.push_bytes(r.deltas.view_of())
+    let pad = (4 - (out.len() - at) % 4) % 4
+    if pad > 0 {
+        for _ in 1..pad { out.push_byte(0) }
+        out.push_byte(pad.to_u8())
+        out.set(at, out.byte(at) | 0x20)
+    }
+    end_rtcp(mut out, at)
+
+    r.reports = r.reports.wrapping_add(1)
+    if r.unreported > 2 * TWCC_KEEP {
+        // Half of it at a time, so that each receipt is moved once at most.
+        let drop = r.unreported - TWCC_KEEP
+        r.receipts.drop_front(drop)
+        r.unreported = TWCC_KEEP
+    }
+    true
+}
+
+/// Turns what is unreported into statuses and deltas, as far as one report can express it.
+priv fn TwccReceiver.collect_pending(mut r: TwccReceiver, base_seq: u64, base_time: i64) {
+    r.pending.clear()
+    let seq = base_seq
+    let time = base_time
+    for i in r.unreported..r.receipts.len() {
+        let x = r.receipts[i]
+        if x.seq - base_seq >= 65_535 { return }
+        let missing = if x.seq - seq > 1 { x.seq - seq - 1 } else { 0 }
+        let delta = x.time.to_i64() - time
+        if missing > 0 { r.pending.push(TwccPending { status: TWCC_MISSING, count: missing, delta: 0 }) }
+        if delta < -8_192_000 || delta > 8_191_750 { return }
+        let steps = delta / 250
+        let status = if delta < 0 || delta > 63_750 { TWCC_LARGE } else { TWCC_SMALL }
+        r.pending.push(TwccPending { status, count: 1, delta: steps })
+        // The reader adds up what we write, so rounding errors must not pile up.
+        time += steps * 250
+        seq = x.seq
+    }
+}
+
+/// How many statuses from `next` on go into a chunk with `space` of them. A run holds only
+/// `status`. A vector holds everything up to `status`, and must be full unless nothing follows.
+priv fn fill_chunk(pending: [TwccPending], next: u64, status: u8, space: u64) -> u64 {
+    let filled: u64 = 0
+    let i = next
+    while i < pending.len() && filled < space {
+        let fits = if space == TWCC_MAX_RUN { pending[i].status == status } else if space == 14 { pending[i].status != TWCC_LARGE } else { true }
+        if !fits { break }
+        let n = least(pending[i].count, space - filled)
+        filled += n
+        i += 1
+    }
+    if space != TWCC_MAX_RUN && filled < space && i < pending.len() { 0 } else { filled }
+}

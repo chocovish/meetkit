@@ -1,0 +1,299 @@
+/// Estimates bandwidth from loss: which rate, and which loss that has nothing to do with it (a
+/// bad radio link), explain best what was lost lately. Can only lower the estimate from delay.
+/// This is `LossBasedBweV2` of libwebrtc.
+namespace mk.rtc
+
+priv const LOSS_WINDOW: u64 = 15
+/// An observation covers more than this.
+priv const LOSS_MIN_SPAN: u64 = 250_000
+/// After loss the estimate is held for a while, longer each time.
+priv const LOSS_FIRST_HOLD: u64 = 300_000
+priv const LOSS_MAX_HOLD: u64 = 60_000_000
+/// Growth is limited for this long after loss.
+priv const LOSS_GROWTH_WINDOW: u64 = 300_000
+
+@derive(Copy, Eq)
+pub enum LossState {
+    /// Loss does not limit the estimate.
+    Free
+    Increasing
+    Decreasing
+}
+
+/// Packets sent in some time, and what was lost of them.
+@derive(Copy)
+priv struct LossSample {
+    id: u64 = 0
+    used: bool = false
+    size: f64 = 0.0
+    lost: f64 = 0.0
+    rate: f64 = 0.0
+}
+
+/// A rate, and the loss there would be even below it.
+@derive(Copy)
+priv struct LossGuess {
+    rate: f64
+    inherent: f64
+}
+
+@derive(Copy)
+priv struct LossHold {
+    until: u64 = 0
+    duration: u64 = LOSS_FIRST_HOLD
+    rate: f64 = std.f64.INFINITY
+}
+
+/// Which guesses are tried.
+@derive(Copy)
+priv struct LossTuning {
+    factors: [f64; 3] = [1.02, 1.0, 0.95]
+    try_acked: bool = true
+    try_delay: bool = true
+    /// Don't grow while more is lost than the inherent loss.
+    cautious: bool = true
+}
+
+pub struct LossControl {
+    pub state: LossState = .Free
+    priv tuning: LossTuning = LossTuning {}
+    /// Bytes of the sample being collected.
+    priv size: u64 = 0
+    priv lost: u64 = 0
+    /// Send time of the last packet in the newest sample.
+    priv sampled_at: Option<u64> = .None
+    priv samples: [LossSample; 15] = [LossSample {}; 15]
+    priv count: u64 = 0
+    /// Weight of a sample by its age.
+    priv weights: [f64; 15]
+    /// The most the current loss allows.
+    priv ceiling: f64 = std.f64.INFINITY
+    priv reduced_at: Option<u64> = .None
+    priv growing_since: Option<u64> = .None
+    priv growth_limit: f64 = std.f64.INFINITY
+    priv guess: LossGuess = LossGuess { rate: std.f64.NEG_INFINITY, inherent: 0.01 }
+    priv estimate: f64 = std.f64.NEG_INFINITY
+    priv floor: f64 = 1_000.0
+    priv acked: f64 = std.f64.INFINITY
+    priv delay_estimate: f64 = std.f64.INFINITY
+    priv hold: LossHold = LossHold {}
+    priv in_alr: bool = false
+    priv capacity: Option<f64> = .None
+}
+
+pub fn LossControl.new() -> LossControl {
+    let weights: [f64; 15] = [1.0; 15]
+    for i in 1..LOSS_WINDOW { weights[i] = (0.9f64).pow(i.to_f64()) }
+    LossControl { weights: weights }
+}
+
+pub fn LossControl.set_estimate(mut c: LossControl, rate: f64) {
+    c.guess.rate = rate
+    c.estimate = rate
+}
+
+/// The rate at which packets arrive.
+pub fn LossControl.set_acked(mut c: LossControl, rate: f64) { c.acked = rate }
+
+/// Whether the application sends less than it could, and what the link was proven to carry then.
+/// Samples from both situations are not mixed.
+pub fn LossControl.set_alr(mut c: LossControl, in_alr: bool, capacity: Option<f64>) {
+    c.capacity = capacity
+    if c.in_alr == in_alr { return }
+    c.in_alr = in_alr
+    c.size = 0
+    c.lost = 0
+    c.sampled_at = .None
+    c.samples = [LossSample {}; 15]
+    c.ceiling = std.f64.INFINITY
+}
+
+/// The estimate, once there is one.
+pub fn LossControl.get(c: LossControl) -> Option<f64> { if c.estimate.is_finite() { .Some(c.estimate) } else { .None } }
+
+/// Takes in a report. `delay_estimate` is the estimate from delay.
+pub fn LossControl.update(mut c: LossControl, records: Vec<SentPacket>, delay_estimate: f64) {
+    c.delay_estimate = delay_estimate
+    if records.len() == 0 { return }
+    let .Some(now) = c.sample(records) else { return }
+    if !c.guess.rate.is_finite() { return }
+
+    let loss = c.average_loss()
+    let old = c.guess.rate
+    let best = c.best_guess(loss)
+    if best.rate < old { c.reduced_at = .Some(now) }
+    if c.tuning.cautious && loss > best.inherent && old < best.rate { best.rate = old }
+    if c.state != .Free { best.rate = c.limit_growth(best.rate, now) }
+
+    let floor = c.lower_bound()
+    let rate = best.rate.min(c.delay_estimate).min(c.ceiling).max(floor)
+    c.guess = if rate < best.rate { LossGuess { rate: rate, inherent: 0.0 } } else { LossGuess { rate: best.rate.max(floor), inherent: best.inherent } }
+
+    if c.state == .Decreasing && c.hold.until > now && rate < c.delay_estimate {
+        c.hold.rate = c.hold.rate.max(floor)
+        c.estimate = rate.min(c.hold.rate)
+        return
+    }
+
+    if rate >= c.delay_estimate {
+        c.hold = LossHold {}
+        c.state = .Free
+    } else if c.is_growing(c.estimate, rate) {
+        c.state = .Increasing
+    } else {
+        if c.state != .Decreasing {
+            c.hold = LossHold { until: now + c.hold.duration, duration: std.num.min(c.hold.duration * 2, LOSS_MAX_HOLD), rate: rate }
+        }
+        c.state = .Decreasing
+    }
+    c.estimate = rate
+
+    let window_over = if c.growing_since is .Some(at) { at + LOSS_GROWTH_WINDOW < now } else { true }
+    if c.state != .Free && window_over {
+        c.growth_limit = (c.guess.rate * 1.3).max(5_000.0)
+        c.growing_since = .Some(now)
+    }
+}
+
+/// How fast to come back after loss.
+priv fn LossControl.limit_growth(c: LossControl, wanted: f64, now: u64) -> f64 {
+    let rate = wanted
+    let old = c.guess.rate
+    if c.growing_since is .Some(at) && at + LOSS_GROWTH_WINDOW > now { rate = rate.min(c.growth_limit) }
+    if !c.is_growing(old, rate) || !c.acked.is_finite() { return rate }
+    let held = c.hold.rate.is_finite() && c.acked < c.hold.rate * 1.3
+    rate = old.max(rate.min(c.acked * if held { 1.2 } else { 1.5 }))
+    // Leaving the decrease must show.
+    if c.state == .Decreasing && rate == old { rate + 1.0 } else { rate }
+}
+
+priv fn LossControl.is_growing(c: LossControl, old: f64, new: f64) -> bool {
+    if c.state == .Free { return false }
+    old < new || (old == new && c.state == .Increasing)
+}
+
+priv fn LossControl.lower_bound(c: LossControl) -> f64 { if c.acked.is_finite() { c.floor.max(c.acked) } else { c.floor } }
+
+/// Collects packets, and gives the time of a new sample when they cover enough time.
+priv fn LossControl.sample(mut c: LossControl, records: Vec<SentPacket>) -> Option<u64> {
+    let last: u64 = 0
+    for r in records {
+        c.size += r.size.to_u64()
+        if r.arrived_at.is_none() { c.lost += r.size.to_u64() }
+        last = std.num.max(last, r.sent_at)
+    }
+    let from = c.sampled_at ?? last
+    c.sampled_at = .Some(from)
+    let span = less(last, from)
+    if span <= LOSS_MIN_SPAN { return .None }
+    c.sampled_at = .Some(last)
+    c.samples[c.count % LOSS_WINDOW] = LossSample { id: c.count, used: true, size: c.size.to_f64(), lost: c.lost.to_f64(), rate: rate_of(c.size, span) }
+    c.count += 1
+    c.size = 0
+    c.lost = 0
+    let loss = c.average_loss()
+    c.ceiling = if loss > 0.05 { 100_000.0 / (loss - 0.05) } else { std.f64.INFINITY }
+    .Some(last)
+}
+
+priv fn LossControl.weight(c: LossControl, s: LossSample) -> f64 { c.weights[c.count - 1 - s.id] }
+
+priv fn LossControl.average_loss(c: LossControl) -> f64 {
+    let total = 0.0
+    let lost = 0.0
+    for i in 0..LOSS_WINDOW {
+        let s = c.samples[i]
+        if !s.used { continue }
+        total += c.weight(s) * s.size
+        lost += c.weight(s) * s.lost
+    }
+    if total == 0.0 { 0.0 } else { lost / total }
+}
+
+priv struct LossBest {
+    guess: LossGuess
+    score: f64
+}
+
+priv fn LossControl.best_guess(c: LossControl, loss: f64) -> LossGuess {
+    let best = LossBest { guess: c.guess, score: std.f64.NEG_INFINITY }
+    let limit = c.guess.rate.max(c.upper_bound())
+    for i in 0..3u64 { c.consider(mut best, (c.tuning.factors[i] * c.guess.rate).min(limit), loss) }
+    if c.tuning.try_delay && c.delay_estimate.is_finite() && c.delay_estimate > c.guess.rate {
+        c.consider(mut best, c.delay_estimate.min(limit), loss)
+    }
+    if c.tuning.try_acked && c.acked.is_finite() { c.consider(mut best, c.acked.min(limit), loss) }
+    best.guess
+}
+
+priv fn LossControl.consider(c: LossControl, mut best: LossBest, rate: f64, loss: f64) {
+    let inherent = c.fit_inherent(LossGuess { rate: rate, inherent: feasible_loss(rate, c.guess.inherent) })
+    let guess = LossGuess { rate: rate, inherent: inherent }
+    let score = c.score(guess, loss)
+    if score > best.score {
+        best.score = score
+        best.guess = guess
+    }
+}
+
+/// Loss that can be inherent at a rate.
+priv fn feasible_loss(rate: f64, loss: f64) -> f64 {
+    let most = if rate == 0.0 { 1.0 } else { (0.05 + 100_000.0 / rate).min(1.0) }
+    loss.max(0.001).min(most)
+}
+
+/// One step of Newton's method towards the inherent loss that fits the samples best.
+priv fn LossControl.fit_inherent(c: LossControl, g: LossGuess) -> f64 {
+    let first = 0.0
+    let second = 0.0
+    for i in 0..LOSS_WINDOW {
+        let s = c.samples[i]
+        if !s.used { continue }
+        let p = loss_chance(g, s.rate)
+        let lost = s.lost / 1_000.0
+        let arrived = (s.size - s.lost) / 1_000.0
+        let w = c.weight(s)
+        first += w * (lost / p - arrived / (1.0 - p))
+        second -= w * (lost / (p * p) + arrived / ((1.0 - p) * (1.0 - p)))
+    }
+    if !(second < 0.0) { second = -0.000001 }
+    feasible_loss(g.rate, g.inherent - 0.75 * (first / second))
+}
+
+/// Chance that a packet is lost when sending at `sending`.
+priv fn loss_chance(g: LossGuess, sending: f64) -> f64 {
+    let inherent = g.inherent.clamp(0.0, 1.0)
+    let p = if sending > g.rate { inherent + (1.0 - inherent) * ((sending - g.rate) / sending) } else { inherent }
+    p.clamp(0.000001, 1.0 - 0.000001)
+}
+
+/// How well a guess explains the samples. Prefers high rates unless much is lost.
+priv fn LossControl.score(c: LossControl, g: LossGuess, loss: f64) -> f64 {
+    let room = 0.2 - loss
+    let bias = room / 0.002 + room.abs()
+    let preference = 0.0002 * bias * g.rate + 0.02 * bias * (1.0 + g.rate).ln()
+    let score = 0.0
+    for i in 0..LOSS_WINDOW {
+        let s = c.samples[i]
+        if !s.used { continue }
+        let p = loss_chance(g, s.rate)
+        let w = c.weight(s)
+        let size = s.size / 1_000.0
+        let lost = s.lost / 1_000.0
+        score += w * (lost / 1_000.0 * p.ln() + (size - lost) / 1_000.0 * (1.0 - p).ln())
+        score += w * preference * size / 1_000.0
+    }
+    score
+}
+
+/// The highest rate worth a guess.
+priv fn LossControl.upper_bound(c: LossControl) -> f64 {
+    let bound = c.ceiling
+    if c.in_alr && c.capacity is .Some(proven) { bound = bound.min(proven) }
+    if c.state != .Free { bound = bound.min(c.growth_limit) }
+    bound = bound.min(c.delay_estimate)
+    if !c.acked.is_finite() { return bound }
+    // The longer the last reduction is ago, the bolder.
+    if c.sampled_at is .Some(now) && c.reduced_at is .Some(at) { bound += c.acked * (less(now, at).to_f64() / 1_000_000.0).min(60.0) }
+    bound
+}

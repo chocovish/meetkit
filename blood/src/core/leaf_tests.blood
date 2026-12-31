@@ -1,0 +1,373 @@
+namespace mk.core
+
+test "detects H264 keyframes" {
+    assert is_keyframe_start(.H264, b"\x18\x00\x02\x67\x01\x00\x02\x68\x01")
+    assert is_keyframe_start(.H264, b"\x67\x01\x02")
+    // P slice
+    assert !is_keyframe_start(.H264, b"\x41\x01\x02")
+    // IDR without SPS
+    assert !is_keyframe_start(.H264, b"\x7c\x85\x00")
+    assert is_keyframe_start(.H264, b"\x7c\x87\x00")
+    assert !is_keyframe_start(.H264, [])
+    // Truncated STAP-As must not trap.
+    assert !is_keyframe_start(.H264, b"\x18\xff\xff\x41")
+    assert !is_keyframe_start(.H264, b"\x18\x00")
+    assert !is_keyframe_start(.H264, b"\x18\x00\x01\x41\x00\x05")
+}
+
+test "a keyframe whose start comes late is not an entrance" {
+    let (key, delta): (Vec<u8>, Vec<u8>) = (b"\x67\x01\x02", b"\x41\x01\x02")
+    let e = Entrance.new()
+    assert e.opens(.H264, 10, key)
+    assert !e.opens(.H264, 11, delta)
+    // 12 starts a keyframe, but got lost and is sent again after 13.
+    assert !e.opens(.H264, 13, delta)
+    assert !e.opens(.H264, 12, key)
+    assert e.opens(.H264, 14, key)
+}
+
+test "detects VP8 keyframes" {
+    assert is_keyframe_start(.Vp8, b"\x10\x00\x00\x00")
+    // inter frame
+    assert !is_keyframe_start(.Vp8, b"\x10\x01\x00\x00")
+    // continuation
+    assert !is_keyframe_start(.Vp8, b"\x00\x00\x00\x00")
+    // Extended descriptor with 15-bit picture id, TL0PICIDX and TID.
+    assert is_keyframe_start(.Vp8, b"\x90\xe0\x80\x01\x05\x00\x00\x00")
+    assert !is_keyframe_start(.Vp8, b"\x90\xe0\x80")
+    assert !is_keyframe_start(.Vp8, b"\x90")
+    assert !is_keyframe_start(.Vp8, [])
+}
+
+test "switching sources keeps the stream continuous" {
+    let t0: u64 = 7_000_000
+    let m = Munger.new(90_000, 100)
+    assert m.map(.H264, 5_000, 1_000_000, t0, []).is_none()
+    m.switch(.H264, 5_000, 1_000_000, t0, [])
+    let .Some(a) = m.map(.H264, 5_000, 1_000_000, t0, []) else { fail std.NotFound {} }
+    let .Some(b) = m.map(.H264, 5_001, 1_003_000, t0 + 33_000, []) else { fail std.NotFound {} }
+    assert a.seq == 101 && b.seq == 102
+    assert b.ts - a.ts == 3_000
+
+    // Another layer, with unrelated numbering, 33 ms later.
+    let t2 = t0 + 66_000
+    m.switch(.H264, 70_000, 42, t2, [])
+    let .Some(c) = m.map(.H264, 70_000, 42, t2, []) else { fail std.NotFound {} }
+    assert c.seq == 103
+    assert c.ts - b.ts >= 2_900 && c.ts - b.ts < 3_100
+    // Late packets from before the switch point are dropped.
+    assert m.map(.H264, 69_999, 0, t2, []).is_none()
+}
+
+test "upstream loss leaves a gap that a retransmission can fill" {
+    let m = Munger.new(90_000, 1)
+    m.switch(.H264, 10, 0, 5, [])
+    let out: Vec<u64> = []
+    for seq in [10u64, 12u64, 11u64] { if m.map(.H264, seq, 0, 5, []) is .Some(x) { out.push(x.seq) } }
+    assert out == [2, 4, 3]
+}
+
+test "timestamps wrap and never go backwards" {
+    let m = Munger.new(48_000, 1)
+    m.switch(.Opus, 1, std.u32.MAX, 1_000_000, [])
+    let .Some(a) = m.map(.Opus, 1, std.u32.MAX, 1_000_000, []) else { fail std.NotFound {} }
+    assert a.ts == std.u32.MAX
+    // The new source's packet carries an earlier time.
+    m.switch(.Opus, 500, 9, 900_000, [])
+    let .Some(b) = m.map(.Opus, 500, 9, 900_000, []) else { fail std.NotFound {} }
+    assert b.ts == 0
+}
+
+priv fn vp8_packet(pic: u16, tl0: u8) -> Vec<u8> {
+    [0x90, 0xe0, 0x80 | (pic >> 8).to_u8(), pic.to_u8(), tl0, 0, 0, 0]
+}
+
+test "VP8 picture ids continue across a switch" {
+    let m = Munger.new(90_000, 1)
+    let first = vp8_packet(300, 9)
+    m.switch(.Vp8, 1, 0, 5, first)
+    let .Some(a) = m.map(.Vp8, 1, 0, 5, first) else { fail std.NotFound {} }
+    assert a.vp8_patch.is_none()
+    let other = vp8_packet(17, 200)
+    m.switch(.Vp8, 900, 0, 5, other)
+    let .Some(b) = m.map(.Vp8, 900, 0, 5, other) else { fail std.NotFound {} }
+    let .Some(p) = b.vp8_patch else { fail std.NotFound {} }
+    // Picture id 301 and TL0PICIDX 10.
+    assert p.len == 3
+    assert p.offsets[0] == 2 && p.offsets[1] == 3 && p.offsets[2] == 4
+    assert p.bytes[0] == 0x81 && p.bytes[1] == 45 && p.bytes[2] == 10
+    assert m.last_pic == .Some(301)
+    assert m.last_tl0 == .Some(10)
+}
+
+test "a VP8 picture id of 7 bits is only patched while it fits" {
+    let m = Munger.new(90_000, 1)
+    let small: Vec<u8> = b"\x90\x80\x05\x00\x00"
+    m.switch(.Vp8, 1, 0, 5, vp8_packet(90, 0))
+    let _ = m.map(.Vp8, 1, 0, 5, vp8_packet(90, 0))
+    m.switch(.Vp8, 10, 0, 5, small)
+    let .Some(a) = m.map(.Vp8, 10, 0, 5, small) else { fail std.NotFound {} }
+    let .Some(p) = a.vp8_patch else { fail std.NotFound {} }
+    assert p.len == 1 && p.offsets[0] == 2 && p.bytes[0] == 91
+    // 127 + 86 has no room.
+    let .Some(b) = m.map(.Vp8, 11, 0, 5, b"\x90\x80\x7f\x00\x00") else { fail std.NotFound {} }
+    assert b.vp8_patch.is_none()
+}
+
+test "malformed VP8 descriptors are refused" {
+    // TL0PICIDX without a layer, and cut short at each field.
+    assert parse_vp8(b"\x90\x40\x05\x00\x00").is_none()
+    for n in 0..7 { assert parse_vp8(vp8_packet(300, 9).view_of()[..n]).is_none() == (n < 7) }
+    assert parse_vp8(vp8_packet(300, 9)).is_some()
+}
+
+priv fn req(priority: u8, max_layer: u64) -> Request {
+    Request { priority, rates: [150_000, 500_000, 1_700_000], max_layer, current: .None }
+}
+
+test "plenty of bandwidth gives everyone their best" {
+    let a = allocate(10_000_000, [req(0, 2), req(0, 1)])
+    assert a.layers == [.Some(2), .Some(1)]
+    assert a.ideal == 2_200_000
+    assert a.next_step == a.ideal
+}
+
+test "everyone gets something before anyone gets more" {
+    assert allocate(700_000, [req(9, 2), req(0, 2), req(0, 2)]).layers == [.Some(0), .Some(0), .Some(0)]
+    assert allocate(950_000, [req(9, 2), req(0, 2), req(0, 2)]).layers == [.Some(1), .Some(0), .Some(0)]
+}
+
+test "low priority is paused first" {
+    let a = allocate(200_000, [req(0, 2), req(5, 2)])
+    assert a.layers == [.None, .Some(0)]
+    assert a.next_step > 150_000 && a.next_step < a.ideal
+}
+
+test "holding a layer needs less than reaching it" {
+    let r = req(0, 1)
+    assert allocate(510_000, [r.clone()]).layers == [.Some(0)]
+    r.current = .Some(1)
+    assert allocate(510_000, [r]).layers == [.Some(1)]
+}
+
+test "empty requests are harmless" {
+    let none = Request { priority: 0, rates: [], max_layer: 0, current: .None }
+    assert allocate(1_000, [none]).layers == [.None]
+    assert allocate(1_000, []).ideal == 0
+}
+
+test "picks the layer for a tile" {
+    let layers = [mk.proto.Layer { width: 320, height: 180 }, mk.proto.Layer { width: 640, height: 360 }, mk.proto.Layer { width: 1280, height: 720 }]
+    assert layer_for_size(layers, 200, 112) == 0
+    assert layer_for_size(layers, 640, 360) == 1
+    assert layer_for_size(layers, 1920, 1080) == 2
+    assert layer_for_size([], 100, 100) == 0
+}
+
+/// The sender report time of `ms` milliseconds after 1970.
+priv fn ntp(ms: u64) -> u64 { (2_208_988_800 + ms / 1_000) << 32 | (ms % 1_000 << 32) / 1_000 }
+
+priv const EPOCH: u64 = 50_000_000
+priv fn at_ms(ms: u64) -> u64 { EPOCH + ms * 1_000 }
+priv fn near(a: u64, b: u64) -> bool { a + 2 >= b && b + 2 >= a }
+
+test "audio and video captured together map to the same time" {
+    // A sender whose clock is an hour ahead.
+    let hour: u64 = 3_600_000
+    let clock = SenderClock.new()
+    let (audio, video) = (TrackClock.new(), TrackClock.new())
+    clock.on_report(ntp(hour + 1_000), at_ms(1_040))
+    audio.on_report(ntp(hour + 1_000), 48_000)
+    clock.on_report(ntp(hour + 1_100), at_ms(1_120))
+    video.on_report(ntp(hour + 1_100), 9_000)
+    let a = audio.wallclock(clock, 96_000, 48_000, at_ms(2_050))
+    let v = video.wallclock(clock, 90_000, 90_000, at_ms(2_090))
+    assert near(a, v)
+    assert near(a, at_ms(2_020))
+}
+
+test "falls back to arrival times and survives wrap" {
+    let clock = SenderClock.new()
+    let t = TrackClock.new()
+    let start = std.u32.MAX - 100
+    assert t.wallclock(clock, start, 48_000, at_ms(500)) == at_ms(500)
+    // 20 ms later by timestamp, but 60 ms late in arriving.
+    assert t.wallclock(clock, start.wrapping_add(960), 48_000, at_ms(580)) == at_ms(520)
+}
+
+test "nonsense reports are ignored" {
+    let clock = SenderClock.new()
+    let t = TrackClock.new()
+    clock.on_report(ntp(10_000), EPOCH)
+    t.on_report(ntp(9_999_000), 0)
+    assert t.wallclock(clock, 0, 90_000, at_ms(1_000)) == at_ms(1_000)
+    // Extremes must not trap.
+    clock.on_report(std.u64.MAX, 0)
+    t.on_report(std.u64.MAX, std.u32.MAX)
+    let _ = t.wallclock(clock, std.u32.MAX / 2, 48_000, 1)
+    clock.on_report(0, 0)
+    t.on_report(0, 0)
+    assert t.wallclock(clock, std.u32.MAX / 2, 48_000, 1) == 1
+}
+
+priv fn hear(mut h: History, mut pool: mk.rtc.Pool, seq: u64, timestamp: u32, data: [u8]) {
+    let p = pool.add(std.bytes.Bytes.from_vec(data.to_vec()), 0, data.len())
+    h.push(mut pool, seq, timestamp, p)
+    pool.release(p)
+}
+
+/// The payload with copies, as bytes.
+priv fn red_of(mut h: History, mut pool: mk.rtc.Pool, copies: u8) -> Vec<u8> {
+    let .Some(p) = h.with_copies(mut pool, copies, 111) else { return [] }
+    let bytes = pool.bytes(p).to_vec()
+    pool.release(p)
+    bytes
+}
+
+test "copies come oldest first" {
+    let (h, pool) = (History.new(), mk.rtc.Pool.new())
+    assert h.with_copies(mut pool, 1, 111).is_none()
+    for i in 0..4 { hear(mut h, mut pool, i, i.to_u32() * 960, Vec.filled(i + 1, i.to_u8())) }
+    assert h.with_copies(mut pool, 0, 111).is_none()
+    assert red_of(mut h, mut pool, 1) == [0x80 | 111, 0x0f, 0, 3, 111, 2, 2, 2, 3, 3, 3, 3]
+    let two: Vec<u8> = [0x80 | 111, 0x1e, 0, 2, 0x80 | 111, 0x0f, 0, 3, 111, 1, 1, 2, 2, 2, 3, 3, 3, 3]
+    assert red_of(mut h, mut pool, 2) == two
+    // Made once.
+    let live = pool.live()
+    assert red_of(mut h, mut pool, 2) == two
+    assert pool.live() == live
+    h.clear(mut pool)
+    assert pool.live() == 0
+}
+
+test "missing and distant packets are left out" {
+    let (h, pool) = (History.new(), mk.rtc.Pool.new())
+    hear(mut h, mut pool, 5, 0, [1])
+    hear(mut h, mut pool, 7, 1_920, [2])
+    assert red_of(mut h, mut pool, 1) == [111, 2]
+    hear(mut h, mut pool, 6, 960, [3])
+    assert red_of(mut h, mut pool, 1) == [0x80 | 111, 0x0f, 0, 1, 111, 1, 3]
+    hear(mut h, mut pool, 8, 48_000, [4])
+    assert red_of(mut h, mut pool, 2) == [111, 4]
+    for i in 9..40 { hear(mut h, mut pool, i, i.to_u32(), [5]) }
+    assert pool.live() == 6
+    h.clear(mut pool)
+    assert pool.live() == 0
+}
+
+test "only lossy viewers get copies" {
+    assert [copies_for(l, 0) for l in [0.0f32, 0.01f32, 0.03f32, 0.1f32]] == [0, 0, 1, 2]
+    assert [copies_for(l, 2) for l in [0.0f32, 0.01f32, 0.03f32, 0.1f32]] == [0, 1, 2, 2]
+}
+
+priv fn talk(mut l: Loudness, db: i8, from: u64, ms: u64) -> u64 {
+    let t = from
+    for i in 0..ms / 20 {
+        t = from + i * 20_000
+        l.update(db, .Some(db > -50), t)
+    }
+    t
+}
+
+test "talking and going quiet" {
+    let l = Loudness.new()
+    let t = talk(mut l, -20, 1_000_000, 400)
+    assert l.is_speaking(t)
+    assert l.normalised() > 0.4
+    t = talk(mut l, -90, t, 1_000)
+    assert !l.is_speaking(t)
+}
+
+test "a single loud packet is not speech" {
+    let l = Loudness.new()
+    l.update(-10, .Some(true), 5)
+    assert !l.is_speaking(5)
+}
+
+test "loudest prefers incumbents on near ties" {
+    let (a, b, c) = (Loudness.new(), Loudness.new(), Loudness.new())
+    let _ = talk(mut a, -30, 1_000_000, 1_000)
+    let t = talk(mut b, -28, 1_000_000, 1_000)
+    let _ = talk(mut c, -90, 1_000_000, 1_000)
+    let all: Vec<(u32, Loudness)> = [(1, a), (2, b), (3, c)]
+    assert loudest(all, [], 1, t) == [2]
+    assert loudest(all, [1], 1, t) == [1]
+    assert loudest(all, [3], 2, t) == [2, 1]
+}
+
+test "private messages stay private" {
+    provide { mk.native.Crypto, std.sys.Clock.Live } {
+        let s = Social.new()
+        let first = s.add_chat("a", "A", " hi all ", .None, 0, 1)?
+        assert first.text == "hi all"
+        let _ = s.add_chat("a", "A", "psst", .Some("b"), 0, 1)?
+        assert s.chat_for("a").len() == 2
+        assert s.chat_for("b").len() == 2
+        assert s.chat_for("c").len() == 1
+        s.delete_chat(first.id)?
+        assert s.chat_for("c").is_empty()
+        assert (try s.delete_chat(first.id)).is_err()
+        for _ in 0..250 { let _ = s.add_chat("a", "A", "x", .None, 0, 1)? }
+        assert s.chat_for("c").len() == 200
+    }
+}
+
+test "slow mode and limits" {
+    provide { mk.native.Crypto, std.sys.Clock.Live } {
+        let s = Social.new()
+        let now: u64 = 5_000_000
+        let _ = s.add_chat("a", "A", "1", .None, 10, now)?
+        assert (try s.add_chat("a", "A", "2", .None, 10, now + 3_000_000)).is_err()
+        let _ = s.add_chat("b", "B", "2", .None, 10, now + 3_000_000)?
+        let _ = s.add_chat("a", "A", "3", .None, 10, now + 11_000_000)?
+        assert (try s.add_chat("a", "A", "   ", .None, 0, now)).is_err()
+        let long = "x".repeat(4_001)
+        assert (try s.add_chat("a", "A", long, .None, 0, now)).is_err()
+        // Characters count, not bytes.
+        let _ = s.add_chat("a", "A", "é".repeat(4_000), .None, 0, now)?
+    }
+    let r = RateLimit.new(2.0, 1.0)
+    let t = mk.now_us()
+    assert r.allow(t) && r.allow(t) && !r.allow(t)
+    assert r.allow(t + 1_100_000)
+}
+
+test "anonymous questions hide the author from the audience" {
+    provide { mk.native.Crypto, std.sys.Clock.Live } {
+        let s = Social.new()
+        let id = s.ask("a", "A", "why?", true)?
+        let .Some(hidden) = s.question(id, false) else { fail std.NotFound {} }
+        assert hidden.from.is_none() && hidden.from_name.is_none()
+        let .Some(shown) = s.question(id, true) else { fail std.NotFound {} }
+        assert shown.from == .Some("a")
+        s.upvote("b", id, true)?
+        s.upvote("b", id, true)?
+        assert s.questions(false)[0].upvotes == 1
+        s.upvote("b", id, false)?
+        assert s.questions(false)[0].upvotes == 0
+        s.answer(id, .Some(" because "))?
+        assert s.questions(false)[0].answered && s.questions(false)[0].answer == .Some("because")
+        s.dismiss(id)?
+        assert s.questions(true).is_empty()
+    }
+}
+
+test "poll votes are counted once and hidden until closed" {
+    provide { mk.native.Crypto } {
+        let s = Social.new()
+        assert (try s.create_poll("ok?", ["yes"], false, false)).is_err()
+        let id = s.create_poll("ok?", ["yes", "no"], false, false)?
+        s.vote("a", id, [0])?
+        s.vote("a", id, [1])?
+        s.vote("b", id, [1])?
+        assert (try s.vote("c", id, [0, 1])).is_err()
+        assert (try s.vote("c", id, [2])).is_err()
+        let .Some(open) = s.poll(id, false) else { fail std.NotFound {} }
+        assert open.results.is_none() && open.voters == 2
+        let .Some(seen) = s.poll(id, true) else { fail std.NotFound {} }
+        assert seen.results == .Some([0, 2])
+        s.close_poll(id)?
+        assert s.polls(false)[0].results == .Some([0, 2])
+        assert (try s.vote("c", id, [0])).is_err()
+    }
+}

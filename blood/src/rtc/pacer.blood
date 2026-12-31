@@ -1,0 +1,374 @@
+/// When the next packet may leave: a leaky bucket that spreads bursts of video over time, fills
+/// gaps with padding, and sends probes. Audio does not wait.
+namespace mk.rtc
+
+priv const PACER_MAX_RATE: f64 = 10_000_000_000.0
+priv const PACER_MAX_DEBT: u64 = 500_000
+priv const PACER_PADDING_BURST: u64 = 5_000
+/// Packets may leave early by this much, so that sending needs fewer wake-ups.
+priv const PACER_BURST: u64 = 40_000
+/// Longest burst in bytes, to not overfill socket buffers at high rates.
+priv const PACER_MAX_BURST: u64 = 63_000
+/// Send faster than allowed when packets would wait longer than this on average.
+priv const PACER_QUEUE_LIMIT: u64 = 2_000_000
+priv const PACER_FACTOR: f64 = 1.1
+/// Padding sent beside media: keeps NAT bindings and retransmission state alive.
+priv const PACER_PADDING_RATE: f64 = 50_000.0
+
+/// Bytes sent in `us` at `rate` bits per second.
+pub fn bytes_in(rate: f64, us: u64) -> u64 { (rate * (us.to_f64() / 1_000_000.0) / 8.0).round().to_u64() }
+
+/// Bits per second when `bytes` take `us`, 0 for no time.
+pub fn rate_of(bytes: u64, us: u64) -> f64 { if us == 0 { 0.0 } else { (bytes * 8).to_f64() / (us.to_f64() / 1_000_000.0) } }
+
+/// Nanoseconds to send `bytes` at `rate`, 0 when there is no rate.
+priv fn nanos_for(bytes: u64, rate: f64) -> u64 {
+    if rate <= 0.0 { return 0 }
+    ((bytes * 8).to_f64() / rate * 1_000_000_000.0).round().to_u64()
+}
+
+priv fn div_up(a: u64, b: u64) -> u64 { if a % b == 0 { a / b } else { a / b + 1 } }
+
+/// Microseconds to send `bytes` at `rate`, rounded up to never send early.
+pub fn time_for(bytes: u64, rate: f64) -> u64 { div_up(nanos_for(bytes, rate), 1_000) }
+
+/// `t + d`, or `NEVER` when that is too far away.
+pub fn later(t: u64, d: u64) -> u64 { if d >= NEVER - t { NEVER } else { t + d } }
+
+/// What waits on one m-line. Padding is not packets yet, only an amount wanted.
+@derive(Copy)
+priv struct PaceQueue {
+    unpaced: bool
+    /// Padding can be sent here.
+    pads: bool = false
+    packets: u64 = 0
+    bytes: u64 = 0
+    /// When the oldest packet was queued.
+    oldest: u64 = NEVER
+    /// When a packet last left, 0 for never.
+    emitted: u64 = 0
+    padding: u64 = 0
+}
+
+priv fn PaceQueue.is_idle(q: PaceQueue) -> bool { q.packets == 0 && q.padding == 0 }
+
+pub struct Pacer {
+    /// Rate asked for, and the one in use: higher during a probe or when queues are long.
+    priv pacing: f64
+    priv adjusted: f64 = 0.0
+    priv padding: f64 = 0.0
+    priv handled_at: Option<u64> = .None
+    priv has_sent: bool = false
+    priv next_at: u64 = NEVER
+    /// Bytes sent ahead of the rate.
+    priv media_debt: u64 = 0
+    priv padding_debt: u64 = 0
+    priv queues: Vec<PaceQueue>
+    /// Queues with something to send, in no order.
+    priv busy: Vec<u32>
+    /// Over all queues: packets, bytes, and how long the packets have waited at `waited_at`.
+    priv packets: u64 = 0
+    priv bytes: u64 = 0
+    priv waited: u64 = 0
+    priv waited_at: u64 = 0
+    /// Packets the wanted padding will take, and the waiting time they count for.
+    priv pad_packets: u64 = 0
+    priv pad_waited: u64 = 0
+    priv pad_bytes: u64 = 0
+    /// Number of queues with `pads`.
+    priv pad_queues: u64 = 0
+    /// `PROBE_QUEUE` may be used.
+    priv probe_queue_on: bool = false
+    priv next_queue: Option<u32> = .None
+    /// Probes to send, the first one is active.
+    priv probes: Vec<ProbeRun>
+    priv completed: Option<u32> = .None
+    /// After each packet `handle` must run before the next.
+    priv gated: bool = true
+}
+
+pub fn Pacer.new(rate: f64) -> Pacer {
+    let p = Pacer { pacing: rate, queues: Vec.new(), busy: Vec.new(), probes: Vec.new() }
+    p.queues.push(PaceQueue { unpaced: false })
+    p
+}
+
+pub fn Pacer.set_rates(mut p: Pacer, pacing: f64, padding: f64) {
+    p.pacing = pacing
+    p.padding = padding
+}
+
+/// Sets both rates from the bandwidth estimate.
+pub fn Pacer.configure(mut p: Pacer, estimate: f64, overusing: bool, has_media: bool, minimum: f64) {
+    let padding = if overusing || !has_media { 0.0 } else { PACER_PADDING_RATE.max(minimum).min(estimate) }
+    p.set_rates((estimate * PACER_FACTOR).max(padding), padding)
+}
+
+pub fn Pacer.add_queue(mut p: Pacer, unpaced: bool) -> u32 {
+    p.queues.push(PaceQueue { unpaced: unpaced })
+    (p.queues.len() - 1).to_u32()
+}
+
+pub fn Pacer.set_padding_source(mut p: Pacer, queue: u32, on: bool) {
+    let i = queue.to_u64()
+    if p.queues[i].pads == on { return }
+    p.queues[i].pads = on
+    if on {
+        p.pad_queues += 1
+    } else {
+        p.pad_queues -= 1
+        p.set_padding(queue, 0)
+    }
+}
+
+/// Lets probes use `PROBE_QUEUE` while no other queue can carry padding.
+pub fn Pacer.set_probe_queue(mut p: Pacer, on: bool) {
+    if p.probe_queue_on == on { return }
+    p.probe_queue_on = on
+    p.set_padding(PROBE_QUEUE, 0)
+}
+
+priv fn Pacer.wait_until(mut p: Pacer, now: u64) {
+    if now <= p.waited_at { return }
+    p.waited += (now - p.waited_at) * p.packets
+    p.waited_at = now
+}
+
+pub fn Pacer.enqueued(mut p: Pacer, queue: u32, bytes: u64, now: u64) {
+    p.wait_until(now)
+    let i = queue.to_u64()
+    let q = p.queues[i]
+    if q.is_idle() { p.busy.push(queue) }
+    q.packets += 1
+    q.bytes += bytes
+    q.oldest = std.num.min(q.oldest, now)
+    p.queues[i] = q
+    p.packets += 1
+    p.bytes += bytes
+}
+
+pub fn Pacer.dequeued(mut p: Pacer, queue: u32, bytes: u64, queued_at: u64, oldest: u64) {
+    let i = queue.to_u64()
+    let q = p.queues[i]
+    q.packets -= 1
+    q.bytes -= bytes
+    q.oldest = if q.packets == 0 { NEVER } else { oldest }
+    p.queues[i] = q
+    p.packets -= 1
+    p.bytes -= bytes
+    let own = if p.waited_at > queued_at { p.waited_at - queued_at } else { 0 }
+    p.waited = if p.packets == 0 || own > p.waited { 0 } else { p.waited - own }
+    if q.is_idle() { p.unlist(queue) }
+}
+
+priv fn Pacer.unlist(mut p: Pacer, queue: u32) {
+    for i in 0..p.busy.len() {
+        if p.busy[i] == queue {
+            let _ = try p.busy.swap_remove(i)
+            return
+        }
+    }
+}
+
+/// How many packets an amount of padding counts as, and how long those count as waiting.
+priv fn padding_weight(queue: u32, bytes: u64) -> (u64, u64) {
+    if queue == PROBE_QUEUE { return (div_up(bytes, MAX_BLANK_PADDING), 0) }
+    let packets = div_up(bytes, 800)
+    (packets, packets * 5_000)
+}
+
+/// Changes how much padding is wanted on a queue.
+pub fn Pacer.set_padding(mut p: Pacer, queue: u32, bytes: u64) {
+    let i = queue.to_u64()
+    let q = p.queues[i]
+    if q.padding == bytes { return }
+    let was_idle = q.is_idle()
+    let (old_packets, old_waited) = padding_weight(queue, q.padding)
+    let (packets, waited) = padding_weight(queue, bytes)
+    p.pad_packets = p.pad_packets - old_packets + packets
+    p.pad_waited = p.pad_waited - old_waited + waited
+    p.pad_bytes = p.pad_bytes - q.padding + bytes
+    q.padding = bytes
+    p.queues[i] = q
+    if was_idle { p.busy.push(queue) }
+    if q.is_idle() { p.unlist(queue) }
+}
+
+/// Padding still wanted on a queue.
+pub fn Pacer.padding_of(p: Pacer, queue: u32) -> u64 { p.queues[queue.to_u64()].padding }
+
+/// When `handle` must run next.
+pub fn Pacer.next_timeout(p: Pacer) -> u64 {
+    if p.handled_at is .Some(at) { std.num.min(p.next_at, at + PACER_BURST) } else { p.next_at }
+}
+
+/// Lets time pass and decides on the next packet. Runs after everything queued and sent.
+pub fn Pacer.handle(mut p: Pacer, now: u64) {
+    p.gated = false
+    p.next_at = NEVER
+    let before = p.handled_at ?? now
+    let elapsed = if now > before { now - before } else { 0 }
+    p.handled_at = .Some(now)
+    p.media_debt = less(p.media_debt, bytes_in(p.adjusted, elapsed))
+    p.padding_debt = less(p.padding_debt, bytes_in(p.padding, elapsed))
+    p.wait_until(now)
+    p.adjust_rate()
+
+    if p.want_padding(now) is .Some((queue, bytes)) {
+        let more = p.padding_of(queue) + bytes
+        p.set_padding(queue, more)
+        p.next_queue = .Some(queue)
+        return
+    }
+    if p.next_queue.is_some() { return }
+    let .Some((at, queue)) = p.next_send(now) else { return }
+    p.next_queue = if now < at { .None } else { queue }
+    p.next_at = at
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// The queue that may send one packet now, and the probe it counts for.
+pub fn Pacer.take(mut p: Pacer) -> Option<(u32, Option<u32>)> {
+    if p.gated { return .None }
+    let .Some(queue) = p.next_queue else { return .None }
+    p.next_queue = .None
+    p.gated = true
+    p.hurry()
+    .Some((queue, p.active_probe()))
+}
+
+/// Asks for `handle` a microsecond later, so that time moves on between packets.
+priv fn Pacer.hurry(mut p: Pacer) { p.next_at = if p.handled_at is .Some(at) { at + 1 } else { NEVER } }
+
+/// Counts a packet sent.
+pub fn Pacer.sent(mut p: Pacer, queue: u32, bytes: u64, kind: SentKind, now: u64) {
+    p.has_sent = true
+    match kind {
+        .Media => { p.queues[queue.to_u64()].emitted = now }
+        .Resend => { }
+        .Padding { charged } => {
+            let left = less(p.padding_of(queue), charged.to_u64())
+            p.set_padding(queue, left)
+            if queue == PROBE_QUEUE { p.queues[0].emitted = now }
+        }
+    }
+    p.media_debt = std.num.min(p.media_debt + bytes, bytes_in(p.adjusted, PACER_MAX_DEBT))
+    p.padding_debt = std.num.min(p.padding_debt + bytes, bytes_in(p.padding, PACER_MAX_DEBT))
+    if p.probes.len() == 0 { return }
+    p.probes[0].record(bytes, now)
+    if p.finish_probe() is .Some(id) { p.completed = .Some(id) }
+}
+
+pub fn Pacer.start_probe(mut p: Pacer, plan: ProbePlan) {
+    p.probes.push(ProbeRun { plan: plan })
+    p.hurry()
+}
+
+pub fn Pacer.active_probe(p: Pacer) -> Option<u32> {
+    if p.probes.len() == 0 { .None } else { .Some(p.probes[0].plan.cluster) }
+}
+
+/// The probe that was sent completely since the last call.
+pub fn Pacer.take_completed(mut p: Pacer) -> Option<u32> {
+    if p.completed is .Some(id) {
+        p.completed = .None
+        return .Some(id)
+    }
+    p.finish_probe()
+}
+
+priv fn Pacer.finish_probe(mut p: Pacer) -> Option<u32> {
+    if p.probes.len() == 0 || !p.probes[0].is_complete() { return .None }
+    let id = p.probes[0].plan.cluster
+    p.probes.drop_front(1)
+    .Some(id)
+}
+
+priv fn Pacer.adjust_rate(mut p: Pacer) {
+    p.adjusted = if p.probes.len() > 0 { p.probes[0].plan.rate } else { p.pacing }
+    let packets = p.packets + p.pad_packets
+    if packets == 0 { return }
+    // In nanoseconds, since str0m rounds to those.
+    let average = (p.waited + p.pad_waited) * 1_000 / packets
+    let wait = std.num.max(less(PACER_QUEUE_LIMIT * 1_000, average), 1_000_000)
+    let needed = ((p.bytes + p.pad_bytes) * 8).to_f64() / (wait.to_f64() / 1_000_000_000.0)
+    if needed > p.adjusted { p.adjusted = needed.min(PACER_MAX_RATE) }
+}
+
+/// When to send next and on which queue. Without a queue: when to look again for padding.
+priv fn Pacer.next_send(p: Pacer, now: u64) -> Option<(u64, Option<u32>)> {
+    let first: Option<u32> = .None
+    let urgent: Option<u32> = .None
+    let urgent_at = NEVER
+    let best: Option<u32> = .None
+    let best_key: (bool, u64) = (true, NEVER)
+    for id in p.busy {
+        let q = p.queues[id.to_u64()]
+        if first is .Some(f) && f < id { } else { first = .Some(id) }
+        if q.unpaced && q.oldest != NEVER && (q.oldest < urgent_at || (q.oldest == urgent_at && before(id, urgent))) {
+            urgent = .Some(id)
+            urgent_at = q.oldest
+        }
+        // Media before padding, then the queue that has waited longest for its turn.
+        let only_padding = q.packets == 0
+        let (key_padding, key_at) = best_key
+        let ahead = if only_padding != key_padding {
+            !only_padding
+        } else {
+            q.emitted < key_at || (q.emitted == key_at && before(id, best))
+        }
+        if best.is_none() || ahead {
+            best = .Some(id)
+            best_key = (only_padding, q.emitted)
+        }
+    }
+    if !p.has_sent && first.is_some() { return .Some((now, first)) }
+    if urgent.is_some() { return .Some((urgent_at, urgent)) }
+    let from = p.handled_at ?? now
+    if best.is_some() && p.adjusted > 0.0 {
+        if p.probes.len() > 0 { return .Some((p.probes[0].next_time(), best)) }
+        let drain = nanos_for(p.media_debt, p.adjusted)
+        let burst = std.num.min(nanos_for(PACER_MAX_BURST, p.adjusted), PACER_BURST * 1_000)
+        let wait = if drain >= burst { div_up(drain, 1_000) } else { 0 }
+        return .Some((later(from, wait), best))
+    }
+    if p.pad_queues == 0 && !p.probe_queue_on { return .None }
+    if p.probes.len() > 0 { return .Some((p.probes[0].next_time(), .None)) }
+    if p.padding <= 0.0 { return .None }
+    let drain = std.num.max(std.num.max(time_for(p.media_debt, p.adjusted), time_for(p.padding_debt, p.padding)), 1)
+    .Some((later(from, drain), .None))
+}
+
+priv fn before(id: u32, other: Option<u32>) -> bool { if other is .Some(o) { id < o } else { true } }
+
+/// Padding to ask for now, when nothing at all is queued.
+priv fn Pacer.want_padding(mut p: Pacer, now: u64) -> Option<(u32, u64)> {
+    if p.busy.len() > 0 { return .None }
+    if p.pad_queues == 0 && !p.probe_queue_on {
+        p.probes.clear()
+        return .None
+    }
+    let bytes: u64 = 0
+    if p.probes.len() > 0 {
+        let .Some(size) = p.probes[0].take_padding(now) else { return .None }
+        bytes = size
+    } else {
+        if p.media_debt != 0 || p.padding_debt != 0 || p.padding <= 0.0 { return .None }
+        bytes = bytes_in(p.padding, PACER_PADDING_BURST)
+    }
+    .Some((p.padding_queue(), bytes))
+}
+
+/// The queue for padding: the one that sent last.
+priv fn Pacer.padding_queue(p: Pacer) -> u32 {
+    let best = PROBE_QUEUE
+    let best_at: u64 = 0
+    for i in 1..p.queues.len() {
+        if p.queues[i].pads && p.queues[i].emitted >= best_at {
+            best = i.to_u32()
+            best_at = p.queues[i].emitted
+        }
+    }
+    best
+}

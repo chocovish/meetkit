@@ -1,0 +1,166 @@
+namespace mk.rtc
+
+test "send times round to milliseconds" {
+    let g = ArrivalGroups {}
+    for (sent, rounded) in [(0i64, 0i64), (499, 0), (500, 1_000), (1_499, 1_000), (1_500, 2_000)] {
+        let _ = add_group(mut g, sent, sent)
+        assert group_of(g).last_sent == rounded
+    }
+}
+
+/// The current group. There must be one.
+priv fn group_of(g: ArrivalGroups) -> ArrivalGroup { g.current ?? ArrivalGroup { first_sent: -1, first_arrived: -1, last_sent: -1, last_arrived: -1 } }
+
+/// Send and arrival delta of the group this packet completes.
+priv fn add_group(mut g: ArrivalGroups, sent: i64, arrived: i64) -> Option<(i64, i64)> {
+    if groups_add(mut g, sent, arrived) is .Some(d) { .Some((d.send, d.arrival)) } else { .None }
+}
+
+test "a compressed burst stays together" {
+    let g = ArrivalGroups {}
+    for (sent, arrived) in [(0i64, 0i64), (6_684, 1_000), (6_713, 1_250), (20_000, 20_000)] {
+        assert add_group(mut g, sent, arrived).is_none()
+    }
+    assert add_group(mut g, 30_000, 30_000) == .Some((13_000, 18_750))
+}
+
+test "groups share the origin of send times" {
+    let g = ArrivalGroups {}
+    for (sent, arrived) in [(0i64, 0i64), (20_490, 12_000), (26_499, 13_000)] {
+        assert add_group(mut g, sent, arrived).is_none()
+    }
+    assert add_group(mut g, 26_501, 14_250) == .Some((26_000, 13_000))
+}
+
+test "which packets belong to a group" {
+    let cases: Vec<Vec<(i64, i64)>> = [
+        [(0, 150), (50, 225), (1_005, 1_140), (4_995, 5_001), (5_700, 6_000)],
+        [(0, 150), (50, 225), (1_005, 1_140), (4_995, 5_001), (-100, 5_000), (5_700, 6_000)],
+        [(0, 150), (50, 225), (5_152, 5_224), (5_700, 6_000)],
+    ]
+    let sizes: Vec<u64> = Vec.new()
+    for packets in cases {
+        let size: u64 = 0
+        let group: Option<ArrivalGroup> = .None
+        for (sent, arrived) in packets {
+            let .Some(g) = group else {
+                group = .Some(ArrivalGroup { first_sent: sent, first_arrived: arrived, last_sent: sent, last_arrived: arrived })
+                size += 1
+                continue
+            }
+            if group_fit(g, sent, arrived) == .Yes {
+                g.last_sent = std.num.max(g.last_sent, sent)
+                g.last_arrived = std.num.max(g.last_arrived, arrived)
+                group = .Some(g)
+                size += 1
+            }
+        }
+        sizes.push(size)
+    }
+    assert sizes == [4, 4, 3]
+}
+
+test "groups that were reordered" {
+    let g = ArrivalGroups {}
+    for (sent, arrived) in [(0i64, 0i64), (60_000, 5_000), (40_000, 10_000)] {
+        assert add_group(mut g, sent, arrived).is_none()
+    }
+    assert add_group(mut g, 70_000, 20_000) == .Some((-20_000, 5_000))
+}
+
+priv fn trendline() -> Trendline { Trendline { history: Vec.new() } }
+
+test "the trend looks at twenty groups" {
+    let t = trendline()
+    trend_add(mut t, GroupDelta { send: 1_000, arrival: 1_000, at: 0 })
+    for _ in 0..25 { trend_add(mut t, GroupDelta { send: 1_000, arrival: 11_000, at: 350_000 }) }
+    assert t.history.len() == 20
+}
+
+test "growing delay is overuse, but not at once" {
+    let t = trendline()
+    for g in 0..5i64 {
+        for i in 0..5i64 { trend_add(mut t, GroupDelta { send: 1_000, arrival: 1_000, at: 5_000 * g + i * 40 }) }
+    }
+    assert t.usage == .Normal && t.history.len() == 20
+    // Where half a second without delay brings it.
+    t.threshold = 6.0
+    trend_add(mut t, GroupDelta { send: 5_000, arrival: 17_000, at: 25_000 })
+    assert t.usage == .Normal
+    trend_add(mut t, GroupDelta { send: 5_000, arrival: 18_000, at: 25_140 })
+    assert t.usage == .Normal
+    trend_add(mut t, GroupDelta { send: 8_000, arrival: 22_000, at: 25_250 })
+    assert t.usage == .Over
+}
+
+test "history stays sorted when groups arrive out of order" {
+    let t = trendline()
+    for at in [100_000i64, 200_000, 300_000, 400_000, -50_000, -100_000, -25_000, -300_000] {
+        trend_add(mut t, GroupDelta { send: 1_000, arrival: 10_000, at: at })
+    }
+    let last = -std.f64.INFINITY
+    for (x, _) in t.history {
+        assert x >= last
+        last = x
+    }
+    assert t.history.len() == 8
+}
+
+test "states of rate control" {
+    let expected: Vec<(RateState, LinkUsage, RateState)> = [
+        (.Hold, .Over, .Decrease), (.Hold, .Normal, .Increase), (.Hold, .Under, .Hold),
+        (.Increase, .Over, .Decrease), (.Increase, .Normal, .Increase), (.Increase, .Under, .Hold),
+        (.Decrease, .Over, .Decrease), (.Decrease, .Normal, .Hold), (.Decrease, .Under, .Hold),
+    ]
+    for (from, usage, to) in expected { assert rate_state_after(from, usage) == to }
+}
+
+priv const DT0: u64 = 77_000_000
+
+/// Feeds usage, arrival rate and time in ms, and gives the estimates, rounded up.
+priv fn run_rate(steps: Vec<(LinkUsage, f64, u64)>, rtt: Option<f64>) -> Vec<f64> {
+    let r = RateControl { estimate: 100_000.0, min: 10_000.0, max: 50_000_000.0 }
+    let out: Vec<f64> = Vec.new()
+    let given = rtt
+    for (usage, arriving, at) in steps {
+        rate_update(mut r, usage, arriving, given, DT0 + at * 1_000)
+        given = .None
+        out.push(r.estimate.ceil())
+    }
+    out
+}
+
+test "the rate grows by a share each second" {
+    assert run_rate([(.Normal, 85_000.0, 0), (.Normal, 95_000.0, 500), (.Normal, 97_000.0, 1_000)], .None) == [101_000.0, 104_963.0, 109_081.0]
+}
+
+test "underuse holds the rate" {
+    assert run_rate([(.Normal, 85_000.0, 0), (.Normal, 95_000.0, 500), (.Under, 97_000.0, 1_000), (.Under, 97_000.0, 2_000)], .None)
+        == [101_000.0, 104_963.0, 104_963.0, 104_963.0]
+}
+
+test "overuse cuts the rate, then it grows again" {
+    assert run_rate([(.Normal, 85_000.0, 0), (.Over, 90_000.0, 500)], .None) == [101_000.0, 76_500.0]
+    let steps: Vec<(LinkUsage, f64, u64)> = [
+        (.Normal, 85_000.0, 0), (.Over, 90_000.0, 500), (.Over, 75_000.0, 1_000),
+        (.Normal, 60_000.0, 1_500), (.Normal, 60_000.0, 2_500), (.Normal, 70_000.0, 3_500),
+    ]
+    assert run_rate(steps, .Some(0.08)) == [101_000.0, 76_500.0, 63_750.0, 66_251.0, 71_552.0, 72_552.0]
+}
+
+test "without fresh reports the estimate stands still" {
+    let c = DelayControl.new(300_000.0)
+    c.handle(.Some(300_000.0), DT0)
+    assert c.estimate() == 300_000.0 && c.next_timeout() == DT0 + 25_000
+    let acked: Vec<SentPacket> = [SentPacket { seq: 1, cluster: .None, sent_at: DT0, size: 1_000, reported: true, heard_at: DT0 + 40_000, arrived_at: .Some(DT0 + 20_000) }]
+    c.update(acked, .Some(300_000.0), .None, DT0 + 40_000)
+    let first = c.estimate()
+    assert first > 300_000.0
+    c.handle(.Some(300_000.0), DT0 + 60_000)
+    let second = c.estimate()
+    assert second > first
+    c.handle(.Some(300_000.0), DT0 + 91_000)
+    assert c.estimate() == second
+    c.update(acked, .Some(300_000.0), .Some(2_000_000.0), DT0 + 100_000)
+    assert c.estimate() == 2_000_000.0
+}

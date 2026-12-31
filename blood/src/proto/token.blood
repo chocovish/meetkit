@@ -1,0 +1,126 @@
+/// HS256 JSON Web Tokens. Your backend signs them, the server only verifies.
+namespace mk.proto
+
+/// Seconds of clock difference tolerated between the signer and this server.
+const LEEWAY_SECS: u64 = 30
+
+/// An API key and its secret.
+pub struct ApiKey { pub key: str, pub secret: str }
+
+@derive(Copy, Eq)
+pub enum TokenError { Malformed, Algorithm, UnknownKey, Signature, Expired, NotYetValid }
+
+pub fn TokenError.message(e: TokenError) -> str {
+    match e {
+        .Malformed => "token is malformed",
+        .Algorithm => "token must use HS256",
+        .UnknownKey => "unknown API key",
+        .Signature => "token signature is invalid",
+        .Expired => "token has expired",
+        .NotYetValid => "token is not valid yet",
+    }
+}
+
+/// `Grants` as they are written: what isn't granted is left out.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct WrittenGrants {
+    @std.Json(omit_empty: true) room: Option<str>
+    @std.Json(omit_empty: true) room_join: Option<bool>
+    @std.Json(omit_empty: true) room_create: Option<bool>
+    @std.Json(omit_empty: true) room_list: Option<bool>
+    @std.Json(omit_empty: true) room_admin: Option<bool>
+    @std.Json(omit_empty: true) room_record: Option<bool>
+    @std.Json(omit_empty: true) role: Option<Role>
+    @std.Json(omit_empty: true) can_publish: Option<bool>
+    @std.Json(omit_empty: true) can_publish_sources: Option<Vec<TrackSource>>
+    @std.Json(omit_empty: true) can_subscribe: Option<bool>
+    @std.Json(omit_empty: true) can_publish_data: Option<bool>
+    @std.Json(omit_empty: true) can_update_metadata: Option<bool>
+    @std.Json(omit_empty: true) hidden: Option<bool>
+    @std.Json(omit_empty: true) skip_waiting_room: Option<bool>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct WrittenClaims {
+    iss: str
+    sub: str
+    exp: u64
+    @std.Json(omit_empty: true) nbf: Option<u64>
+    @std.Json(omit_empty: true) name: Option<str>
+    @std.Json(omit_empty: true) metadata: Option<str>
+    @std.Json(omit_empty: true) attributes: Map<str, str>
+    grants: WrittenGrants
+    @std.Json(omit_empty: true) sha256: Option<str>
+}
+
+priv fn granted(yes: bool) -> Option<bool> { if yes { .Some(true) } else { .None } }
+
+priv fn claims_json(c: Claims) -> str {
+    let g: view Grants = c.grants
+    std.json.encode(WrittenClaims {
+        iss: c.iss.clone(),
+        sub: c.sub.clone(),
+        exp: c.exp,
+        nbf: c.nbf,
+        name: c.name.clone(),
+        metadata: c.metadata.clone(),
+        attributes: c.attributes.clone(),
+        sha256: c.sha256.clone(),
+        grants: WrittenGrants {
+            room: g.room.clone(),
+            room_join: granted(g.room_join),
+            room_create: granted(g.room_create),
+            room_list: granted(g.room_list),
+            room_admin: granted(g.room_admin),
+            room_record: granted(g.room_record),
+            role: g.role,
+            can_publish: g.can_publish,
+            can_publish_sources: g.can_publish_sources.clone(),
+            can_subscribe: g.can_subscribe,
+            can_publish_data: g.can_publish_data,
+            can_update_metadata: g.can_update_metadata,
+            hidden: granted(g.hidden),
+            skip_waiting_room: granted(g.skip_waiting_room),
+        },
+    })
+}
+
+/// Sign `claims` with an API secret. `claims.iss` must be the matching API key.
+pub fn sign_token(claims: Claims, secret: str) -> str {
+    let token = std.enc.base64_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", .UrlNoPad)
+    token.push(".")
+    token.push(std.enc.base64_str(claims_json(claims), .UrlNoPad))
+    let mac = std.crypto.hmac_sha256(secret, token)
+    token.push(".")
+    token.push(std.enc.base64_str(mac, .UrlNoPad))
+    token
+}
+
+@derive(std.Json)
+priv struct TokenHeader { alg: str }
+
+priv fn token_text(part: [u8]) -> str fails { TokenError } {
+    try { std.enc.base64_decode_vec(part, .UrlNoPad)?.into_str()? } catch { _ => fail TokenError.Malformed }
+}
+
+/// Checks a token and returns what it says. `keys` are the API keys that may sign.
+pub fn verify_token(token: str, now_secs: u64, keys: [ApiKey]) -> Claims fails { TokenError } {
+    let bytes: [u8] = token
+    let (first, last) = (std.bytes.find_byte(bytes, 0, bytes.len(), '.'), bytes.len())
+    if first == bytes.len() { fail TokenError.Malformed }
+    while bytes[last - 1] != '.' { last -= 1 }
+    let signed = last - 1
+    if signed <= first { fail TokenError.Malformed }
+
+    let header = std.json.decode<TokenHeader>(token_text(bytes[..first])?) catch { _ => fail TokenError.Malformed }
+    if header.alg != "HS256" { fail TokenError.Algorithm }
+    let claims = std.json.decode<Claims>(token_text(bytes[first + 1..signed])?) catch { _ => fail TokenError.Malformed }
+    let .Some(k) = keys.find_index({ k => k.key == claims.iss }) else { fail TokenError.UnknownKey }
+    let sig = std.enc.base64_decode_vec(bytes[last..], .UrlNoPad) catch { _ => fail TokenError.Malformed }
+    // Compares in constant time.
+    if !std.crypto.hmac_sha256_verify(keys[k].secret, bytes[..signed], sig) { fail TokenError.Signature }
+
+    if now_secs > LEEWAY_SECS && now_secs - LEEWAY_SECS > claims.exp { fail TokenError.Expired }
+    if claims.nbf is .Some(nbf) && now_secs + LEEWAY_SECS < nbf { fail TokenError.NotYetValid }
+    claims
+}

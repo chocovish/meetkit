@@ -1,0 +1,275 @@
+namespace mk.rtc
+
+priv const BT0: u64 = 50_000_000
+
+priv fn probe_run(rate: f64) -> ProbeRun { ProbeRun { plan: ProbePlan { cluster: 1, rate: rate, kind: .Initial } } }
+
+test "a slow probe still sends its five packets" {
+    let r = probe_run(10_000.0)
+    for i in 0..5u64 {
+        let at = if i == 0 { BT0 } else { r.next_time() }
+        let .Some(size) = r.take_padding(at) else { fail std.NotFound {} }
+        assert size <= MAX_BLANK_PADDING
+        r.record(size, at)
+    }
+    assert r.is_complete()
+}
+
+test "a probe needs its bytes and its packets" {
+    let r = probe_run(3_000_000.0)
+    assert r.plan.target_bytes() == 5_625
+    assert !r.is_complete()
+    for _ in 0..5 { r.record(100, BT0) }
+    assert !r.is_complete()
+    r = probe_run(3_000_000.0)
+    for _ in 0..2 { r.record(3_000, BT0) }
+    assert !r.is_complete()
+    r = probe_run(3_000_000.0)
+    for _ in 0..5 { r.record(1_200, BT0) }
+    assert r.is_complete()
+}
+
+test "bursts keep their distance" {
+    let r = probe_run(3_000_000.0)
+    r.plan.min_delta = 20_000
+    assert r.take_padding(BT0).is_some()
+    assert r.take_padding(BT0 + 19_000).is_none()
+    assert r.take_padding(BT0 + 20_000).is_some()
+    assert r.last_padding_at == .Some(BT0 + 20_000)
+}
+
+priv const SECOND: u64 = 1_000_000
+priv const MBIT: f64 = 1_000_000.0
+
+priv fn control(desired: f64, estimate: f64) -> ProbeControl {
+    let c = ProbeControl.new()
+    c.enable(true)
+    c.set_desired(desired)
+    c.set_estimate(estimate, .Delay)
+    c
+}
+
+/// Rate of the next probe, 0 for none.
+priv fn next_rate(mut c: ProbeControl, now: u64) -> f64 { if c.handle(now) is .Some(p) { p.rate } else { 0.0 } }
+
+/// The two first probes are over, two seconds passed.
+priv fn settled(desired: f64, estimate: f64) -> (ProbeControl, u64) {
+    let c = control(desired, estimate)
+    let _ = c.handle(BT0)
+    let _ = c.handle(BT0)
+    let now = BT0 + 2 * SECOND
+    let _ = c.handle(now)
+    (c, now)
+}
+
+test "first probes at 3 and 6 times the estimate, one per call" {
+    let c = control(50.0 * MBIT, 300_000.0)
+    let .Some(first) = c.handle(BT0) else { fail std.NotFound {} }
+    assert first.rate == 900_000.0 && first.min_packets == 5 && first.min_delta == 2_000 && !first.kind.is_alr()
+    assert c.next_timeout() == 0
+    assert next_rate(mut c, BT0) == 1_800_000.0
+    assert c.handle(BT0).is_none()
+}
+
+test "a good result leads to a faster probe" {
+    let c = control(50.0 * MBIT, MBIT)
+    let _ = c.handle(BT0)
+    let _ = c.handle(BT0)
+    c.set_estimate(5.0 * MBIT, .Delay)
+    assert next_rate(mut c, BT0 + 10_000) == 10.0 * MBIT
+}
+
+test "no probe without a finite estimate or a wish" {
+    let c = control(50.0 * MBIT, std.f64.INFINITY)
+    assert c.handle(BT0).is_none()
+    c = control(0.0, 300_000.0)
+    assert c.handle(BT0).is_none()
+}
+
+test "time going backwards does no harm" {
+    let c = control(50.0 * MBIT, 300_000.0)
+    let _ = c.handle(BT0)
+    let _ = c.handle(BT0)
+    let _ = c.handle(BT0 - 5 * SECOND)
+    assert c.handle(BT0 + SECOND).is_none()
+}
+
+/// Demand equals the estimate, optionally while application-limited.
+priv fn allocation(in_alr: bool) -> (ProbeControl, u64) {
+    let (c, now) = settled(500_000.0, 500_000.0)
+    if in_alr {
+        c.alr_started(now)
+        let _ = c.handle(now)
+    }
+    (c, now)
+}
+
+test "more demand is probed, with or without alr" {
+    for in_alr in [false, true] {
+        let (c, now) = allocation(in_alr)
+        c.set_desired(4.0 * MBIT)
+        assert c.next_timeout() <= now
+        let .Some(p) = c.handle(now) else { fail std.NotFound {} }
+        assert p.rate == MBIT && p.kind.is_alr() == in_alr
+        assert c.handle(now).is_none()
+
+        let (two, at) = allocation(in_alr)
+        two.set_desired(750_000.0)
+        assert next_rate(mut two, at) == 750_000.0
+        assert next_rate(mut two, at) == MBIT
+        assert two.handle(at).is_none()
+    }
+}
+
+test "only an increase over the last demand is probed" {
+    for in_alr in [false, true] {
+        let (c, now) = allocation(in_alr)
+        c.set_estimate(500_000.0, .Loss)
+        c.set_desired(4.0 * MBIT)
+        assert c.handle(now).is_none()
+        c.set_estimate(500_000.0, .Delay)
+        assert c.handle(now).is_none()
+        for desired in [4_000_000.0f64, 2_000_000.0, 2_000_000.0] {
+            c.set_desired(desired)
+            assert c.handle(now).is_none()
+        }
+        c.set_desired(3.0 * MBIT)
+        assert c.handle(now).is_some()
+    }
+}
+
+test "demand that grows during the first probes is not probed later" {
+    let c = control(500_000.0, 500_000.0)
+    let _ = c.handle(BT0)
+    let _ = c.handle(BT0)
+    c.set_desired(2.0 * MBIT)
+    assert c.handle(BT0 + SECOND / 2).is_none()
+    assert c.handle(BT0 + 2 * SECOND).is_none()
+    c.set_desired(3.0 * MBIT)
+    let .Some(p) = c.handle(BT0 + 2 * SECOND) else { fail std.NotFound {} }
+    assert p.rate == MBIT && !p.kind.is_alr()
+}
+
+test "congestion and a sufficient estimate stop probes for demand" {
+    for cause in [LimitCause.Loss, LimitCause.DelayIncreased] {
+        let (c, now) = allocation(false)
+        c.set_estimate(500_000.0, cause)
+        c.set_desired(4.0 * MBIT)
+        assert c.handle(now).is_none()
+    }
+    let (c, now) = allocation(false)
+    c.set_desired(200_000.0)
+    assert c.handle(now).is_none()
+    c.set_desired(400_000.0)
+    assert c.handle(now).is_none()
+}
+
+test "entering alr alone does not probe" {
+    let (c, now) = settled(5.0 * MBIT, MBIT)
+    c.alr_started(now)
+    assert c.handle(now).is_none()
+    c.set_desired(10.0 * MBIT)
+    assert next_rate(mut c, now) == 2.0 * MBIT
+}
+
+test "a large drop is checked after alr" {
+    let (c, now) = settled(5.0 * MBIT, 5.0 * MBIT)
+    c.alr_started(now)
+    c.alr_stopped(now + SECOND)
+    c.set_estimate(3.0 * MBIT, .Delay)
+    assert next_rate(mut c, now + 3 * SECOND) == 4_250_000.0
+}
+
+test "probes every five seconds in alr, also at the wanted rate" {
+    let (c, now) = settled(5.0 * MBIT, MBIT)
+    c.alr_started(now)
+    assert c.handle(now).is_none()
+    assert c.next_timeout() == now + SECOND
+    let .Some(p) = c.handle(now + 5 * SECOND) else { fail std.NotFound {} }
+    assert p.kind == .PeriodicAlr
+
+    let (full, at) = settled(2.0 * MBIT, MBIT)
+    full.alr_started(at)
+    assert full.handle(at).is_none()
+    full.set_estimate(2.0 * MBIT, .Delay)
+    assert full.handle(at + 5 * SECOND).is_some()
+}
+
+test "an estimate that stands still below the demand is probed" {
+    let (c, now) = settled(5.0 * MBIT, MBIT)
+    c.set_desired(5.0 * MBIT)
+    assert c.handle(now + 10 * SECOND).is_none()
+    c.set_desired(5.0 * MBIT)
+    let .Some(p) = c.handle(now + 14 * SECOND) else { fail std.NotFound {} }
+    assert p.kind == .Stagnant && p.rate == 2.0 * MBIT
+}
+
+priv fn probe_packet(i: u64, cluster: u32, sent_at: u64, arrived_at: Option<u64>) -> SentPacket {
+    SentPacket { seq: 1_000 + i, cluster: .Some(cluster), sent_at: sent_at, size: 1_200, reported: true, heard_at: BT0 + SECOND, arrived_at: arrived_at }
+}
+
+priv fn plan(cluster: u32) -> ProbePlan { ProbePlan { cluster: cluster, rate: 2.0 * MBIT, kind: .Initial } }
+
+test "a probe is kept for a second after it was sent" {
+    let e = ProbeEstimator.new()
+    assert e.next_timeout() == NEVER
+    assert e.start(plan(1), BT0)
+    assert e.next_timeout() == NEVER
+    e.end(1, BT0)
+    assert e.next_timeout() == BT0 + SECOND
+    e.handle(BT0 + SECOND)
+    assert e.tallies.len() == 0
+}
+
+test "lost probe packets don't change the result" {
+    let packets: Vec<SentPacket> = Vec.new()
+    for i in 0..5u64 { packets.push(probe_packet(i, 7, BT0 + i * 4_000, .Some(BT0 + i * 4_000 + 2_000))) }
+    let results: Vec<(ProbePlan, f64)> = Vec.new()
+    let e = ProbeEstimator.new()
+    let _ = e.start(plan(7), BT0)
+    e.update(packets, mut results)
+    assert results.len() == 1
+    let (_, alone) = results[0]
+    assert alone == 2_400_000.0
+    for i in 0..20u64 { packets.push(probe_packet(100 + i, 7, BT0 + (100 + i) * 1_000, .None)) }
+    let e2 = ProbeEstimator.new()
+    let _ = e2.start(plan(7), BT0)
+    e2.update(packets, mut results)
+    let (_, with_lost) = results[0]
+    assert with_lost == alone
+}
+
+test "a slower arrival shows the capacity" {
+    let packets: Vec<SentPacket> = Vec.new()
+    for i in 0..5u64 { packets.push(probe_packet(i, 7, BT0 + i * 4_000, .Some(BT0 + i * 8_000))) }
+    let results: Vec<(ProbePlan, f64)> = Vec.new()
+    let e = ProbeEstimator.new()
+    let _ = e.start(plan(7), BT0)
+    e.update(packets, mut results)
+    let (_, rate) = results[0]
+    assert rate == 1_200_000.0 * 0.95
+}
+
+test "impossible timing gives no result" {
+    let results: Vec<(ProbePlan, f64)> = Vec.new()
+    let packets: Vec<SentPacket> = Vec.new()
+    for i in 0..5u64 { packets.push(probe_packet(i, 9, BT0 + i * 50_000, .Some(BT0 + 300_000 + i % 2 * 1_000))) }
+    let e = ProbeEstimator.new()
+    let _ = e.start(plan(9), BT0)
+    e.update(packets, mut results)
+    assert results.len() == 0
+    packets.clear()
+    for i in 0..5u64 { packets.push(probe_packet(i, 10, BT0, .Some(BT0 + 20_000 + i * 1_000))) }
+    let _ = e.start(plan(10), BT0)
+    e.update(packets, mut results)
+    assert results.len() == 0
+}
+
+test "old probes make room for new ones" {
+    let e = ProbeEstimator.new()
+    for i in 0..15u32 { assert e.start(plan(i), BT0) }
+    for i in 15..20u32 { assert e.start(plan(i), BT0 + 3 * SECOND) }
+    assert !e.start(plan(100), BT0 + 3 * SECOND)
+    assert e.start(plan(101), BT0 + 6 * SECOND)
+    assert e.tallies.len() == 6
+}

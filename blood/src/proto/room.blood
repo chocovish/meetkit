@@ -1,0 +1,165 @@
+/// Rooms, participants, tracks and roles. JSON shapes match `crates/protocol`.
+namespace mk.proto
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum RoomKind { Meeting, Webinar }
+
+@derive(Copy, Eq, Ord, std.Json) @std.Json(rename_all: "lowercase")
+pub enum Role { Attendee, Speaker, CoHost, Host }
+
+pub fn Role.default_for(kind: RoomKind) -> Role { if kind == .Meeting { .Speaker } else { .Attendee } }
+pub fn Role.is_stage(r: Role) -> bool { r >= Role.Speaker }
+pub fn Role.can_moderate(r: Role) -> bool { r >= Role.CoHost }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum Stage { Backstage, Live, Ended }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum TrackKind { Audio, Video }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum TrackSource { Camera, Microphone, ScreenShare, ScreenShareAudio }
+
+pub fn TrackSource.kind(s: TrackSource) -> TrackKind {
+    if s == .Camera || s == .ScreenShare { .Video } else { .Audio }
+}
+
+/// The name used in error messages.
+pub fn TrackSource.label(s: TrackSource) -> str {
+    match s {
+        .Camera => "Camera",
+        .Microphone => "Microphone",
+        .ScreenShare => "ScreenShare",
+        .ScreenShareAudio => "ScreenShareAudio",
+    }
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum VideoCodec { H264, Vp8 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Layer {
+    pub rid: str = ""
+    pub width: u32
+    pub height: u32
+    pub max_bitrate: u32 = 0
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct TrackInfo {
+    pub sid: str
+    pub kind: TrackKind
+    pub source: TrackSource
+    @std.Json(omit_empty: true) pub name: Option<str>
+    pub muted: bool
+    pub layers: Vec<Layer>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Permissions {
+    pub can_publish: bool
+    pub can_publish_sources: Vec<TrackSource>
+    pub can_subscribe: bool
+    pub can_publish_data: bool
+    pub can_update_metadata: bool
+    pub can_moderate: bool
+    pub can_record: bool
+}
+
+@derive(Copy, Eq, Ord, std.Json) @std.Json(rename_all: "lowercase")
+pub enum ConnectionQuality { Excellent, Good, Poor, Lost }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct ParticipantInfo {
+    pub sid: str
+    pub identity: str
+    pub name: str
+    @std.Json(omit_empty: true) pub metadata: Option<str>
+    pub attributes: Map<str, str>
+    pub role: Role
+    pub permissions: Permissions
+    pub joined_at: u64
+    pub hidden: bool
+    @std.Json(omit_empty: true) pub hand_raised_at: Option<u64>
+    pub tracks: Vec<TrackInfo>
+}
+
+/// Settings for a room. `{}` is a normal meeting.
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct RoomConfig {
+    pub kind: RoomKind = .Meeting
+    @std.Json(omit_empty: true) pub metadata: Option<str> = .None
+    @std.Json(omit_empty: true) pub webhook_url: Option<str> = .None
+    pub max_participants: u32 = 0
+    pub empty_timeout: u32 = 300
+    pub departure_timeout: u32 = 20
+    pub waiting_room: bool = false
+    pub locked: bool = false
+    pub chat_enabled: bool = true
+    pub chat_slow_mode: u32 = 0
+    pub audio_slots: u8 = 3
+    pub codecs: Vec<VideoCodec> = [.H264, .Vp8]
+    pub start_backstage: bool = true
+    @std.Json(omit_empty: true) pub auto_record: Option<AutoRecord> = .None
+    @std.Json(omit_empty: true) pub hls: Option<RecordingOptions> = .None
+    pub hls_after: u32 = 0
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct AutoRecord {
+    pub options: RecordingOptions
+    pub min_participants: u32 = 1
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct RoomInfo {
+    pub sid: str
+    pub name: str
+    pub kind: RoomKind
+    pub stage: Stage
+    @std.Json(omit_empty: true) pub metadata: Option<str>
+    pub created_at: u64
+    pub max_participants: u32
+    pub participant_count: u32
+    pub attendee_count: u32
+    pub locked: bool
+    pub waiting_room: bool
+    pub chat_enabled: bool
+    pub chat_slow_mode: u32
+    pub recording: bool
+    @std.Json(omit_empty: true) pub spotlight: Option<str>
+    @std.Json(omit_empty: true) pub hls_url: Option<str>
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "snake_case")
+pub enum WebhookKind {
+    RoomStarted, RoomFinished, ParticipantJoined, ParticipantLeft, TrackPublished, TrackUnpublished,
+    RecordingStarted, RecordingQueued, RecordingComposing, RecordingEnded, WebinarLive, WebinarEnded
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct WebhookEvent {
+    pub id: str
+    pub event: WebhookKind
+    pub created_at: u64
+    pub room: RoomInfo
+    @std.Json(omit_empty: true) pub participant: Option<ParticipantInfo>
+    @std.Json(omit_empty: true) pub track: Option<TrackInfo>
+    @std.Json(omit_empty: true) pub recording: Option<RecordingInfo>
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum ServerRole { All, Rtc, Recorder }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct ServerStatus {
+    pub role: ServerRole
+    pub calls: Vec<RoomInfo>
+    pub recording: Vec<RecordingInfo>
+    pub queued: Vec<RecordingInfo>
+    pub composing: Vec<RecordingInfo>
+    pub compose_limit: u32
+    @std.Json(omit_empty: true) pub redis_connected: Option<bool>
+}
+
+pub const PROTOCOL_VERSION: u32 = 1

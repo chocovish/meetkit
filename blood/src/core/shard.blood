@@ -1,0 +1,215 @@
+/// A worker thread and the rooms that live on it.
+namespace mk.core
+
+/// How often rooms update speakers, bitrates and timeouts.
+const TICK: u64 = 100_000
+const IDLE: u64 = 5_000_000
+/// Messages handled before everything they caused is sent.
+const BATCH: u64 = 128
+
+/// Sends to the worker and counts it.
+pub fn Inbox.send(b: Inbox, move m: ShardMsg) {
+    let _ = b.queued.fetch_add(1, .Relaxed)
+    let _ = b.chan.try_send(move m)
+}
+
+struct Worker {
+    cx: Ctx
+    rooms: Table<Room>
+    /// Rooms with something to finish at the end of the batch.
+    touched: Vec<u64>
+    next_tick: u64
+    stopping: bool
+}
+
+fn Worker.new(config: CoreConfig, index: u32, now: u64) -> Worker needs { mk.native.Crypto } {
+    Worker { cx: Ctx.new(config, index, now), rooms: Table.new(), touched: [], next_tick: now + TICK, stopping: false }
+}
+
+/// Runs worker `index` until `x.stopping` is set and its rooms have closed.
+pub fn run_shard(x: Wires, config: CoreConfig, index: u32) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, mk.native.Crypto } {
+    let w = Worker.new(config, index, mk.now_us())
+    w.look_up_candidates(x)
+    while !(x.stopping.load(.Acquire) && w.rooms.len() == 0) {
+        w.work(x, x.shards[index.to_u64()])
+        w.hand_over(x)
+    }
+}
+
+priv fn Worker.look_up_candidates(mut w: Worker, x: Wires) { w.cx.candidates = x.candidates.with { mut list => list.clone() } }
+
+/// Waits for something to do and does it: a batch of messages, then once per connection what
+/// follows from them, instead of once per packet.
+priv fn Worker.work(mut w: Worker, x: Wires, inbox: Inbox) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let next = inbox.chan.recv_timeout(w.wait(mk.now_us()) * 1_000).ok()
+    let handled: u64 = 0
+    while w.take(x, inbox, std.mem.take(mut next)) {
+        handled += 1
+        if handled < BATCH { next = inbox.chan.try_recv().ok() }
+    }
+    w.cx.now = mk.now_us()
+    if w.cx.now >= w.next_tick { w.look_up_candidates(x) }
+    w.on_time()
+    let closed = w.finish()
+    if closed > 0 { let _ = inbox.rooms.fetch_sub(closed.to_i64(), .Relaxed) }
+}
+
+/// Handles a message that came in. False if there was none.
+priv fn Worker.take(mut w: Worker, x: Wires, inbox: Inbox, move next: Option<ShardMsg>) -> bool needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let .Some(m) = move next else { return false }
+    let _ = inbox.queued.fetch_sub(1, .Relaxed)
+    w.cx.now = mk.now_us()
+    if m is .Create { .. } || m is .Join { .. } { w.look_up_candidates(x) }
+    w.on_message(move m)
+    true
+}
+
+/// Microseconds until something is due.
+fn Worker.wait(w: Worker, now: u64) -> u64 {
+    let deadline = if w.rooms.len() > 0 { w.next_tick } else if w.stopping { now + TICK } else { now + IDLE }
+    if w.cx.timers.peek_view() is .Some(t) { deadline = std.num.min(deadline, t.value.at) }
+    since(now, deadline)
+}
+
+priv fn Worker.touch(mut w: Worker, at: u64) {
+    if !w.rooms.items[at].touched {
+        w.rooms.items[at].touched = true
+        w.touched.push(w.rooms.items[at].key)
+    }
+}
+
+/// The room, unless it has closed.
+priv fn Worker.open_room(mut w: Worker, room: u64) -> Option<u64> {
+    let .Some(at) = w.rooms.at(room) else { return .None }
+    if w.rooms.items[at].closed { return .None }
+    w.touch(at)
+    .Some(at)
+}
+
+fn Worker.on_message(mut w: Worker, move m: ShardMsg) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    match move m {
+        .Packet { packet } => {
+            let .Some(room) = w.cx.peer_rooms.get_cloned(packet.peer) else { return }
+            let .Some(at) = w.open_room(room) else { return }
+            w.rooms.items[at].on_packet(mut w.cx, move packet)
+        },
+        .Create { room, name, config } => {
+            if w.rooms.len() == 0 { w.next_tick = w.cx.now + TICK }
+            let made = Room.new(mut w.cx, room, move name, move config)
+            w.rooms.insert(room, move made)
+            w.touch(w.rooms.len() - 1)
+        },
+        .Join { room, conn, claims, options } => {
+            let .Some(at) = w.open_room(room) else { return w.cx.out.push(.JoinGone(conn)) }
+            w.rooms.items[at].join(mut w.cx, conn, move claims, options)
+        },
+        .Client { room, participant, connection, envelope } => {
+            let .Some(at) = w.open_room(room) else { return }
+            w.rooms.items[at].on_client(mut w.cx, participant, connection, envelope)
+        },
+        .SignalLost { room, participant, connection } => {
+            let .Some(at) = w.open_room(room) else { return }
+            w.rooms.items[at].signal_lost(mut w.cx, participant, connection)
+        },
+        .Info { room, req } => {
+            let .Some(at) = w.open_room(room) else { return w.cx.out.push(.Gone(req)) }
+            w.cx.out.push(.Info { req, info: w.rooms.items[at].info() })
+        },
+        .Participants { room, req } => {
+            let .Some(at) = w.open_room(room) else { return w.cx.out.push(.Gone(req)) }
+            w.cx.out.push(.Participants { req, list: w.rooms.items[at].participants() })
+        },
+        .Moderate { room, req, action } => {
+            let .Some(at) = w.open_room(room) else { return w.cx.out.push(.Gone(req)) }
+            match (try w.rooms.items[at].moderate_from_api(mut w.cx, action)) {
+                .Ok(created) => w.cx.out.push(.Moderated { req, created: created.clone() }),
+                .Err(refusal) => w.cx.out.push(.Rejected { req, error: refusal.reason.clone() }),
+            }
+        },
+        .SendData { room, topic, payload, to } => {
+            let .Some(at) = w.open_room(room) else { return }
+            w.rooms.items[at].send_data(mut w.cx, .None, topic, payload, to)
+        },
+        .Shutdown => {
+            w.stopping = true
+            for at in 0..w.rooms.len() {
+                w.touch(at)
+                w.rooms.items[at].close(mut w.cx, .ServerShutdown)
+            }
+        },
+    }
+}
+
+/// Handles timers, and the tick when it is time.
+fn Worker.on_time(mut w: Worker) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    while w.cx.timers.peek_view() is .Some(t) && t.value.at <= w.cx.now {
+        let .Some(due) = w.cx.timers.pop() else { return }
+        let .Some(room) = w.cx.peer_rooms.get_cloned(due.value.peer) else { continue }
+        let .Some(at) = w.open_room(room) else { continue }
+        w.rooms.items[at].on_timer(mut w.cx, due.value.peer, due.value.at)
+    }
+    if w.cx.now < w.next_tick { return }
+    w.next_tick = w.cx.now + TICK
+    for at in 0..w.rooms.len() {
+        w.touch(at)
+        w.rooms.items[at].tick(mut w.cx)
+    }
+}
+
+/// Finishes the batch in every room that took part. Returns how many rooms have closed.
+fn Worker.finish(mut w: Worker) -> u64 needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let closed: u64 = 0
+    for i in 0..w.touched.len() {
+        let key = w.touched[i]
+        let .Some(at) = w.rooms.at(key) else { continue }
+        w.rooms.items[at].touched = false
+        w.rooms.items[at].flush(mut w.cx)
+        if w.rooms.items[at].closed {
+            let _ = w.rooms.remove(key)
+            closed += 1
+        }
+    }
+    w.touched.clear()
+    closed
+}
+
+/// Gives the other threads what the batch produced.
+priv fn Worker.hand_over(mut w: Worker, x: Wires) needs { std.sys.Stdio, std.sys.Clock } {
+    // Before the messages, so that a client's first packet is known when it comes.
+    w.update_routes(x)
+    if w.cx.bytes_out > 0 { let _ = x.counters.bytes_out.fetch_add(std.mem.take(mut w.cx.bytes_out), .Relaxed) }
+    if w.cx.dropped > 0 { let _ = x.counters.dropped.fetch_add(std.mem.take(mut w.cx.dropped), .Relaxed) }
+    if w.cx.participants != 0 { let _ = x.counters.participants.fetch_add(std.mem.take(mut w.cx.participants), .Relaxed) }
+    if w.cx.tracks != 0 { let _ = x.counters.tracks.fetch_add(std.mem.take(mut w.cx.tracks), .Relaxed) }
+    if !w.cx.log.is_empty() {
+        for l in w.cx.log {
+            if l.warning { w.cx.config.log.warn(l.message, l.fields) } else { w.cx.config.log.info(l.message, l.fields) }
+        }
+        w.cx.log.clear()
+    }
+    if !w.cx.hooks.is_empty() {
+        let hooks = std.mem.take(mut w.cx.hooks)
+        for h in move hooks { let _ = x.hooks.try_send(move h) }
+    }
+    if !w.cx.out.is_empty() {
+        let _ = x.front.try_send(std.mem.take(mut w.cx.out))
+        x.front_waker.wake()
+    }
+}
+
+priv fn Worker.update_routes(mut w: Worker, x: Wires) {
+    let index = w.cx.index
+    let (added, ufrags) = (std.mem.take(mut w.cx.routes), std.mem.take(mut w.cx.closed_ufrags))
+    let (peers, hints) = (std.mem.take(mut w.cx.closed_peers), std.mem.take(mut w.cx.hints))
+    if added.is_empty() && ufrags.is_empty() && peers.is_empty() && hints.is_empty() { return }
+    x.routes.with { mut known =>
+        for n in added {
+            known.ufrags.insert(n.ufrag.clone(), Route { peer: n.peer, shard: index })
+            known.peers.insert(n.peer, ())
+        }
+        for u in ufrags { let _ = known.ufrags.remove(u) }
+        for p in peers { let _ = known.peers.remove(p) }
+        for h in hints { known.hints.push((h.0, Route { peer: h.1, shard: index })) }
+        if !hints.is_empty() { known.hinted = true }
+    }
+}

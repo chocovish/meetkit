@@ -1,0 +1,599 @@
+namespace mk.server
+
+priv fn feed(mut p: Parser, mut i: Input, text: str) -> Parsed {
+    i.compact()
+    i.bytes.push_str(text)
+    p.next(mut i)
+}
+
+test "a request is read in one piece" {
+    let p = Parser.new()
+    let i = Input.new()
+    assert feed(mut p, mut i, "GET /v1/rooms?x=1 HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer t\r\n\r\n") is .Done
+    assert p.request.method == Method.Get
+    assert p.request.path == "/v1/rooms"
+    assert p.request.authorization == .Some("Bearer t")
+    assert p.request.keep_alive
+    assert i.len() == 0
+}
+
+test "a request is read byte by byte, and the next one follows" {
+    let text = "\r\nPOST /a HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: 5\r\n\r\nhelloGET /b HTTP/1.0\r\nconnection: Keep-Alive\r\n\r\n"
+    let p = Parser.new()
+    let i = Input.new()
+    let paths = ""
+    let heads: u64 = 0
+    for k in 0..text.len() {
+        i.compact()
+        i.bytes.push_byte(text.byte(k))
+        while true {
+            match p.next(mut i) {
+                .Head => { heads += 1 }
+                .Done => {
+                    paths.push(p.request.path)
+                    if p.request.path == "/a" { assert p.request.body.to_str()? == "hello" }
+                    break
+                }
+                .More => break
+                _ => assert false
+            }
+        }
+    }
+    assert paths == "/a/b"
+    assert heads == 1
+    assert p.request.http10 && p.request.keep_alive
+}
+
+test "requests that wait in one buffer are taken one at a time" {
+    let p = Parser.new()
+    let i = Input.new()
+    assert feed(mut p, mut i, "GET /a HTTP/1.1\n\nGET /b HTTP/1.1\r\nconnection: close\r\n\r\n") is .Done
+    assert p.request.path == "/a"
+    assert p.next(mut i) is .Done
+    assert p.request.path == "/b" && !p.request.keep_alive
+    assert p.next(mut i) is .More
+}
+
+test "chunked bodies, torn anywhere" {
+    let text = "POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n4;x=y\r\nwiki\r\nA\r\n0123456789\r\n0\r\nx: y\r\n\r\n"
+    for cut in 1..text.len() {
+        let p = Parser.new()
+        let i = Input.new()
+        let done = false
+        for part in 0..2 {
+            i.compact()
+            i.bytes.push_str(if part == 0 { text[0..cut] } else { text[cut..] })
+            while true {
+                match p.next(mut i) {
+                    .Head => ()
+                    .Done => { done = true; break }
+                    .More => break
+                    _ => assert false
+                }
+            }
+        }
+        assert done
+        assert p.request.body.to_str()? == "wiki0123456789"
+        assert p.is_idle()
+    }
+}
+
+test "bad requests are refused" {
+    for text in [
+        "GET\r\n\r\n", "GET / HTTP/2.0\r\n\r\n", "GET / \r\n\r\n", "G@T / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nno colon\r\n\r\n",
+        "GET / HTTP/1.1\r\nbad name: x\r\n\r\n", "GET / HTTP/1.1\r\n: x\r\n\r\n", "GET / HTTP/1.1\r\na: b\r\n folded\r\n\r\n",
+        "GET / HTTP/1.1\r\ncontent-length: -1\r\n\r\n", "GET / HTTP/1.1\r\ncontent-length: 99999999999999999999\r\n\r\n",
+        "GET / HTTP/1.1\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\n", "GET / HTTP/1.1\r\ntransfer-encoding: gzip\r\n\r\n",
+        "GET / HTTP/1.0\r\ntransfer-encoding: chunked\r\n\r\n", "GET x HTTP/1.1\r\n\r\n", "GET  HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\na: b\x01\r\n\r\n",
+    ] {
+        let p = Parser.new()
+        let i = Input.new()
+        assert feed(mut p, mut i, text) is .Bad(400)
+    }
+    for body in ["x\r\n", "\r\n", "fffffffffffffffff\r\n", "1\r\nab", "-1\r\n"] {
+        let p = Parser.new()
+        let i = Input.new()
+        assert feed(mut p, mut i, "POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n") is .Head
+        let r = feed(mut p, mut i, body)
+        assert r is .Bad(400)
+    }
+}
+
+test "heads and bodies have limits" {
+    let p = Parser.new()
+    let i = Input.new()
+    i.bytes.push_str("GET / HTTP/1.1\r\nx: ")
+    i.bytes.resize(MAX_HEAD + 1, 'a')
+    assert p.next(mut i) is .Bad(431)
+
+    let many = "GET / HTTP/1.1\r\n"
+    for _ in 0..101 { many.push("a: b\r\n") }
+    many.push("\r\n")
+    let p = Parser.new()
+    let i = Input.new()
+    assert feed(mut p, mut i, many) is .Bad(431)
+
+    let p = Parser.new()
+    let i = Input.new()
+    i.bytes.push_str("GET /")
+    i.bytes.resize(65_600, 'a')
+    i.bytes.push_str(" HTTP/1.1\r\n\r\n")
+    assert p.next(mut i) is .Bad(414)
+
+    let p = Parser.new()
+    let i = Input.new()
+    assert feed(mut p, mut i, "POST / HTTP/1.1\r\ncontent-length: 2097153\r\n\r\n") is .Head
+    assert p.next(mut i) is .TooLarge
+
+    let p = Parser.new()
+    let i = Input.new()
+    assert feed(mut p, mut i, "POST / HTTP/1.1\r\ncontent-length: 2097152\r\n\r\n") is .Head
+    p.skip_body()
+    i.bytes.resize(MAX_BODY, 'a')
+    assert p.next(mut i) is .Done
+    assert p.request.body.len() == 0
+
+    let p = Parser.new()
+    let i = Input.new()
+    assert feed(mut p, mut i, "POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n") is .Head
+    assert feed(mut p, mut i, "fffffffffffff\r\n") is .TooLarge
+}
+
+test "a random request never breaks the parser" {
+    let seed: u64 = 7
+    let words = ["GET ", "/", " HTTP/1.1", "\r\n", "\n", "\r", "content-length: ", "5", "transfer-encoding: chunked", "0", ":", " ", "\x00", "é", "a", ";", "ffff", "POST / HTTP/1.1\r\n", "\r\n\r\n"]
+    for _ in 0..3_000 {
+        let p = Parser.new()
+        let i = Input.new()
+        for _ in 0..12 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+            i.compact()
+            i.bytes.push_str(words[(seed >> 33) % words.len()])
+            let stop = false
+            for _ in 0..8 {
+                match p.next(mut i) {
+                    .More => break
+                    .Bad(_) => { stop = true; break }
+                    _ => ()
+                }
+            }
+            if stop { break }
+        }
+        assert i.len() < 1_000
+    }
+}
+
+test "responses" {
+    let p = Parser.new()
+    let i = Input.new()
+    let _ = feed(mut p, mut i, "HEAD /healthz HTTP/1.1\r\n\r\n")
+    let out = std.bytes.Bytes.new()
+    Response.text(200, "ok").write(p.request, true, "D", mut out)
+    assert out.to_str()? == "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\ncontent-length: 2\r\ndate: D\r\n\r\n"
+    let _ = feed(mut p, mut i, "GET / HTTP/1.1\r\n\r\n")
+    out.clear()
+    Response.error(404, "no \"such\"").write(p.request, false, "D", mut out)
+    assert out.to_str()?.ends_with("content-length: 25\r\nconnection: close\r\ndate: D\r\n\r\n{\"error\":\"no \\\"such\\\"\"}") || out.to_str()?.ends_with("{\"error\":\"no \\\"such\\\"\"}")
+    assert http_date(std.time.Timestamp { ns: 784_111_777_000_000_000 }) == "Sun, 06 Nov 1994 08:49:37 GMT"
+}
+
+test "paths and content types" {
+    assert percent_decode("a%20b%2Fc") == .Some("a b/c")
+    assert percent_decode("%zz%4") == .Some("%zz%4")
+    assert percent_decode("%41") == .Some("A")
+    assert percent_decode("%ff") == .None
+    assert is_json(.Some("application/json")) && is_json(.Some("Application/JSON; charset=utf-8")) && is_json(.Some("application/vnd.x+json"))
+    assert !is_json(.Some("text/json")) && !is_json(.None) && !is_json(.Some("application/jsonx")) && !is_json(.Some("application/"))
+}
+
+/// A client's frame, masked.
+priv fn client_frame(mut out: std.bytes.Bytes, first: u8, payload: [u8]) {
+    let n = payload.len()
+    out.push_byte(first)
+    if n < 126 { out.push_byte(0x80 | n.to_u8()) } else if n < 65_536 {
+        out.push_byte(0xfe)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0xff)
+        out.push_u64_be(n)
+    }
+    let key: [u8; 4] = [1, 2, 3, 250]
+    out.push_bytes(key)
+    for k in 0..n { out.push_byte(payload[k] ^ key[k & 3]) }
+}
+
+test "the handshake example of the RFC" {
+    assert ws_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "messages, fragments and control frames, torn anywhere" {
+    let wire = std.bytes.Bytes.new()
+    client_frame(mut wire, 0x01, b"h\xc3")
+    client_frame(mut wire, 0x89, "ping")
+    client_frame(mut wire, 0x80, b"\xa9")
+    client_frame(mut wire, 0x81, "two")
+    client_frame(mut wire, 0x82, "bin")
+    client_frame(mut wire, 0x8a, "")
+    client_frame(mut wire, 0x88, b"\x03\xe8bye")
+    for cut in 0..wire.len() {
+        let d = Decoder.new()
+        let i = Input.new()
+        let seen = ""
+        for part in 0..2 {
+            i.compact()
+            i.bytes.push_bytes(if part == 0 { wire.view_range(0, cut) } else { wire.view_range(cut, wire.len()) })
+            while true {
+                match d.next(mut i) {
+                    .More => break
+                    .Text(t) => seen.push("[$t]")
+                    .Binary => seen.push("b")
+                    .Ping(p) => seen.push("<${p.to_str()?}>")
+                    .Pong => seen.push("p")
+                    .Close(code) => seen.push("$code")
+                    .Broken => seen.push("!")
+                }
+            }
+        }
+        assert seen == "<ping>[hé][two]bp1000"
+    }
+}
+
+priv fn decode_one(wire: std.bytes.Bytes) -> Received {
+    let d = Decoder.new()
+    let i = Input.new()
+    i.bytes.push_bytes(wire.view_of())
+    d.next(mut i)
+}
+
+test "broken frames are refused" {
+    // Reserved bits, unknown opcodes, a long or torn control frame, a stray continuation, bad text,
+    // a close code of one byte.
+    let firsts: Vec<u8> = [0xc1, 0x83, 0x8b, 0x09, 0x80, 0x81, 0x88]
+    for k in 0..firsts.len() {
+        let wire = std.bytes.Bytes.new()
+        let payload: Vec<u8> = if k == 5 { [0xff] } else { [1] }
+        client_frame(mut wire, firsts[k], payload)
+        assert decode_one(wire) is .Broken
+    }
+    let long = std.bytes.Bytes.zeroed(126)
+    let wire = std.bytes.Bytes.new()
+    client_frame(mut wire, 0x89, long.view_of())
+    assert decode_one(wire) is .Broken
+    // Not masked.
+    let wire = std.bytes.Bytes.new()
+    ws_text(mut wire, "hi")
+    assert decode_one(wire) is .Broken
+    // A length of 2^64 - 1.
+    let wire = std.bytes.Bytes.new()
+    wire.push_u16_be(0x81ff)
+    wire.push_u64_be(std.u64.MAX)
+    assert decode_one(wire) is .Broken
+    // A second message before the first has ended.
+    let wire = std.bytes.Bytes.new()
+    client_frame(mut wire, 0x01, "a")
+    client_frame(mut wire, 0x81, "b")
+    assert decode_one(wire) is .Broken
+}
+
+test "messages may be 256 KB, whole or in parts" {
+    let full = std.bytes.Bytes.new()
+    full.resize(MAX_MESSAGE, 'a')
+    let wire = std.bytes.Bytes.new()
+    client_frame(mut wire, 0x81, full.view_of())
+    assert decode_one(wire) is .Text(t) && t.len() == MAX_MESSAGE
+    full.push_byte('a')
+    let wire = std.bytes.Bytes.new()
+    client_frame(mut wire, 0x81, full.view_of())
+    assert decode_one(wire) is .Broken
+    let wire = std.bytes.Bytes.new()
+    client_frame(mut wire, 0x01, full.view_range(0, 200_000))
+    client_frame(mut wire, 0x80, full.view_range(0, 62_145))
+    assert decode_one(wire) is .Broken
+}
+
+test "server frames" {
+    let out = std.bytes.Bytes.new()
+    ws_text(mut out, "hi")
+    ws_close(mut out, 0)
+    ws_close(mut out, 1000)
+    assert out.view_of() == b"\x81\x02hi\x88\x00\x88\x02\x03\xe8"
+    let long = std.bytes.Bytes.zeroed(300)
+    out.clear()
+    ws_frame(mut out, 1, long.view_of())
+    assert out.view_range(0, 4) == b"\x81\x7e\x01\x2c"
+    let long = std.bytes.Bytes.zeroed(70_000)
+    out.clear()
+    ws_frame(mut out, 1, long.view_of())
+    assert out.view_range(0, 10) == b"\x81\x7f\x00\x00\x00\x00\x00\x01\x11\x70"
+}
+
+priv fn test_config() -> Config fails { ConfigError } { Config.from_vars([("MEETKIT_KEYS", "key:a-secret-that-is-long-enough-to-be-accepted")], false)? }
+
+priv fn grants_of(move room: Option<str>) -> mk.proto.Grants { mk.proto.Grants { room, room_list: true, room_admin: true, room_create: true, room_record: true } }
+
+priv fn request(text: str) -> Request {
+    let p = Parser.new()
+    let i = Input.new()
+    i.bytes.push_str(text)
+    while true { if p.next(mut i) is .Done | .More | .Bad(_) | .TooLarge { break } }
+    p.request
+}
+
+priv fn asked(text: str, move room: Option<str>) -> Answer fails { ConfigError, std.NotFound } {
+    let r = request(text)
+    let .Some(target) = find_target(r.path, false) else { fail std.NotFound {} }
+    decide(test_config()?, target, grants_of(room), r, false, false)
+}
+
+test "routes" {
+    assert find_target("/v1/rooms", false) is .Some(.Rooms)
+    assert find_target("/v1/rooms/a%2Fb", false) is .Some(.Room(r)) && r == "a%2Fb"
+    assert find_target("/v1/rooms/a/participants/b", false) is .Some(.Participant { room, identity }) && room == "a" && identity == "b"
+    assert find_target("/v1/recordings/a/stop", false) is .Some(.StopRecording(_))
+    assert find_target("/hls/a/live.m3u8", false) is .Some(.Hls { .. })
+    for path in ["/", "", "*", "/v1", "/v1/rooms/", "/v1/rooms//actions", "/v1/rooms/a/", "/v1/rooms/a/nothing", "/v1/rooms/a/actions/b", "/v1/rooms/a/participants/b/c", "/v2/rooms/a", "/hls/a", "/hls/a/b/c", "x/v1/rooms/a", "/healthz/"] {
+        assert find_target(path, false) is .None
+    }
+    // A server that only makes videos.
+    assert find_target("/v1/rooms", true) is .None
+    assert find_target("/v1/status", true) is .Some(.Status)
+}
+
+test "tokens for one room only work there" {
+    let other = asked("GET /v1/rooms/b HTTP/1.1\r\n\r\n", .Some("a"))?
+    assert other is .Now(r) && r.status == 403
+    assert asked("GET /v1/rooms/a HTTP/1.1\r\n\r\n", .Some("a"))? is .Info(r) && r == "a"
+    let list = asked("GET /v1/rooms HTTP/1.1\r\n\r\n", .Some("a"))?
+    assert list is .Now(r) && r.status == 403
+    assert asked("GET /v1/rooms HTTP/1.1\r\n\r\n", .None)? is .AllRooms(false)
+    assert asked("DELETE /v1/rooms/a HTTP/1.1\r\n\r\n", .None)? is .Moderate { ends: true, .. }
+    let action = asked("POST /v1/rooms/a/actions HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: 14\r\n\r\n{\"type\":\"end\"}", .None)?
+    assert action is .Moderate { ends: false, .. }
+}
+
+test "bodies are checked before permissions" {
+    let r = asked("POST /v1/rooms HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}", .Some("a"))?
+    assert r is .Now(r) && r.status == 400 && r.body.to_str()?.contains("Content-Type: application/json")
+    let r = asked("POST /v1/rooms HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: 1\r\n\r\n{", .Some("a"))?
+    assert r is .Now(r) && r.status == 400 && r.body.to_str()?.contains("Failed to parse the request body as JSON")
+    let r = asked("POST /v1/rooms HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}", .Some("a"))?
+    assert r is .Now(r) && r.status == 400 && r.body.to_str()?.contains("Failed to deserialize the JSON body")
+    let r = asked("POST /v1/rooms HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: 12\r\n\r\n{\"name\":\"b\"}", .Some("a"))?
+    assert r is .Now(r) && r.status == 403
+}
+
+test "names in messages are quoted as in Rust" {
+    let r = room_not_found("a\"\\\n\x01é")
+    assert r.body.to_str()? == "{\"error\":\"room \\\"a\\\\\\\"\\\\\\\\\\\\n\\\\u{1}é\\\" not found\"}"
+}
+
+test "log lines" {
+    let at = std.time.Timestamp { ns: 784_111_777_012_345_678 }
+    let l = Log { json: false, most: .Some(.Info) }
+    assert l.line(at, .Info, "ready", [("port", "1")]) == "1994-11-06T08:49:37.012345Z  INFO meetkit_server: ready port=1\n"
+    let l = Log { json: true, most: .Some(.Info) }
+    assert l.line(at, .Error, "a \"b\"", []) == "{\"timestamp\":\"1994-11-06T08:49:37.012345Z\",\"level\":\"ERROR\",\"fields\":{\"message\":\"a \\\"b\\\"\"},\"target\":\"meetkit_server\"}\n"
+}
+
+test "frames round trip and oversized ones are refused" {
+    let i = Input.new()
+    push_framed(mut i.bytes, "hello")
+    push_framed(mut i.bytes, "")
+    push_framed(mut i.bytes, "world")
+    assert next_framed(mut i) is .Packet(5)
+    i.take(7)
+    assert next_framed(mut i) is .Packet(5)
+    assert std.bytes.eq(i.rest()[2..7], "world")
+    i.take(7)
+    assert next_framed(mut i) is .More
+    let big = std.bytes.Bytes.zeroed(MAX_PACKET + 1)
+    push_framed(mut i.bytes, big.view_of())
+    assert next_framed(mut i) is .TooLarge
+}
+
+test "finds an own address without listing interfaces" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, mk.native.Sock } {
+        let loopback = std.sys.SocketAddr.localhost(0).ip()
+        assert own_addresses(std.sys.SocketAddr.unspecified(0).ip()).contains(loopback)
+        let given = std.sys.SocketAddr.parse("10.1.2.3:1")?.ip()
+        assert own_addresses(given) == [given]
+    }
+}
+
+/// A connectivity check for whoever has the username `ours`.
+priv fn check_for(ours: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    mk.rtc.write_stun_check(mut out, [7; 12], "$ours:theirs", "password", 1, true, 1, false)
+    out
+}
+
+priv fn know(x: mk.core.Wires, ours: str, peer: u64) {
+    x.routes.with { mut r =>
+        r.ufrags.insert(ours.clone(), mk.core.Route { peer, shard: 0 })
+        r.peers.insert(peer, ())
+    }
+}
+
+priv fn fall_behind(b: mk.core.Inbox) { b.queued.store(mk.core.MAX_QUEUED_PACKETS + 1, .Relaxed) }
+
+/// The peer and the length of the next packet for the worker.
+priv fn next_packet(x: mk.core.Wires) -> Option<(u64, u64)> {
+    match x.shards[0].chan.recv_timeout(300_000_000) {
+        .Ok(.Packet(p)) => .Some((p.peer, p.data.len()))
+        _ => .None
+    }
+}
+
+test "packets over UDP are routed by the address of a check" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.tasks.PoolTasks, mk.native.Crypto, mk.native.Sock } {
+        let c = test_config()?
+        c.udp_bind = .Some(std.sys.SocketAddr.localhost(0))
+        c.tcp_bind = .None
+        let log = Log { json: false, most: .None }
+        let media = open_media(c, [], [], log)?
+        let front = Front.new(-1, -1, c)?
+        let x = mk.new_wires(1, front.waker()?, media.candidates)
+        defer mk.free_wires(move x)
+        let .Some(dtls) = mk.native.Crypto.dtls_ctx_new() else { fail std.NotFound {} }
+        let core = mk.core.CoreConfig {
+            udp_fd: media.udp_fd, dtls, fingerprint: [0; 32], sends_checks: true, unix_offset_us: 0, reconnect_grace_us: 0,
+            ice_servers: [], turn_urls: [], turn_secret: .None, turn_ttl_secs: 0, hooks_on: false, log,
+        }
+        know(x, "abcd", 7)
+        let to = media.candidates[0].addr
+        let known = std.sys.dial_udp(to)?
+        defer std.sys.Net.close_quiet(move known)
+        let stranger = std.sys.dial_udp(to)?
+        defer std.sys.Net.close_quiet(move stranger)
+        let hinted = std.sys.dial_udp(to)?
+        defer std.sys.Net.close_quiet(move hinted)
+        let .Some(hinted_at) = socket_address(hinted.borrow().raw_fd(), false) else { fail std.NotFound {} }
+        scope {
+            let reader = fork { let _ = try run_reader(x, core, c, log) }
+            defer {
+                x.hooks.close()
+                reader.join_ok()
+            }
+            std.sys.Net.send(stranger, "media")?
+            std.sys.Net.send(stranger, check_for("nobody").view_of())?
+            std.sys.Net.send(known, "too early")?
+            std.sys.Net.send(known, check_for("abcd").view_of())?
+            assert next_packet(x) == .Some((7, check_for("abcd").len()))
+            std.sys.Net.send(known, "media")?
+            assert next_packet(x) == .Some((7, 5))
+            // Someone we wrote to first.
+            x.routes.with { mut r => r.hints.push((hinted_at, mk.core.Route { peer: 9, shard: 0 })) }
+            std.sys.Net.send(hinted, "hello!")?
+            assert next_packet(x) == .Some((9, 6))
+            // A worker that is behind gets no more.
+            fall_behind(x.shards[0])
+            std.sys.Net.send(known, "media")?
+            assert next_packet(x) == .None
+            assert x.counters.dropped.load(.Relaxed) == 1
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(media.udp_fd))
+    }
+}
+
+test "media over TCP" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, mk.native.Sock } {
+        let c = test_config()?
+        c.udp_bind = .None
+        c.tcp_bind = .Some(std.sys.SocketAddr.localhost(0))
+        let log = Log { json: false, most: .None }
+        let media = open_media(c, [], [], log)?
+        let http_fd = listen_tcp(std.sys.SocketAddr.localhost(0))?
+        let front = Front.new(http_fd, media.tcp_fd, c)?
+        let x = mk.new_wires(1, front.waker()?, media.candidates)
+        defer mk.free_wires(move x)
+        know(x, "abcd", 7)
+        front.listen()?
+        let to = media.candidates[0].addr
+
+        let unknown = std.sys.Net.connect(to, .None)?
+        defer std.sys.Net.close_quiet(move unknown)
+        let framed = std.bytes.Bytes.new()
+        push_framed(mut framed, check_for("nobody").view_of())
+        std.sys.Net.send(unknown, framed.view_of())?
+        for _ in 0..5 { let _ = front.turn(x, c, 50_000_000)? }
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(unknown, mut got, 10)? == 0
+
+        let client = std.sys.Net.connect(to, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        framed.clear()
+        push_framed(mut framed, check_for("abcd").view_of())
+        push_framed(mut framed, "media")
+        // In two pieces.
+        std.sys.Net.send(client, framed.view_range(0, 9))?
+        for _ in 0..3 { let _ = front.turn(x, c, 50_000_000)? }
+        std.sys.Net.send(client, framed.view_range(9, framed.len()))?
+        for _ in 0..3 { let _ = front.turn(x, c, 50_000_000)? }
+        let tcp: u64 = 0
+        match x.shards[0].chan.recv_timeout(1_000_000) {
+            .Ok(.Packet(p)) => {
+                assert p.peer == 7 && p.destination == to && p.source == (socket_address(client.borrow().raw_fd(), false) ?? to)
+                tcp = p.tcp
+            }
+            _ => assert false
+        }
+        assert tcp != 0
+        assert next_packet(x) == .Some((7, 5))
+
+        let answer = std.bytes.Bytes.new()
+        answer.push_str("answer")
+        let _ = x.front.try_send([.Tcp { tcp, data: move answer }])
+        x.front_waker.wake()
+        let _ = front.turn(x, c, 1_000_000_000)?
+        got.clear()
+        let _ = std.sys.Net.recv_upto(client, mut got, 100)?
+        assert got.view_of() == b"\x00\x06answer"
+
+        // The room has let go of it.
+        x.routes.with { mut r => { let _ = r.peers.remove(7) } }
+        for _ in 0..12 { let _ = front.turn(x, c, 100_000_000)? }
+        assert std.sys.Net.recv_upto(client, mut got, 10)? == 0
+        std.sys.Net.close_quiet(std.os.from_raw(media.tcp_fd))
+        std.sys.Net.close_quiet(std.os.from_raw(http_fd))
+    }
+}
+
+/// The next thing asked of the worker, with its room and connection.
+priv fn next_request(x: mk.core.Wires) -> Option<(str, u64, u64)> {
+    match x.shards[0].chan.recv_timeout(300_000_000) {
+        .Ok(.Create { room, .. }) => .Some(("create", room, 0))
+        .Ok(.Join { room, conn, .. }) => .Some(("join", room, conn))
+        .Ok(.Client { room, connection, envelope, .. }) if envelope.message is .Ping(_) => .Some(("ping", room, connection.to_u64()))
+        _ => .None
+    }
+}
+
+test "a join looks for its room twice, and what the client says meanwhile is kept" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, mk.native.Sock } {
+        let c = test_config()?
+        let http_fd = listen_tcp(std.sys.SocketAddr.localhost(0))?
+        let .Some(to) = socket_address(http_fd, false) else { fail std.NotFound {} }
+        let front = Front.new(http_fd, -1, c)?
+        let x = mk.new_wires(1, front.waker()?, [])
+        defer mk.free_wires(move x)
+        front.listen()?
+        let expires = std.sys.Clock.wall().ns / 1_000_000_000 + 600
+        let claims: mk.proto.Claims = std.json.decode("{\"iss\":\"key\",\"sub\":\"ann\",\"exp\":$expires,\"grants\":{\"room\":\"a\",\"roomJoin\":true}}")?
+        let token = mk.proto.sign_token(claims, "a-secret-that-is-long-enough-to-be-accepted")
+        let hello = std.bytes.Bytes.new()
+        hello.push_str("GET /rtc HTTP/1.1\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        client_frame(mut hello, 0x81, "{\"type\":\"join\",\"protocol\":1,\"token\":\"$token\"}")
+        client_frame(mut hello, 0x81, "{\"type\":\"ping\",\"t\":5}")
+
+        for joins in [false, true] {
+            let client = std.sys.Net.connect(to, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            std.sys.Net.send(client, hello.view_of())?
+            for _ in 0..4 { let _ = front.turn(x, c, 50_000_000)? }
+            let .Some(("create", first, _)) = next_request(x) else { fail std.NotFound {} }
+            let .Some(("join", room, conn)) = next_request(x) else { fail std.NotFound {} }
+            assert room == first && next_request(x) == .None
+
+            let _ = x.front.try_send([.RoomClosed { room, name: "a" }, .JoinGone(conn)])
+            let _ = front.turn(x, c, 0)?
+            let .Some(("create", second, _)) = next_request(x) else { fail std.NotFound {} }
+            assert second != first && next_request(x) == .Some(("join", second, conn))
+
+            if joins {
+                let _ = x.front.try_send([.Joined { conn, room: second, participant: 1, connection: 8 }])
+                let _ = front.turn(x, c, 0)?
+                assert next_request(x) == .Some(("ping", second, 8))
+            } else {
+                let _ = x.front.try_send([.RoomClosed { room: second, name: "a" }, .JoinGone(conn)])
+                let _ = front.turn(x, c, 0)?
+                assert next_request(x) == .None
+                let got = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(client, mut got, 1000)?
+                assert std.bytes.rfind(got.view_of(), "{\"type\":\"disconnected\",\"reason\":\"roomEnded\"}") is .Some(_)
+            }
+            let _ = x.front.try_send([.RoomClosed { room: second, name: "a" }])
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(http_fd))
+    }
+}

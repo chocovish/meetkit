@@ -1,0 +1,351 @@
+/// The HTTP API for your backend: which routes there are, who may use them and what they answer.
+/// Everything here is a function of one request. The front thread asks the rooms.
+namespace mk.server
+
+/// Path parameters are as sent, still percent-encoded.
+pub enum Target {
+    Health
+    Metrics
+    Status
+    Rtc
+    Rooms
+    Room { room: str }
+    Participants { room: str }
+    Participant { room: str, identity: str }
+    Actions { room: str }
+    Data { room: str }
+    Recordings { room: str }
+    Recording { id: str }
+    StopRecording { id: str }
+    Render
+    Hls { id: str, file: str }
+}
+
+/// `None` for an address that doesn't exist. A server that only makes videos has little to say.
+pub fn find_target(path: str, only_records: bool) -> Option<Target> {
+    match path {
+        "/healthz" => return .Some(.Health)
+        "/metrics" => return .Some(.Metrics)
+        "/v1/status" => return .Some(.Status)
+        _ => ()
+    }
+    if only_records { return .None }
+    match path {
+        "/rtc" => return .Some(.Rtc)
+        "/v1/rooms" => return .Some(.Rooms)
+        "/v1/render" => return .Some(.Render)
+        _ => ()
+    }
+    let parts = path.split("/")
+    // The first part is what comes before the leading slash.
+    let n = parts.len()
+    if n < 4 || parts[0] != "" { return .None }
+    for i in 1..n { if parts[i] == "" { return .None } }
+    if parts[1] == "hls" { return if n == 4 { .Some(.Hls { id: parts[2].clone(), file: parts[3].clone() }) } else { .None } }
+    if parts[1] != "v1" || n > 6 { return .None }
+    let name = parts[3].clone()
+    let last = if n > 4 { parts[4].clone() } else { "" }
+    if parts[2] == "rooms" {
+        if n == 4 { return .Some(.Room(name)) }
+        if n == 6 { return if last == "participants" { .Some(.Participant { room: name, identity: parts[5].clone() }) } else { .None } }
+        return match last {
+            "participants" => .Some(.Participants(name))
+            "actions" => .Some(.Actions(name))
+            "data" => .Some(.Data(name))
+            "recordings" => .Some(.Recordings(name))
+            _ => .None
+        }
+    }
+    if parts[2] == "recordings" {
+        if n == 4 { return .Some(.Recording(name)) }
+        if n == 5 && last == "stop" { return .Some(.StopRecording(name)) }
+    }
+    .None
+}
+
+/// The methods of a route as they stand in an `allow` header.
+priv fn methods(t: Target) -> str {
+    match t {
+        .Rooms => "POST,GET,HEAD"
+        .Room(_) => "GET,HEAD,DELETE"
+        .Actions(_) | .Data(_) | .StopRecording(_) | .Render => "POST"
+        _ => "GET,HEAD"
+    }
+}
+
+priv fn allows(t: Target, m: Method) -> bool {
+    match m {
+        .Other => false
+        .Post => t is .Rooms | .Actions(_) | .Data(_) | .StopRecording(_) | .Render
+        .Delete => t is .Room(_)
+        .Get | .Head => !(t is .Actions(_) | .Data(_) | .StopRecording(_) | .Render)
+    }
+}
+
+/// What a request may do, decided from its head alone.
+pub enum Checked { Refused { response: Response }, Allowed { target: Target, grants: mk.proto.Grants } }
+
+pub fn check_head(c: Config, r: Request, now_secs: u64) -> Checked {
+    let .Some(target) = find_target(r.path, c.role == .Recorder) else { return .Refused(Response.empty(404)) }
+    if !allows(target, r.method) {
+        let no = Response.empty(405)
+        no.extra = "allow: ${methods(target)}\r\n"
+        return .Refused(no)
+    }
+    if target is .Health | .Metrics | .Rtc | .Hls { .. } { return .Allowed { target, grants: mk.proto.Grants {} } }
+    let .Some(token) = bearer(r) else { return .Refused(Response.error(401, "send a token in the Authorization header")) }
+    match (try mk.proto.verify_token(token, now_secs, c.keys)) {
+        .Err(e) => .Refused(Response.error(401, e.message()))
+        // Webhook signatures are not credentials.
+        .Ok(claims) if claims.sha256 is .Some(_) => .Refused(Response.error(401, "this is a webhook signature, not a token"))
+        .Ok(claims) => .Allowed { target, grants: claims.grants }
+    }
+}
+
+priv fn bearer(r: Request) -> Option<str> {
+    let .Some(sent) = r.authorization else { return .None }
+    if sent.starts_with("Bearer ") { .Some(sent[7..].clone()) } else { .None }
+}
+
+/// What to do for a request.
+pub enum Answer {
+    Now { response: Response }
+    Metrics
+    /// Switch to the WebSocket protocol, with this answer to the client's key.
+    Upgrade { accept: str }
+    /// Every room, or those with people in it for `status`.
+    AllRooms { status: bool }
+    Create { name: str, config: mk.proto.RoomConfig }
+    Info { room: str }
+    /// All participants or one.
+    Participants { room: str, identity: Option<str> }
+    /// `ends` when the request deletes the room and wants no answer.
+    Moderate { room: str, action: mk.proto.ModerationAction, ends: bool }
+    SendData { room: str, topic: Option<str>, payload: str, to: Vec<str> }
+}
+
+@derive(std.Json)
+priv struct CreateRoom { name: str, config: mk.proto.RoomConfig = mk.proto.RoomConfig {} }
+
+/// `payload` is Base64.
+@derive(std.Json)
+priv struct DataBody { topic: Option<str> = .None, payload: str, to: Vec<str> = [] }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct RenderBody { source: str, room: str = "", options: mk.proto.RecordingOptions = mk.proto.RecordingOptions {} }
+
+/// Decides on a complete request. `too_large` when its body went over the limit.
+pub fn decide(c: Config, target: Target, grants: mk.proto.Grants, r: Request, stopping: bool, too_large: bool) -> Answer {
+    match (try answer(c, target, grants, r, stopping, too_large)) {
+        .Ok(a) => a
+        .Err(e) => .Now(e.response)
+    }
+}
+
+priv struct Refused { response: Response }
+
+priv fn refuse_with(status: u16, message: str) -> Refused { Refused { response: Response.error(status, message) } }
+
+priv fn answer(c: Config, target: Target, g: mk.proto.Grants, r: Request, stopping: bool, too_large: bool) -> Answer fails { Refused } {
+    match target {
+        .Health => .Now(if stopping { Response.text(503, "stopping") } else { Response.text(200, "ok") })
+        .Metrics => {
+            let .Some(token) = c.metrics_token else { return .Now(Response.empty(404)) }
+            let .Some(sent) = bearer(r) else { return .Now(Response.empty(401)) }
+            // Comparing hashes takes the same time however much of the token is right.
+            if std.crypto.sha256(sent) != std.crypto.sha256(token) { return .Now(Response.empty(401)) }
+            .Metrics
+        }
+        .Rtc => upgrade(r)
+        .Status => {
+            permit_all(g, g.room_list)?
+            .AllRooms(true)
+        }
+        .Rooms => {
+            if r.method != Method.Post {
+                permit_all(g, g.room_list)?
+                return .AllRooms(false)
+            }
+            let text = body_text(r, too_large)?
+            let b = std.json.decode<CreateRoom>(text) catch { e => fail bad_json(e, r) }
+            permit(g, g.room_create, b.name)?
+            if !mk.proto.valid_room_name(b.name) { fail refuse_with(400, "invalid room name") }
+            let _ = mk.proto.validate_room(b.name, b.config) catch { e => fail refuse_with(422, e.reason) }
+            .Create { name: b.name, config: b.config }
+        }
+        .Room(raw) => {
+            let room = param("room", raw)?
+            if r.method == Method.Delete {
+                permit(g, g.room_create || g.room_admin, room)?
+                return .Moderate { room, action: .End, ends: true }
+            }
+            permit(g, g.room_list || g.room_admin, room)?
+            .Info(room)
+        }
+        .Participants(raw) => {
+            let room = param("room", raw)?
+            permit(g, g.room_admin || g.room_list, room)?
+            .Participants { room, identity: .None }
+        }
+        .Participant { room: raw, identity: who } => {
+            let room = param("room", raw)?
+            let identity = param("identity", who)?
+            permit(g, g.room_admin || g.room_list, room)?
+            .Participants { room, identity: .Some(identity) }
+        }
+        .Actions(raw) => {
+            let room = param("room", raw)?
+            let text = body_text(r, too_large)?
+            let action = std.json.decode<mk.proto.ModerationAction>(text) catch { e => fail bad_json(e, r) }
+            permit(g, if needs_record_grant(action) { g.room_record } else { g.room_admin }, room)?
+            .Moderate { room, action, ends: false }
+        }
+        .Data(raw) => {
+            let room = param("room", raw)?
+            let text = body_text(r, too_large)?
+            let b = std.json.decode<DataBody>(text) catch { e => fail bad_json(e, r) }
+            permit(g, g.room_admin, room)?
+            .SendData { room, topic: b.topic, payload: b.payload, to: b.to }
+        }
+        // Nothing records here, so there is nothing to find.
+        .Recordings(raw) => {
+            let room = param("room", raw)?
+            permit(g, g.room_record || g.room_list, room)?
+            .Now(Response.json(200, "[]"))
+        }
+        .Recording(raw) => {
+            let _ = param("id", raw)?
+            permit(g, g.room_record || g.room_list, "")?
+            .Now(Response.error(404, "no such recording"))
+        }
+        .StopRecording(raw) => {
+            let _ = param("id", raw)?
+            permit(g, g.room_record, "")?
+            fail no_recorder()
+        }
+        .Render => {
+            let text = body_text(r, too_large)?
+            let _ = std.json.decode<RenderBody>(text) catch { e => fail bad_json(e, r) }
+            // It could read and write anywhere in the storage, so a token for one room isn't enough.
+            permit_all(g, g.room_record)?
+            fail no_recorder()
+        }
+        .Hls { id, file } => {
+            let _ = param("id", id)?
+            let _ = param("file", file)?
+            let none = Response.empty(404)
+            none.extra = "access-control-allow-origin: *\r\n"
+            .Now(none)
+        }
+    }
+}
+
+priv fn no_recorder() -> Refused { refuse_with(422, "recording is not enabled on this server") }
+
+/// `granted` says whether the token has the needed right. Tokens for one room only work there.
+priv fn permit(g: mk.proto.Grants, granted: bool, room: str) fails { Refused } {
+    let in_scope = if g.room is .Some(own) { own == room } else { true }
+    if !granted || !in_scope { fail refuse_with(403, "the token does not allow this") }
+}
+
+/// The same for what concerns every room.
+priv fn permit_all(g: mk.proto.Grants, granted: bool) fails { Refused } {
+    if !granted || g.room is .Some(_) { fail refuse_with(403, "the token does not allow this") }
+}
+
+priv fn needs_record_grant(a: mk.proto.ModerationAction) -> bool {
+    a is .StartRecording(_) | .StopRecording(_) | .PauseRecording { .. } | .SetRecordingLayout { .. }
+}
+
+priv fn param(name: str, raw: str) -> str fails { Refused } {
+    percent_decode(raw) ?? { fail Refused { response: Response.text(400, "Invalid URL: Invalid UTF-8 in `$name`") } }
+}
+
+priv fn body_text(r: Request, too_large: bool) -> str fails { Refused } {
+    if !is_json(r.content_type) { fail refuse_with(400, "Expected request with `Content-Type: application/json`") }
+    if too_large { fail refuse_with(400, "Failed to buffer the request body: length limit exceeded") }
+    r.body.to_str() catch { _ => fail refuse_with(400, "Failed to parse the request body as JSON: invalid unicode code point") }
+}
+
+/// Says whether the text isn't JSON at all or only not what was expected.
+priv fn bad_json(e: std.json.Bad, r: Request) -> Refused {
+    let at = e.location(r.body.view_of())
+    let well_formed = (try std.json.decode_value_bytes(r.body.view_of(), 128)) is .Ok(_)
+    let start = if well_formed { "Failed to deserialize the JSON body into the target type" } else { "Failed to parse the request body as JSON" }
+    let field = if e.field is .Some(f) && well_formed { "$f: " } else { "" }
+    refuse_with(400, "$start: ${field}expected ${e.expected} at line ${at.line} column ${at.column}")
+}
+
+priv fn upgrade(r: Request) -> Answer {
+    if r.method != Method.Get { return .Now(Response.text(405, "Request method must be `GET`")) }
+    if !r.connection_upgrade { return .Now(Response.text(400, "Connection header did not include 'upgrade'")) }
+    if !r.upgrade_websocket { return .Now(Response.text(400, "`Upgrade` header did not include 'websocket'")) }
+    let .Some(key) = r.ws_key else { return .Now(Response.text(400, "`Sec-WebSocket-Key` header missing")) }
+    if !r.ws_version13 { return .Now(Response.text(400, "`Sec-WebSocket-Version` header did not include '13'")) }
+    if r.http10 { return .Now(Response.text(426, "WebSocket request couldn't be upgraded since no upgrade state was present")) }
+    .Upgrade(ws_accept(key))
+}
+
+pub fn room_not_found(room: str) -> Response { Response.error(404, "room ${debug_quoted(room)} not found") }
+pub fn room_exists(room: str) -> Response { Response.error(409, "room ${debug_quoted(room)} already exists") }
+pub fn room_closed() -> Response { Response.error(404, "room closed") }
+
+/// Quotes as Rust's `{:?}` does, which the messages were first written with.
+priv fn debug_quoted(s: str) -> str {
+    let out = "\""
+    for c: u32 in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 0 { out.push("\\0") }
+        else if c < 32 || (c >= 127 && c < 160) {
+            let digits = "0123456789abcdef"
+            let (high, low) = (c.to_u64() / 16, c.to_u64() % 16)
+            out.push("\\u{")
+            if high > 0 { out.push(digits[high..high + 1]) }
+            out.push(digits[low..low + 1])
+            out.push("}")
+        }
+        else { out.push_char(std.text.Char(c)) }
+    }
+    out.push("\"")
+    out
+}
+
+/// The text of `/metrics`.
+pub fn metrics_text(x: mk.core.Wires, rooms: u64) -> Response {
+    let out = ""
+    push_metric(mut out, "rooms", "gauge", rooms)
+    push_metric(mut out, "participants", "gauge", std.num.max(x.counters.participants.load(.Relaxed), 0).to_u64())
+    push_metric(mut out, "published_tracks", "gauge", std.num.max(x.counters.tracks.load(.Relaxed), 0).to_u64())
+    push_metric(mut out, "received_bytes_total", "counter", x.counters.bytes_in.load(.Relaxed))
+    push_metric(mut out, "sent_bytes_total", "counter", x.counters.bytes_out.load(.Relaxed))
+    push_metric(mut out, "dropped_packets_total", "counter", x.counters.dropped.load(.Relaxed))
+    let r = Response.text(200, out)
+    r.content_type = "text/plain; version=0.0.4"
+    r
+}
+
+priv fn push_metric(mut out: str, name: str, kind: str, value: u64) {
+    out.push("# TYPE meetkit_$name $kind\nmeetkit_$name $value\n")
+}
+
+/// The answer to `GET /v1/rooms` or `/v1/status`.
+pub fn all_rooms(c: Config, move list: Vec<mk.proto.RoomInfo>, status: bool) -> Response {
+    list.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    if !status { return Response.json(200, std.json.encode(list)) }
+    list.retain({ r => r.participant_count + r.attendee_count > 0 })
+    Response.json(200, std.json.encode(mk.proto.ServerStatus {
+        role: c.role, calls: list, recording: [], queued: [], composing: [], compose_limit: 0, redis_connected: .None,
+    }))
+}
+
+pub fn participants_text(list: Vec<mk.proto.ParticipantInfo>, identity: Option<str>) -> Response {
+    let .Some(who) = identity else { return Response.json(200, std.json.encode(list)) }
+    match list.find_index({ p => p.identity == who }) {
+        .Some(i) => Response.json(200, std.json.encode(list[i]))
+        .None => Response.error(404, "no such participant")
+    }
+}

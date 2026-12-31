@@ -1,0 +1,218 @@
+/// Tools for simulations in tests.
+namespace mk.rtc
+
+/// Random numbers that are the same in every run.
+priv struct LinkDice { state: u64 }
+
+priv fn roll(mut d: LinkDice) -> u64 {
+    d.state = d.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    let x = d.state
+    (x ^ (x >> 29)) >> 16
+}
+
+/// A random share from 0 to 1.
+priv fn roll_share(mut d: LinkDice) -> f64 { (roll(mut d) % 1_000_000).to_f64() / 1_000_000.0 }
+
+/// What a simulated viewer watches, and over which kind of link.
+priv struct Scene {
+    wanted: u64 = 6_000_000
+    minimum: u64 = 0
+    /// Packets lost at random, of 1000.
+    loss: u64 = 0
+    /// The video line can carry padding.
+    pads: bool = true
+    initial: u64 = 300_000
+    /// Most video there is, in bits per second.
+    media: u64 = 6_000_000
+}
+
+/// A sender behind a link with a queue of 300 ms. Reports are made every 50 ms, and both ways take
+/// 20 ms. The same program ran with str0m, for the numbers in the tests.
+priv struct LinkSim {
+    scene: Scene
+    e: Egress
+    audio: u32
+    video: u32
+    receiver: TwccReceiver
+    now: u64 = 300_000_000
+    /// Bits per second.
+    capacity: u64 = 0
+    /// When the link has sent all it has.
+    free_at: u64 = 0
+    /// Sizes and times of the packets queued per line, like in a connection.
+    queues: Vec<Vec<(u64, u64)>>
+    /// Numbers and arrival times of packets on their way, and reports on their way back.
+    flying: Vec<(u64, u64)>
+    reports: Vec<(u64, std.bytes.Bytes)>
+    dice: u64 = 42
+    next_frame: u64 = 0
+    next_audio: u64 = 0
+    next_report: u64 = 0
+    packets: u64 = 0
+    bytes: u64 = 0
+    estimates: u64 = 0
+    estimate: u64 = 0
+}
+
+priv fn link_sim(move scene: Scene) -> LinkSim {
+    let e = Egress.new(scene.initial)
+    let audio = e.add_queue(true)
+    let video = e.add_queue(false)
+    e.set_padding_source(video, scene.pads)
+    e.set_bitrate(scene.minimum, scene.wanted, true)
+    LinkSim {
+        scene: scene, e: e, audio: audio, video: video, receiver: TwccReceiver.new(),
+        queues: [Vec.new(), Vec.new(), Vec.new()], flying: Vec.new(), reports: Vec.new(),
+    }
+}
+
+priv fn queue_packet(mut s: LinkSim, queue: u32, bytes: u64) {
+    s.queues[queue.to_u64()].push((bytes, s.now))
+    s.e.enqueued(queue, bytes, s.now)
+}
+
+/// Audio, and video at the rate of the estimate.
+priv fn make_media(mut s: LinkSim) -> bool {
+    let made = false
+    if s.now >= s.next_frame {
+        s.next_frame = s.now + 33_333
+        let left = std.num.min(s.estimate, s.scene.media) * 33_333 / 8_000_000
+        while left > 0 {
+            let size = std.num.min(left, 1_150)
+            queue_packet(mut s, s.video, size)
+            left -= size
+        }
+        made = true
+    }
+    if s.now >= s.next_audio {
+        s.next_audio = s.now + 20_000
+        queue_packet(mut s, s.audio, 120)
+        made = true
+    }
+    made
+}
+
+/// The receiver tells what came since its last report.
+priv fn make_reports(mut s: LinkSim) {
+    if s.now < s.next_report { return }
+    s.next_report = s.now + 50_000
+    let here: u64 = 0
+    while here < s.flying.len() {
+        let (seq, at) = s.flying[here]
+        if at > s.now { break }
+        s.receiver.add(seq.to_u16(), at)
+        here += 1
+    }
+    s.flying.drop_front(here)
+    while s.receiver.has_unreported() {
+        let out = std.bytes.Bytes.new()
+        if !s.receiver.write_report(mut out, 1, 2, 1_100) { return }
+        s.reports.push((s.now + 20_000, out))
+    }
+}
+
+/// The sender reads the reports that are back.
+priv fn read_reports(mut s: LinkSim) -> bool {
+    let any = false
+    while s.reports.len() > 0 {
+        let (at, _) = s.reports[0]
+        if at > s.now { break }
+        let .Some((_, data)) = s.reports.try_remove(0) else { break }
+        let reader = RtcpReader.new()
+        while reader.next(data.view_of()) is .Some(packet) {
+            if packet is .Twcc { feedback } { s.e.feedback(feedback, data.view_of(), true, s.now) }
+        }
+        any = true
+    }
+    any
+}
+
+priv fn onto_link(mut s: LinkSim, bytes: u64) {
+    let seq = s.packets
+    s.packets += 1
+    s.bytes += bytes
+    s.dice = s.dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    let start = std.num.max(s.free_at, s.now)
+    if (s.dice >> 33) % 1_000 < s.scene.loss || start - s.now > 300_000 { return }
+    s.free_at = start + (bytes + 40) * 8_000_000 / s.capacity
+    s.flying.push((seq, s.free_at + 20_000))
+}
+
+/// Sends all that may leave now.
+priv fn send_all(mut s: LinkSim) {
+    let now = s.now
+    while s.e.next(now, .Some(s.video), true) is .Some(turn) {
+        let i = turn.queue.to_u64()
+        if s.queues[i].try_remove(0) is .Some((bytes, at)) {
+            let oldest = NEVER
+            if s.queues[i].len() > 0 {
+                let (_, next) = s.queues[i][0]
+                oldest = next
+            }
+            s.e.dequeued(turn.queue, bytes, at, oldest)
+            s.e.sent(turn.queue, bytes, .Media, true, now)
+            onto_link(mut s, bytes)
+        } else {
+            let (size, charged) = blank_padding(turn.queue, turn.padding)
+            s.e.sent(turn.queue, size.to_u64(), .Padding { charged: charged }, true, now)
+            onto_link(mut s, size.to_u64())
+        }
+        now += 1
+    }
+    while s.e.take_estimate(.Some(s.video)) is .Some(rate) {
+        s.estimate = rate
+        s.estimates += 1
+    }
+}
+
+/// Lets time pass on a link of `capacity`. Gives the mean estimate over the second half, in kbps.
+priv fn run_sim(mut s: LinkSim, seconds: u64, capacity: u64) -> u64 {
+    s.capacity = capacity
+    let end = s.now + seconds * 1_000_000
+    let half = s.now + seconds * 500_000
+    let sum: u64 = 0
+    let steps: u64 = 0
+    while s.now < end {
+        let due = s.e.next_timeout() <= s.now
+        if make_media(mut s) { due = true }
+        make_reports(mut s)
+        if read_reports(mut s) { due = true }
+        if due { send_all(mut s) }
+        if s.now >= half {
+            sum += s.estimate / 1_000
+            steps += 1
+        }
+        s.now += 500
+    }
+    sum / steps
+}
+
+/// Packets, bytes, estimates told, and the last one: equal only if everything went the same way.
+priv fn totals(s: LinkSim) -> (u64, u64, u64, u64) { (s.packets, s.bytes, s.estimates, s.estimate) }
+
+test "the estimate finds the capacity, follows it down and up again, like str0m" {
+    let s = link_sim(Scene {})
+    let found = run_sim(mut s, 20, 3_000_000)
+    assert found > 2_500 && found < 3_300
+    let lower = run_sim(mut s, 20, 1_000_000)
+    assert lower > 800 && lower < 1_100
+    let again = run_sim(mut s, 60, 3_000_000)
+    assert again > 2_500 && again < 3_300
+    assert totals(s) == (34_192, 32_397_277, 116, 2_925_913)
+}
+
+test "random loss does not stop video, like str0m" {
+    let s = link_sim(Scene { loss: 50 })
+    let found = run_sim(mut s, 40, 5_000_000)
+    assert found > 4_000 && found < 6_000
+    assert totals(s) == (21_882, 22_147_180, 55, 5_496_440)
+}
+
+test "probes find a wide link with little media, like str0m" {
+    for pads in [true, false] {
+        let s = link_sim(Scene { wanted: 4_000_000, minimum: 200_000, media: 100_000, pads: pads })
+        let found = run_sim(mut s, 20, 50_000_000)
+        assert found > 4_000
+        assert totals(s) == if pads { (2_614, 537_488, 13, 6_055_385) } else { (2_024, 461_968, 13, 6_055_385) }
+    }
+}

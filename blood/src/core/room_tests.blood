@@ -1,0 +1,624 @@
+/// Rooms without a network: clients are lists of the messages they got.
+namespace mk.core
+
+/// One worker, and everyone connected to it. WebSockets are numbered from 0.
+struct Hall {
+    w: Worker
+    heard: Vec<Vec<mk.proto.ServerMessage>>
+    /// Participant and connection. Zero until the join has succeeded.
+    joined: Vec<(u32, u32)>
+    refused: Vec<Option<mk.proto.DisconnectReason>>
+    closed: Vec<bool>
+    hooks: Vec<mk.proto.WebhookKind>
+    /// Answers to HTTP requests: an error, the id of what was made, "gone", or "" for success.
+    answers: Vec<str>
+    rooms_closed: u64
+    /// Packets for clients, with the number of the TCP connection.
+    packets: Vec<(u64, std.bytes.Bytes)>
+}
+
+const LOBBY: u64 = 7
+
+/// Ends the test.
+fn broken<T>(why: str) -> T {
+    assert why == ""
+    broken(why)
+}
+
+fn hall(config: str) -> Hall needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let .Some(dtls) = mk.native.Crypto.dtls_ctx_new() else { return broken("no certificate") }
+    let fingerprint: [u8; 32] = [0; 32]
+    mk.native.Crypto.dtls_ctx_fingerprint(dtls, mut fingerprint)
+    let core = CoreConfig {
+        udp_fd: -1, dtls, fingerprint, sends_checks: false, unix_offset_us: 1_700_000_000_000_000, reconnect_grace_us: 3_000_000,
+        ice_servers: [], turn_urls: [], turn_secret: .None, turn_ttl_secs: 0, hooks_on: true,
+        log: mk.server.Log { json: false, most: .None },
+    }
+    let h = Hall {
+        w: Worker.new(core, 0, 1_000_000), heard: [], joined: [], refused: [], closed: [], hooks: [], answers: [], rooms_closed: 0, packets: [],
+    }
+    h.run(.Create { room: LOBBY, name: "lobby", config: read(config) })
+    h
+}
+
+fn read<T: std.Json>(text: str) -> T { std.json.decode<T>(text) catch { _ => broken("bad test JSON: $text") } }
+
+/// Lets the worker handle one message, and hands out what it caused.
+fn Hall.run(mut h: Hall, move m: ShardMsg) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    h.w.cx.now += 1_000
+    h.w.on_message(move m)
+    let _ = h.w.finish()
+    h.deliver()
+}
+
+/// Lets time pass.
+fn Hall.wait(mut h: Hall, ms: u64) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    for _ in 0..ms / 100 {
+        h.w.cx.now += 100_000
+        h.w.on_time()
+        let _ = h.w.finish()
+        h.deliver()
+    }
+}
+
+fn Hall.deliver(mut h: Hall) {
+    let out = std.mem.take(mut h.w.cx.out)
+    for m in move out {
+        match move m {
+            .Text { conns, text } => {
+                assert !conns.is_empty()
+                for c in conns {
+                    assert h.joined[c].0 != 0 && !h.closed[c]
+                    h.heard[c].push(read(text))
+                }
+            },
+            .Close { conn } => { h.closed[conn] = true },
+            .Joined { conn, room, participant, connection } => {
+                assert room == LOBBY && h.heard[conn].is_empty()
+                h.joined[conn] = (participant, connection)
+            },
+            .Refused { conn, reason } => { h.refused[conn] = .Some(reason) },
+            .JoinGone { conn } => { h.closed[conn] = true },
+            .RoomClosed { .. } => { h.rooms_closed += 1 },
+            .Info { info, .. } => h.answers.push("${info.participant_count}"),
+            .Participants { list, .. } => h.answers.push(std.text.join([p.identity.clone() for p in list], " ")),
+            .Moderated { created, .. } => h.answers.push(created.clone() ?? ""),
+            .Rejected { error, .. } => h.answers.push(error.clone()),
+            .Gone { .. } => h.answers.push("gone"),
+            .Tcp { tcp, data } => h.packets.push((tcp, move data)),
+        }
+    }
+    for k in std.mem.take(mut h.w.cx.hooks) { h.hooks.push(k.event.event) }
+}
+
+fn Hall.join_as(mut h: Hall, claims: str, move options: JoinOptions) -> u64 needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let conn = h.heard.len()
+    h.heard.push([])
+    h.joined.push((0, 0))
+    h.refused.push(.None)
+    h.closed.push(false)
+    h.run(.Join { room: LOBBY, conn, claims: read(claims), options: move options })
+    conn
+}
+
+fn plain() -> JoinOptions { JoinOptions { resume: .None, resume_only: false, auto_subscribe: .All, delivery: .Webrtc } }
+
+fn Hall.join(mut h: Hall, identity: str, grants: str) -> u64 needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    h.join_as("{\"sub\":\"$identity\",\"name\":\"$identity\",\"grants\":$grants}", plain())
+}
+
+fn Hall.send(mut h: Hall, conn: u64, text: str) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let envelope = mk.proto.ClientEnvelope.parse(text) catch { _ => broken("bad test message: $text") }
+    let (participant, connection) = h.joined[conn]
+    h.run(.Client { room: LOBBY, participant, connection, envelope: move envelope })
+}
+
+/// Sends a request, `text` without its opening brace, and returns the error, or the id of what was
+/// made, or nothing.
+fn Hall.ask(mut h: Hall, conn: u64, text: str) -> str needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let before = h.heard[conn].len()
+    h.send(conn, "{\"id\":5,$text")
+    for i in before..h.heard[conn].len() {
+        if h.heard[conn][i] is .Ack { id, error, created } && id == 5 { return error.clone() ?? created.clone() ?? "" }
+    }
+    "no answer"
+}
+
+fn Hall.moderate(mut h: Hall, conn: u64, action: str) -> str needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    h.ask(conn, "\"type\":\"moderate\",\"action\":$action}")
+}
+
+/// The same over HTTP.
+fn Hall.api(mut h: Hall, action: str) -> str needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    h.run(.Moderate { room: LOBBY, req: 1, action: read(action) })
+    h.answers[h.answers.len() - 1].clone()
+}
+
+/// Everyone this client knows about, in alphabetical order.
+fn Hall.names(h: Hall, conn: u64) -> str {
+    let known: Vec<str> = []
+    for m in h.heard[conn] {
+        match m {
+            .Joined { state } => { known = [p.identity.clone() for p in state.participants] },
+            .ParticipantJoined { participant } => {
+                assert !known.contains(participant.identity)
+                known.push(participant.identity.clone())
+            },
+            .ParticipantLeft { identity } => {
+                assert known.contains(identity)
+                known.retain({ n => n != identity })
+            },
+            _ => (),
+        }
+    }
+    known.sort()
+    std.text.join(known, " ")
+}
+
+fn Hall.why_gone(h: Hall, conn: u64) -> Option<mk.proto.DisconnectReason> {
+    let n = h.heard[conn].len()
+    if h.closed[conn] && n > 0 && h.heard[conn][n - 1] is .Disconnected { reason, .. } { .Some(reason) } else { .None }
+}
+
+fn Hall.count(h: Hall, conn: u64, wanted: mk.proto.ServerMessage -> bool) -> u64 {
+    let n: u64 = 0
+    for m in h.heard[conn] { if wanted(m) { n += 1 } }
+    n
+}
+
+fn Hall.welcome(h: Hall, conn: u64) -> mk.proto.JoinedState {
+    if h.heard[conn].len() > 0 && h.heard[conn][0] is .Joined { state } { return state.clone() }
+    broken("not joined")
+}
+
+/// The newest state of someone, as this client was told.
+fn Hall.latest(h: Hall, conn: u64, identity: str) -> Option<mk.proto.ParticipantInfo> {
+    let found: Option<mk.proto.ParticipantInfo> = .None
+    for m in h.heard[conn] {
+        match m {
+            .Joined { state } => {
+                for p in state.participants { if p.identity == identity { found = .Some(p.clone()) } }
+                if state.me.identity == identity { found = .Some(state.me.clone()) }
+            },
+            .ParticipantJoined { participant } => if participant.identity == identity { found = .Some(participant.clone()) },
+            .ParticipantUpdated { participant } => if participant.identity == identity { found = .Some(participant.clone()) },
+            _ => (),
+        }
+    }
+    found
+}
+
+fn Hall.line(h: Hall, conn: u64) -> str {
+    let names = "-"
+    for m in h.heard[conn] { if m is .WaitingRoom { waiting } { names = std.text.join([w.identity.clone() for w in waiting], " ") } }
+    names
+}
+
+fn Hall.chats(h: Hall, conn: u64) -> str {
+    let texts: Vec<str> = []
+    for m in h.heard[conn] { if m is .Chat { message } { texts.push(message.text.clone()) } }
+    std.text.join(texts, " ")
+}
+
+const HOST: str = "{\"role\":\"host\",\"roomRecord\":true}"
+const COHOST: str = "{\"role\":\"cohost\"}"
+const SPEAKER: str = "{\"role\":\"speaker\"}"
+
+test "a webinar from backstage to the end" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let h = hall("{\"kind\":\"webinar\"}")
+        let host = h.join("host", HOST)
+        let speaker = h.join("speaker", SPEAKER)
+        let ann = h.join("ann", "{}")
+        let bob = h.join("bob", "{}")
+        // The stage sees itself, the audience sees nobody, moderators see all.
+        assert h.welcome(ann).me.role == .Attendee
+        assert h.welcome(ann).room.stage == .Backstage
+        assert h.names(host) == "ann bob speaker"
+        assert h.names(speaker) == "host"
+        assert h.names(ann) == ""
+        assert h.moderate(speaker, "{\"type\":\"goLive\"}") == "you may not do that"
+        assert h.moderate(host, "{\"type\":\"goLive\"}") == ""
+        assert h.names(ann) == "host speaker"
+        h.wait(100)
+        assert h.count(ann, { m => m is .ParticipantCount { participants, attendees } && participants == 4 && attendees == 2 }) == 1
+
+        // The audience can't publish until promoted.
+        assert !h.welcome(ann).me.permissions.can_publish
+        h.send(ann, "{\"type\":\"raiseHand\",\"raised\":true}")
+        assert h.latest(host, "ann") is .Some(a) && a.hand_raised_at.is_some()
+        assert h.names(bob) == "host speaker"
+        assert h.moderate(host, "{\"type\":\"setRole\",\"identity\":\"ann\",\"role\":\"speaker\"}") == ""
+        assert h.names(bob) == "ann host speaker"
+        assert h.latest(ann, "ann") is .Some(a) && a.permissions.can_publish && a.hand_raised_at.is_none()
+        assert h.moderate(host, "{\"type\":\"setRole\",\"identity\":\"ann\",\"role\":\"attendee\"}") == ""
+        assert h.names(bob) == "host speaker"
+
+        // The answer comes before the goodbye.
+        assert h.moderate(host, "{\"type\":\"end\"}") == ""
+        for c in [host, speaker, ann, bob] { assert h.why_gone(c) == .Some(.RoomEnded) }
+        assert h.rooms_closed == 1 && h.w.rooms.len() == 0 && h.w.cx.peer_rooms.len() == 0
+        assert h.w.cx.participants == 0
+        assert h.hooks[0] == .RoomStarted && h.hooks[h.hooks.len() - 1] == .RoomFinished
+        for k in [mk.proto.WebhookKind.WebinarLive, .WebinarEnded, .ParticipantLeft] { assert h.hooks.contains(k) }
+
+        // What comes later finds nothing.
+        h.run(.Info { room: LOBBY, req: 1 })
+        assert h.answers[h.answers.len() - 1] == "gone"
+        let late = h.join("late", "{}")
+        assert h.closed[late] && h.heard[late].is_empty()
+    }
+}
+
+test "waiting room, lock and bans" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let h = hall("{\"waitingRoom\":true}")
+        let host = h.join("host", HOST)
+        let ann = h.join("ann", "{}")
+        let bob = h.join("bob", "{}")
+        assert h.heard[ann].len() == 1 && h.heard[ann][0] is .Waiting
+        assert h.line(host) == "ann bob"
+        // Waiting people are answered, but can't do anything.
+        h.send(ann, "{\"type\":\"ping\",\"t\":1.5}")
+        h.send(ann, "{\"type\":\"chat\",\"text\":\"let me in\"}")
+        assert h.heard[ann].len() == 2 && h.heard[ann][1] is .Pong { .. }
+        // The same person again takes the old place.
+        let ann2 = h.join("ann", "{}")
+        assert h.why_gone(ann) == .Some(.DuplicateIdentity)
+        assert h.line(host) == "bob ann"
+
+        assert h.moderate(host, "{\"type\":\"admit\",\"identity\":\"ann\"}") == ""
+        assert h.names(host) == "ann" && h.line(host) == "bob"
+        assert h.moderate(host, "{\"type\":\"admit\",\"identity\":\"ann\"}") == "nobody with that identity is waiting"
+        assert h.moderate(host, "{\"type\":\"deny\",\"identity\":\"bob\"}") == ""
+        assert h.why_gone(bob) == .Some(.Denied) && h.line(host) == ""
+
+        assert h.moderate(host, "{\"type\":\"setLocked\",\"locked\":true}") == ""
+        let late = h.join("late", "{}")
+        assert h.refused[late] == .Some(.RoomLocked)
+        let helper = h.join("helper", COHOST)
+        assert h.refused[helper] == .None
+        assert h.moderate(host, "{\"type\":\"setLocked\",\"locked\":false}") == ""
+
+        assert h.moderate(host, "{\"type\":\"remove\",\"identity\":\"ann\",\"reason\":\"spam\",\"ban\":true}") == ""
+        assert h.why_gone(ann2) == .Some(.Banned)
+        let again = h.join("ann", "{}")
+        assert h.refused[again] == .Some(.Banned)
+
+        // "Admit all" lets everyone in, and so does switching it off.
+        let eve = h.join("eve", "{}")
+        assert h.api("{\"type\":\"admitAll\"}") == ""
+        let joe = h.join("joe", "{}")
+        assert h.names(host) == "eve helper"
+        assert h.moderate(host, "{\"type\":\"setWaitingRoom\",\"enabled\":false}") == ""
+        assert h.names(host) == "eve helper joe"
+        assert h.why_gone(eve) == .None && h.why_gone(joe) == .None
+        // A lost connection leaves the line.
+        assert h.moderate(host, "{\"type\":\"setWaitingRoom\",\"enabled\":true}") == ""
+        let kim = h.join("kim", "{}")
+        assert h.line(host) == "kim"
+        h.run(.SignalLost { room: LOBBY, participant: h.joined[kim].0, connection: 1 })
+        assert h.line(host) == ""
+    }
+}
+
+test "roles are enforced" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let h = hall("{}")
+        let host = h.join("host", HOST)
+        let co = h.join("co", COHOST)
+        let ann = h.join("ann", "{}")
+        assert h.moderate(ann, "{\"type\":\"remove\",\"identity\":\"co\"}") == "you may not do that"
+        assert h.moderate(co, "{\"type\":\"remove\",\"identity\":\"host\"}") == "you may not do that to someone with a higher role"
+        assert h.moderate(co, "{\"type\":\"setRole\",\"identity\":\"ann\",\"role\":\"host\"}") == "you can't give someone a higher role than your own"
+        assert h.moderate(co, "{\"type\":\"end\"}") == "only the host can end the room"
+        assert h.moderate(co, "{\"type\":\"goLive\"}") == "only webinars go live"
+        assert h.moderate(co, "{\"type\":\"remove\",\"identity\":\"nobody\"}") == "no such participant"
+        assert h.moderate(co, "{\"type\":\"remove\",\"identity\":\"ann\"}") == ""
+        assert h.why_gone(ann) == .Some(.Removed)
+        assert h.moderate(host, "{\"type\":\"setRole\",\"identity\":\"co\",\"role\":\"speaker\"}") == ""
+        assert h.moderate(co, "{\"type\":\"remove\",\"identity\":\"host\"}") == "you may not do that"
+        // The API may do anything, also ban someone who isn't here.
+        assert h.api("{\"type\":\"remove\",\"identity\":\"zed\",\"ban\":true}") == ""
+        assert h.api("{\"type\":\"remove\",\"identity\":\"zed\"}") == "no such participant"
+        let zed = h.join("zed", "{}")
+        assert h.refused[zed] == .Some(.Banned)
+        assert h.api("{\"type\":\"requestUnmute\",\"identity\":\"co\",\"source\":\"camera\"}") == ""
+        assert h.count(co, { m => m is .UnmuteRequested { .. } }) == 1
+        assert h.api("{\"type\":\"setPermissions\",\"identity\":\"co\",\"canPublishSources\":[\"microphone\"]}") == ""
+        assert h.api("{\"type\":\"requestUnmute\",\"identity\":\"co\",\"source\":\"camera\"}") == "that participant may not publish this"
+        h.run(.Participants { room: LOBBY, req: 1 })
+        assert h.answers[h.answers.len() - 1] == "host co"
+        assert h.api("{\"type\":\"end\"}") == ""
+        assert h.why_gone(host) == .Some(.RoomEnded)
+    }
+}
+
+test "recording is refused with the usual texts" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let h = hall("{}")
+        let host = h.join("host", HOST)
+        let co = h.join("co", COHOST)
+        let off = "recording is not enabled on this server"
+        assert h.moderate(co, "{\"type\":\"startRecording\",\"options\":{}}") == "you may not do that"
+        assert h.moderate(host, "{\"type\":\"startRecording\",\"options\":{}}") == off
+        assert h.moderate(host, "{\"type\":\"startRecording\",\"options\":{\"path\":\"x.mp4\"}}") == "only your backend can set the storage, paths and webhookUrl"
+        assert h.api("{\"type\":\"startRecording\",\"options\":{\"path\":\"x.mp4\"}}") == off
+        assert h.api("{\"type\":\"stopRecording\",\"recordingId\":\"RE_1\"}") == off
+        assert h.api("{\"type\":\"pauseRecording\",\"recordingId\":\"RE_1\",\"paused\":true}") == off
+    }
+}
+
+test "chat, questions and polls" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let h = hall("{}")
+        let host = h.join("host", HOST)
+        let ann = h.join("ann", "{}")
+        let bob = h.join("bob", "{}")
+        let id = h.ask(ann, "\"type\":\"chat\",\"text\":\"hello\"}")
+        assert h.ask(ann, "\"type\":\"chat\",\"text\":\"secret\",\"to\":\"host\"}") != ""
+        assert h.ask(ann, "\"type\":\"chat\",\"text\":\"x\",\"to\":\"nobody\"}") == "no such participant"
+        assert h.chats(host) == "hello secret" && h.chats(ann) == "hello secret" && h.chats(bob) == "hello"
+        assert h.moderate(host, "{\"type\":\"deleteChat\",\"messageId\":\"$id\"}") == ""
+        assert h.count(bob, { m => m is .ChatDeleted { message_id } && message_id == id }) == 1
+        let late = h.join("late", "{}")
+        assert h.welcome(late).chat.is_empty()
+        assert h.moderate(host, "{\"type\":\"setChat\",\"slowMode\":10}") == ""
+        assert h.ask(bob, "\"type\":\"chat\",\"text\":\"one\"}") != ""
+        let before = h.chats(host)
+        let _ = h.ask(bob, "\"type\":\"chat\",\"text\":\"two\"}")
+        assert h.chats(host) == before
+        assert h.moderate(host, "{\"type\":\"setChat\",\"enabled\":false}") == ""
+        assert h.ask(ann, "\"type\":\"chat\",\"text\":\"more\"}") == "chat is off"
+
+        let q = h.ask(ann, "\"type\":\"askQuestion\",\"text\":\"why?\",\"anonymous\":true}")
+        assert h.ask(bob, "\"type\":\"upvoteQuestion\",\"questionId\":\"$q\",\"upvoted\":true}") == ""
+        // Only moderators learn who asked.
+        assert h.count(host, { m => m is .Question { question } && question.upvotes == 1 && question.from == .Some("ann") }) == 1
+        assert h.count(bob, { m => m is .Question { question } && question.upvotes == 1 && question.from == .None }) == 1
+        assert h.moderate(host, "{\"type\":\"answerQuestion\",\"questionId\":\"$q\",\"answer\":\"because\"}") == ""
+        assert h.moderate(host, "{\"type\":\"dismissQuestion\",\"questionId\":\"$q\"}") == ""
+        assert h.count(bob, { m => m is .QuestionRemoved { .. } }) == 1
+
+        let poll = h.moderate(host, "{\"type\":\"createPoll\",\"question\":\"tea?\",\"options\":[\"yes\",\"no\"]}")
+        assert h.ask(ann, "\"type\":\"votePoll\",\"pollId\":\"$poll\",\"choices\":[0]}") == ""
+        assert h.count(bob, { m => m is .Poll { poll } && poll.results.is_some() }) == 0
+        assert h.count(host, { m => m is .Poll { poll } && poll.results == .Some([1, 0]) }) == 1
+        assert h.moderate(host, "{\"type\":\"closePoll\",\"pollId\":\"$poll\"}") == ""
+        assert h.count(bob, { m => m is .Poll { poll } && !poll.open && poll.results == .Some([1, 0]) }) == 1
+
+        assert h.ask(ann, "\"type\":\"react\",\"emoji\":\"\"}") == "invalid reaction"
+        assert h.ask(ann, "\"type\":\"react\",\"emoji\":\"\\u2764\"}") == ""
+        assert h.count(bob, { m => m is .Reaction { from, .. } && from == "ann" }) == 1
+        let slowed: u64 = 0
+        for _ in 0..60 { if h.ask(ann, "\"type\":\"react\",\"emoji\":\"x\"}") == "slow down" { slowed += 1 } }
+        assert slowed > 10 && slowed < 40
+    }
+}
+
+test "sessions resume and duplicates replace" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let h = hall("{}")
+        let host = h.join("host", HOST)
+        let ann = h.join("ann", "{}")
+        let token = h.welcome(ann).resume_token
+        h.run(.SignalLost { room: LOBBY, participant: h.joined[ann].0, connection: 1 })
+        h.wait(300)
+        let again = plain()
+        again.resume = .Some(move token)
+        let ann2 = h.join_as("{\"sub\":\"ann\"}", again.clone())
+        assert h.welcome(ann2).resumed && h.names(ann2) == "host"
+        assert h.joined[ann2] == (h.joined[ann].0, 2)
+        assert h.count(host, { m => m is .ParticipantLeft { .. } }) == 0
+        // News of the old WebSocket's end comes late.
+        h.run(.SignalLost { room: LOBBY, participant: h.joined[ann].0, connection: 1 })
+        h.wait(4_000)
+        assert h.names(host) == "ann"
+
+        // Taking over closes the socket before.
+        let ann3 = h.join_as("{\"sub\":\"ann\"}", again.clone())
+        assert h.closed[ann2] && h.why_gone(ann2) == .None
+        let other = h.join("ann", "{}")
+        assert !h.welcome(other).resumed
+        assert h.why_gone(ann3) == .Some(.DuplicateIdentity)
+        assert h.names(host) == "ann"
+
+        // The token belongs to the session that ended.
+        again.resume_only = true
+        let old = h.join_as("{\"sub\":\"ann\"}", move again)
+        assert h.refused[old] == .Some(.InvalidToken)
+
+        // Gone for longer than the grace period.
+        h.run(.SignalLost { room: LOBBY, participant: h.joined[other].0, connection: 1 })
+        h.wait(2_900)
+        assert h.names(host) == "ann"
+        h.wait(300)
+        assert h.names(host) == ""
+        h.send(host, "{\"type\":\"leave\"}")
+        assert h.why_gone(host) == .Some(.ClientLeft)
+    }
+}
+
+test "data, and hidden participants" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let h = hall("{\"maxParticipants\":3}")
+        let ann = h.join("ann", "{}")
+        let ghost = h.join("ghost", "{\"hidden\":true}")
+        let bob = h.join("bob", "{}")
+        assert h.names(ghost) == "ann bob" && h.names(ann) == "bob"
+        assert h.welcome(bob).room.participant_count == 2
+        assert h.ask(ann, "\"type\":\"sendData\",\"topic\":\"t\",\"payload\":\"aGk=\",\"to\":[\"bob\"]}") == ""
+        assert h.ask(ann, "\"type\":\"sendData\",\"topic\":\"t\",\"payload\":\"aGk=\"}") == ""
+        h.run(.SendData { room: LOBBY, topic: .None, payload: "aGk=", to: ["ann"] })
+        assert h.count(bob, { m => m is .Data { from, .. } && from == .Some("ann") }) == 2
+        assert h.count(ghost, { m => m is .Data { .. } }) == 1
+        assert h.count(ann, { m => m is .Data { from, .. } && from == .None }) == 1
+        let full = h.join("late", "{}")
+        assert h.refused[full] == .Some(.RoomFull)
+        let nobody = h.join("", "{}")
+        assert h.refused[nobody] == .Some(.InvalidToken)
+    }
+}
+
+test "people change their details, if they may" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let h = hall("{}")
+        let ann = h.join_as("{\"sub\":\"ann\",\"attributes\":{\"b\":\"1\",\"a\":\"2\"},\"grants\":{\"canUpdateMetadata\":true}}", plain())
+        let bob = h.join("bob", "{}")
+        assert h.latest(bob, "ann") is .Some(p) && p.name == "ann" && p.attributes.keys() == ["a", "b"]
+        assert h.ask(bob, "\"type\":\"updateSelf\",\"name\":\"Bobby\"}") == "you may not change your details"
+        assert h.ask(ann, "\"type\":\"updateSelf\",\"name\":\"  \"}") == "invalid name"
+        assert h.ask(ann, "\"type\":\"updateSelf\",\"name\":\" Ann B \",\"metadata\":\"m\",\"attributes\":{\"a\":\"\",\"c\":\"3\"}}") == ""
+        assert h.latest(bob, "ann") is .Some(p) && p.name == "Ann B" && p.metadata == .Some("m") && p.attributes.keys() == ["b", "c"]
+        let long = "x".repeat(17_000)
+        assert h.ask(ann, "\"type\":\"updateSelf\",\"metadata\":\"$long\"}") == "metadata is too large"
+        assert h.api("{\"type\":\"setMetadata\",\"metadata\":\"$long\"}") == "metadata is too large"
+        assert h.api("{\"type\":\"setMetadata\",\"metadata\":\"news\"}") == ""
+        assert h.count(bob, { m => m is .RoomUpdated { room } && room.metadata == .Some("news") }) == 1
+        assert h.api("{\"type\":\"spotlight\",\"identity\":\"zed\"}") == "no such participant"
+        assert h.api("{\"type\":\"spotlight\",\"identity\":\"ann\"}") == ""
+        h.send(ann, "{\"type\":\"leave\"}")
+        // The spotlight goes with the person.
+        assert h.count(bob, { m => m is .RoomUpdated { room } && room.spotlight == .Some("ann") }) == 1
+        assert h.count(bob, { m => m is .RoomUpdated { room } && room.spotlight.is_none() }) == 2
+    }
+}
+
+test "rooms close by themselves" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let unused = hall("{\"emptyTimeout\":1}")
+        unused.wait(900)
+        assert unused.rooms_closed == 0
+        unused.wait(300)
+        assert unused.rooms_closed == 1
+
+        let h = hall("{\"departureTimeout\":2}")
+        let ann = h.join("ann", "{}")
+        let ghost = h.join("ghost", "{\"hidden\":true}")
+        h.wait(3_000)
+        assert h.rooms_closed == 0
+        h.send(ann, "{\"type\":\"leave\"}")
+        h.wait(1_900)
+        assert h.rooms_closed == 0
+        h.wait(300)
+        assert h.rooms_closed == 1 && h.why_gone(ghost) == .Some(.RoomEnded)
+
+        let last = hall("{}")
+        let bob = last.join("bob", "{}")
+        last.run(.Shutdown)
+        assert last.why_gone(bob) == .Some(.ServerShutdown) && last.rooms_closed == 1
+    }
+}
+
+test "people keep the order they came in" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let h = hall("{\"kind\":\"webinar\"}")
+        let came: Vec<str> = []
+        for i in 0..50 {
+            came.push("fan$i")
+            let options = plain()
+            options.delivery = .Hls
+            let _ = h.join_as("{\"sub\":\"fan$i\"}", move options)
+        }
+        let host = h.join("host", HOST)
+        assert [p.identity.clone() for p in h.welcome(host).participants] == came
+        came.push("host")
+        h.run(.Participants { room: LOBBY, req: 1 })
+        assert h.answers[h.answers.len() - 1] == std.text.join(came, " ")
+        // Nobody in the audience has a connection for media.
+        assert h.w.cx.peer_rooms.len() == 1
+        assert h.ask(host, "\"type\":\"setDelivery\",\"delivery\":\"hls\"}") == "speakers can't watch over HLS"
+        assert h.ask(0, "\"type\":\"setDelivery\",\"delivery\":\"webrtc\"}") == ""
+        assert h.w.cx.peer_rooms.len() == 2
+        assert h.ask(0, "\"type\":\"setDelivery\",\"delivery\":\"hls\"}") == ""
+        assert h.w.cx.peer_rooms.len() == 1
+    }
+}
+
+test "a name can't pass for another log line" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let h = hall("{}")
+        let _ = h.join_as("{\"sub\":\"eve\\nfake\"}", plain())
+        let seen = false
+        for l in h.w.cx.log { if l.message == "joined" { seen = l.fields[1].1 == "\"eve\\nfake\"" } }
+        assert seen
+    }
+}
+
+/// Drops what the threads shared.
+fn Wires.take_apart(move x: Wires) {
+    let Wires { shards, front, front_waker, hooks, routes, candidates, .. } = move x
+    for s in move shards {
+        let Inbox { chan, .. } = move s
+        std.sync.Channel.release(move chan)
+    }
+    std.sync.Channel.release(move front)
+    std.sync.Channel.release(move hooks)
+    std.sys.Waker.release(move front_waker)
+    let _ = std.sync.Mutex.into_inner(move routes)
+    let _ = std.sync.Mutex.into_inner(move candidates)
+}
+
+/// Participants, waiting messages, rooms, and connections the front can find.
+fn Wires.tally(x: Wires) -> (i64, u64, i64, u64) {
+    let participants = x.counters.participants.load(.Relaxed)
+    (participants, x.shards[0].left(), x.shards[0].hosted(), x.routes.with { mut r => r.peers.len() })
+}
+
+fn Inbox.left(b: Inbox) -> u64 { b.queued.load(.Relaxed) }
+fn Inbox.hosted(b: Inbox) -> i64 { b.rooms.load(.Relaxed) }
+
+test "a worker thread serves its rooms until the server stops" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Poll.Live, mk.native.Crypto, std.tasks.PoolTasks } {
+        let .Some(dtls) = mk.native.Crypto.dtls_ctx_new() else { return broken("no certificate") }
+        let config = CoreConfig {
+            udp_fd: -1, dtls, fingerprint: [0; 32], sends_checks: false, unix_offset_us: 0, reconnect_grace_us: 3_000_000,
+            ice_servers: [], turn_urls: [], turn_secret: .None, turn_ttl_secs: 0, hooks_on: true,
+        log: mk.server.Log { json: false, most: .None },
+        }
+        let poller = std.sys.Poll.open()?
+        let front_waker = poller.waker(std.sys.Token { raw: 1 })?
+        let shards: Vec<Inbox> = Vec.new_linear()
+        shards.push_linear(Inbox { chan: std.sync.Channel.new(0), queued: std.sync.Atomic.new(0), rooms: std.sync.Atomic.new(1) })
+        let x = Wires {
+            shards: move shards, front: std.sync.Channel.new(0), front_waker: move front_waker,
+            hooks: std.sync.Channel.new(0), routes: std.sync.Mutex.new(Routes.new()), candidates: std.sync.Mutex.new([]),
+            counters: Counters {
+                bytes_in: std.sync.Atomic.new(0), bytes_out: std.sync.Atomic.new(0), dropped: std.sync.Atomic.new(0),
+                participants: std.sync.Atomic.new(0), tracks: std.sync.Atomic.new(0),
+            },
+            stopping: std.sync.Atomic.new(false),
+        }
+        let texts: Vec<str> = []
+        scope {
+            let worker = fork { run_shard(x, config, 0) }
+            x.shards[0].send(.Create { room: LOBBY, name: "lobby", config: read("{}") })
+            x.shards[0].send(.Join { room: LOBBY, conn: 0, claims: read("{\"sub\":\"ann\"}"), options: plain() })
+            x.shards[0].send(.Info { room: 99, req: 5 })
+            let gone = false
+            while !gone {
+                let batch = x.front.recv() ?? []
+                for m in batch {
+                    match m {
+                        .Text { text, .. } => texts.push(text.clone()),
+                        .Gone { req } => { gone = req == 5 },
+                        _ => (),
+                    }
+                }
+            }
+            assert x.tally() == (1, 0, 1, 1)
+            // Rooms work without messages too.
+            let _ = try std.tasks.sleep(std.time.millis(250))
+            x.shards[0].send(.Shutdown)
+            x.stopping.store(true, .Release)
+            worker.join_ok()
+        }
+        assert texts.len() >= 2 && texts[0].starts_with("{\"type\":\"joined\"")
+        assert x.tally() == (0, 0, 0, 0)
+        let hooks: Vec<Hook> = []
+        let _ = x.hooks.drain(mut hooks)
+        assert [k.event.event for k in hooks] == [mk.proto.WebhookKind.RoomStarted, .ParticipantJoined, .ParticipantLeft, .RoomFinished]
+        x.take_apart()
+        std.sys.Poll.close(mut poller)?
+    }
+}

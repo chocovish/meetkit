@@ -1,0 +1,163 @@
+namespace mk.rtc
+
+priv const LT0: u64 = 100_000_000
+
+/// Reports with a given share of losses.
+priv struct LossRig {
+    c: LossControl
+    dice: LinkDice
+    now: u64 = LT0
+    loss: f64 = 0.0
+    packets: u64 = 26
+}
+
+priv fn loss_rig(estimate: f64) -> LossRig {
+    let c = LossControl.new()
+    c.set_estimate(estimate)
+    LossRig { c: c, dice: LinkDice { state: 34_791_910 } }
+}
+
+/// One report, then `step` ms pass.
+priv fn report(mut r: LossRig, delay: f64, step: u64) {
+    let records: Vec<SentPacket> = Vec.new()
+    for i in 0..r.packets {
+        let lost = roll_share(mut r.dice) <= r.loss
+        records.push(SentPacket {
+            seq: i, cluster: .None, sent_at: r.now + i * 50, size: 1_200, reported: true, heard_at: r.now + 50_000,
+            arrived_at: if lost { .None } else { .Some(r.now + i * 50 + 20_000) },
+        })
+    }
+    r.c.update(records, delay)
+    r.now += step * 1_000
+}
+
+priv const INF: f64 = std.f64.INFINITY
+
+test "constant loss ends at the lower bound" {
+    for acked in [INF, 10_000.0, 400_000.0] {
+        let r = loss_rig(2_000_000.0)
+        r.c.floor = 50_000.0
+        r.c.set_acked(acked)
+        r.loss = 0.6
+        let bound = if acked.is_finite() { acked.max(50_000.0) } else { 50_000.0 }
+        for _ in 0..2_000u64 {
+            report(mut r, 2_000_000.0, 251)
+            assert r.c.guess.rate >= bound && r.c.estimate >= bound
+        }
+        assert r.c.get() == .Some(bound)
+    }
+}
+
+test "never below what arrives" {
+    let r = loss_rig(600_000.0)
+    r.c.floor = 10_000.0
+    r.c.set_acked(500_000.0)
+    r.loss = 1.0
+    for _ in 0..2u64 { report(mut r, INF, 251) }
+    assert r.c.get() == .Some(500_000.0)
+    assert r.c.guess.rate == 500_000.0
+}
+
+test "more arriving lifts a held rate" {
+    let r = loss_rig(2_500_000.0)
+    r.loss = 0.5
+    for _ in 0..2u64 { report(mut r, INF, 255) }
+    assert r.c.state == .Decreasing && r.c.hold.rate < 1_000_000.0
+    r.c.set_acked(1_000_000.0)
+    report(mut r, INF, 255)
+    assert r.c.hold.until > (r.c.sampled_at ?? 0)
+    assert r.c.state == .Decreasing && r.c.hold.rate == 1_000_000.0
+    assert r.c.get() == .Some(1_000_000.0)
+}
+
+test "a hold limits what is told, not the recovery inside" {
+    let r = loss_rig(2_000_000.0)
+    r.loss = 0.5
+    for _ in 0..2u64 { report(mut r, INF, 255) }
+    assert r.c.state == .Decreasing
+    let held = r.c.hold.rate
+    r.c.tuning = LossTuning { factors: [1.02; 3], try_acked: false, try_delay: false, cautious: false }
+    r.loss = 0.0
+    report(mut r, INF, 255)
+    assert r.c.hold.until > (r.c.sampled_at ?? 0)
+    assert r.c.guess.rate > held
+    assert r.c.get() == .Some(held) && r.c.state == .Decreasing
+}
+
+test "what arrives can start an increase" {
+    let r = loss_rig(500_000.0)
+    r.c.tuning = LossTuning { factors: [1.0; 3], try_acked: false, try_delay: false }
+    r.loss = 0.5
+    for _ in 0..2u64 { report(mut r, INF, 1_000) }
+    assert r.c.state == .Decreasing && r.c.estimate < 500_000.0 && r.c.guess.inherent == 0.0
+    r.c.set_acked(1_000_000.0)
+    report(mut r, INF, 1_000)
+    assert r.c.state == .Increasing && r.c.get() == .Some(1_000_000.0)
+}
+
+priv fn megabit_rig() -> LossRig {
+    let r = loss_rig(1_250_000.0)
+    r.c.floor = 50_000.0
+    r.c.set_acked(1_000_000.0)
+    r
+}
+
+test "without loss the delay decides" {
+    let r = megabit_rig()
+    for _ in 0..2u64 { report(mut r, 1_500_000.0, 251) }
+    assert r.c.get() == .Some(1_500_000.0) && r.c.state == .Free
+}
+
+test "steady loss is no congestion, a spike is" {
+    let r = megabit_rig()
+    r.loss = 0.05
+    for _ in 0..40u64 { report(mut r, 1_500_000.0, 251) }
+    assert r.c.state != .Decreasing
+    r.loss = 0.9
+    for _ in 0..4u64 { report(mut r, 1_500_000.0, 251) }
+    assert r.c.get() == .Some(1_000_000.0) && r.c.state == .Decreasing
+}
+
+test "recovers after a spike" {
+    let r = megabit_rig()
+    r.loss = 0.05
+    for _ in 0..40u64 { report(mut r, 1_500_000.0, 251) }
+    r.loss = 0.9
+    report(mut r, 1_500_000.0, 251)
+    r.loss = 0.05
+    for i in 0..40u64 {
+        r.packets = 6 + i / 2
+        report(mut r, 1_500_000.0, 251)
+    }
+    assert r.c.state != .Decreasing
+}
+
+test "growing loss lowers the estimate to what arrives" {
+    let r = megabit_rig()
+    r.loss = 0.05
+    for _ in 0..40u64 { report(mut r, 1_500_000.0, 251) }
+    for step in 0..10u64 {
+        r.loss = 0.05 + step.to_f64() / 10.0
+        for _ in 0..4u64 { report(mut r, 1_500_000.0, 251) }
+    }
+    assert r.c.get() == .Some(1_000_000.0) && r.c.state == .Decreasing
+}
+
+test "comes back in steps after a spike" {
+    let r = megabit_rig()
+    r.packets = 25
+    report(mut r, 1_500_000.0, 255)
+    r.c.set_acked(400_000.0)
+    r.loss = 0.5
+    report(mut r, 1_500_000.0, 255)
+    let limited = r.c.estimate
+    assert limited < 600_000.0 && r.c.state == .Decreasing
+    r.loss = 0.0
+    r.c.set_acked(300_000.0)
+    report(mut r, 1_500_000.0, 255)
+    assert r.c.estimate >= limited && r.c.estimate <= r.c.hold.rate && r.c.state == .Decreasing
+    r.packets = 80
+    r.c.set_acked(1_000_000.0)
+    report(mut r, 1_500_000.0, 255)
+    assert r.c.get() == .Some(1_000_000.0) && r.c.state == .Increasing
+}

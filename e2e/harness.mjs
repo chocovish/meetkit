@@ -29,19 +29,33 @@ export function temporaryFolder() {
   return dir;
 }
 
+const stdio = ["ignore", "pipe", "pipe"];
+
+/** The same ports inside and outside, advertised as 127.0.0.1. */
+function containerOptions(settings, ports) {
+  const env = { MEETKIT_PUBLIC_IP: "127.0.0.1", ...settings, MEETKIT_BIND_IP: "0.0.0.0" };
+  const open = [`${ports.http}`, `${ports.tcp}`, `${ports.udp}/udp`];
+  return [
+    ...open.flatMap((p) => ["-p", `127.0.0.1:${parseInt(p)}:${p}`]),
+    ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
+  ];
+}
+
 export async function startServer(env = {}, ports) {
   ports ??= { http: await freePort(), tcp: await freePort(), udp: await freePort() };
-  const child = spawn(`${root}/target/debug/meetkit-server`, ["--dev"], {
-    env: {
-      ...process.env,
-      MEETKIT_BIND_IP: "127.0.0.1",
-      PORT: ports.http,
-      MEETKIT_TCP_PORT: ports.tcp,
-      MEETKIT_UDP_PORT: ports.udp,
-      ...env,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const settings = {
+    MEETKIT_BIND_IP: "127.0.0.1",
+    PORT: ports.http,
+    MEETKIT_TCP_PORT: ports.tcp,
+    MEETKIT_UDP_PORT: ports.udp,
+    ...env,
+  };
+  // MEETKIT_TEST_IMAGE tests a container instead, such as the Blood server's.
+  const image = process.env.MEETKIT_TEST_IMAGE;
+  const name = `meetkit-test-${ports.http}`;
+  const child = image
+    ? spawn("docker", ["run", "--rm", "--name", name, ...containerOptions(settings, ports), image, "--dev"], { stdio })
+    : spawn(`${root}/target/debug/meetkit-server`, ["--dev"], { env: { ...process.env, ...settings }, stdio });
   let log = "";
   child.stdout.on("data", (d) => (log += d));
   child.stderr.on("data", (d) => (log += d));
@@ -52,7 +66,12 @@ export async function startServer(env = {}, ports) {
     url,
     ports,
     log: () => log,
-    kill: () => new Promise((r) => (child.once("exit", r), child.kill("SIGKILL"))),
+    kill: () =>
+      new Promise((r) => {
+        child.once("exit", r);
+        if (image) spawn("docker", ["kill", name]);
+        else child.kill("SIGKILL");
+      }),
   };
 }
 

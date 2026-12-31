@@ -1,0 +1,283 @@
+/// STUN messages as ICE uses them (RFC 8489, RFC 8445): connectivity checks and their answers,
+/// and the plain request that asks a STUN server for our public address.
+namespace mk.rtc
+
+pub const STUN_HEADER: u64 = 20
+priv const STUN_MAGIC: u32 = 0x2112_A442
+/// Longest message whose integrity can be checked. A connectivity check has some 100 bytes.
+priv const STUN_MAX: u64 = 1_024
+priv const STUN_MAX_USERNAME: u64 = 513
+
+priv const STUN_USERNAME: u16 = 0x0006
+priv const STUN_MESSAGE_INTEGRITY: u16 = 0x0008
+priv const STUN_ERROR_CODE: u16 = 0x0009
+priv const STUN_XOR_MAPPED_ADDRESS: u16 = 0x0020
+priv const STUN_PRIORITY: u16 = 0x0024
+priv const STUN_USE_CANDIDATE: u16 = 0x0025
+priv const STUN_FINGERPRINT: u16 = 0x8028
+priv const STUN_ICE_CONTROLLED: u16 = 0x8029
+priv const STUN_ICE_CONTROLLING: u16 = 0x802a
+
+@derive(Copy, Eq)
+pub enum StunKind { Request, Indication, Success, Failure }
+
+/// What a message says. Offsets are into the packet it was parsed from.
+@derive(Copy)
+pub struct StunMessage {
+    pub kind: StunKind
+    pub transaction: [u8; 12]
+    priv username_at: u32
+    priv username_len: u32
+    /// Where the MESSAGE-INTEGRITY attribute starts, 0 without one.
+    priv integrity_at: u32
+    pub priority: Option<u32>
+    pub use_candidate: bool
+    /// Tie breaker of a sender that says it is controlling, or controlled.
+    pub controlling: Option<u64>
+    pub controlled: Option<u64>
+    pub mapped: Option<std.sys.SocketAddr>
+    pub error: Option<u16>
+}
+
+/// Reads a binding message. `None` if it is malformed or misses what its kind must carry: a
+/// request needs a username, a priority and integrity; a success an address. Does not check the
+/// integrity itself.
+pub fn parse_stun(data: [u8]) -> Option<StunMessage> {
+    if data.len() < STUN_HEADER { return .None }
+    let typ = std.bytes.load_u16_be(data, 0) & 0x3fff
+    let length = std.bytes.load_u16_be(data, 2).to_u64()
+    if length % 4 != 0 || length != data.len() - STUN_HEADER { return .None }
+    if std.bytes.load_u32_be(data, 4) != STUN_MAGIC || (typ & 0x3eef) != 1 { return .None }
+    let kind: StunKind = match typ & 0x0110 {
+        0 => .Request
+        0x0010 => .Indication
+        0x0100 => .Success
+        _ => .Failure
+    }
+    let m = StunMessage {
+        kind, transaction: [0; 12], username_at: 0, username_len: 0, integrity_at: 0, priority: .None,
+        use_candidate: false, controlling: .None, controlled: .None, mapped: .None, error: .None,
+    }
+    for i in 0..12 { m.transaction[i] = data[8 + i] }
+
+    let at = STUN_HEADER
+    while at < data.len() {
+        // The length is a multiple of 4, so there is always a whole attribute header.
+        let attribute = std.bytes.load_u16_be(data, at)
+        let len = std.bytes.load_u16_be(data, at + 2).to_u64()
+        let from = at + 4
+        if len > data.len() - from { return .None }
+        // Whatever follows the integrity isn't covered by it.
+        if m.integrity_at == 0 && !parse_attribute(mut m, data, attribute, from, len) { return .None }
+        at = from + (len + 3) / 4 * 4
+    }
+
+    let complete = match kind {
+        .Request => m.integrity_at != 0 && m.priority is .Some(_) && username_colon(m, data) is .Some(_)
+        .Success => m.mapped is .Some(_)
+        _ => true
+    }
+    if complete { .Some(m) } else { .None }
+}
+
+/// Takes over one attribute. False if it is malformed.
+priv fn parse_attribute(mut m: StunMessage, data: [u8], attribute: u16, from: u64, len: u64) -> bool {
+    match attribute {
+        STUN_USERNAME => {
+            if len > STUN_MAX_USERNAME || !std.bytes.is_valid_utf8(data[from..from + len]) { return false }
+            m.username_at = from.to_u32()
+            m.username_len = len.to_u32()
+        }
+        STUN_MESSAGE_INTEGRITY => {
+            if len != 20 { return false }
+            m.integrity_at = (from - 4).to_u32()
+        }
+        STUN_ERROR_CODE => {
+            if len < 4 || data[from] != 0 || data[from + 1] != 0 || (data[from + 2] & 0xf8) != 0 { return false }
+            let class = data[from + 2].to_u16()
+            if class < 3 || class > 6 { return false }
+            m.error = .Some(class * 100 + data[from + 3].to_u16() % 100)
+        }
+        STUN_XOR_MAPPED_ADDRESS => {
+            m.mapped = parse_xor_address(data[from..from + len], m.transaction)
+            if m.mapped is .None { return false }
+        }
+        STUN_PRIORITY => {
+            if len != 4 { return false }
+            m.priority = .Some(std.bytes.load_u32_be(data, from))
+        }
+        STUN_USE_CANDIDATE => {
+            if len != 0 { return false }
+            m.use_candidate = true
+        }
+        STUN_ICE_CONTROLLED => {
+            if len != 8 { return false }
+            m.controlled = .Some(std.bytes.load_u64_be(data, from))
+        }
+        STUN_ICE_CONTROLLING => {
+            if len != 8 { return false }
+            m.controlling = .Some(std.bytes.load_u64_be(data, from))
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn parse_xor_address(d: [u8], transaction: [u8; 12]) -> Option<std.sys.SocketAddr> {
+    if d.len() < 8 { return .None }
+    let port = std.bytes.load_u16_be(d, 2) ^ 0x2112
+    if d[1] == 1 && d.len() == 8 {
+        let ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(d, 4) ^ STUN_MAGIC)
+        return .Some(std.sys.SocketAddr.v4(ip, port))
+    }
+    if d[1] == 2 && d.len() == 20 {
+        let octets: [u8; 16] = [0; 16]
+        for i in 0..16 { octets[i] = d[4 + i] ^ xor_mask(transaction, i) }
+        return .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port))
+    }
+    .None
+}
+
+/// Byte `i` of what an address is hidden with: the magic number, then the transaction id.
+@inline priv fn xor_mask(transaction: [u8; 12], i: u64) -> u8 {
+    if i < 4 { (STUN_MAGIC >> (24 - i.to_u32() * 8)).to_u8() } else { transaction[i - 4] }
+}
+
+/// Where the colon is that splits the two usernames, if there is something behind it.
+priv fn username_colon(m: StunMessage, data: [u8]) -> Option<u64> {
+    let from = m.username_at.to_u64()
+    let to = from + m.username_len.to_u64()
+    let colon = std.bytes.find_byte(data, from, to, ':')
+    if colon + 1 < to { .Some(colon) } else { .None }
+}
+
+/// The first half of USERNAME. In a request to us that is our own ICE username.
+pub fn StunMessage.local_ufrag(m: StunMessage, data: [u8]) -> Option<[u8]> from { data } {
+    let .Some(colon) = username_colon(m, data) else { return .None }
+    .Some(data[m.username_at.to_u64()..colon])
+}
+
+/// The second half of USERNAME: the sender's ICE username.
+pub fn StunMessage.remote_ufrag(m: StunMessage, data: [u8]) -> Option<[u8]> from { data } {
+    let .Some(colon) = username_colon(m, data) else { return .None }
+    .Some(data[colon + 1..(m.username_at + m.username_len).to_u64()])
+}
+
+/// Whether the message was made by someone who knows `password`. False without integrity.
+pub fn StunMessage.check_integrity(m: StunMessage, data: [u8], password: str) -> bool {
+    let at = m.integrity_at.to_u64()
+    if at == 0 || at > STUN_MAX { return false }
+    // The sender counted the message up to and including this attribute.
+    let covered: [u8; 1024] = [0; 1024]
+    let _ = std.slice.copy_bytes(mut covered, data[0..at])
+    std.bytes.store_u16_be_slice(mut covered, 2, (at + 24 - STUN_HEADER).to_u16())
+    std.crypto.hmac_sha1_verify(password, covered[0..at], data[at + 4..at + 24])
+}
+
+/// Which connection a packet from an unknown address is for: our username in a connectivity
+/// check. `None` for anything else, so it is also the filter for strangers' packets.
+pub fn stun_local_ufrag(data: [u8]) -> Option<str> {
+    let .Some(m) = parse_stun(data) else { return .None }
+    let .Some(name) = m.local_ufrag(data) else { return .None }
+    (try std.bytes.to_str(name)).ok()
+}
+
+/// Whether the last attribute is a fingerprint and fits the message.
+pub fn stun_fingerprint_ok(data: [u8]) -> bool {
+    if data.len() < STUN_HEADER + 8 { return false }
+    let at = data.len() - 8
+    std.bytes.load_u32_be(data, at) == 0x8028_0004 &&
+        std.bytes.load_u32_be(data, at + 4) == (std.hash.crc32(data[0..at]) ^ 0x5354_554e)
+}
+
+/// Appends a connectivity check. `username` is theirs, a colon, ours.
+pub fn write_stun_check(mut out: std.bytes.Bytes, transaction: [u8; 12], username: str, password: str, priority: u32, controlling: bool, tie_breaker: u64, use_candidate: bool) {
+    let start = begin_stun(mut out, 0x0001, transaction)
+    out.push_u16_be(STUN_USERNAME)
+    out.push_u16_be(username.len().to_u16())
+    out.push_str(username)
+    pad_stun(mut out, username.len())
+    out.push_u16_be(if controlling { STUN_ICE_CONTROLLING } else { STUN_ICE_CONTROLLED })
+    out.push_u16_be(8)
+    out.push_u64_be(tie_breaker)
+    out.push_u16_be(STUN_PRIORITY)
+    out.push_u16_be(4)
+    out.push_u32_be(priority)
+    if use_candidate {
+        out.push_u16_be(STUN_USE_CANDIDATE)
+        out.push_u16_be(0)
+    }
+    end_stun(mut out, start, password)
+}
+
+/// Appends the answer to a connectivity check: `mapped` is where it came from.
+pub fn write_stun_success(mut out: std.bytes.Bytes, transaction: [u8; 12], mapped: std.sys.SocketAddr, password: str) {
+    let start = begin_stun(mut out, 0x0101, transaction)
+    out.push_u16_be(STUN_XOR_MAPPED_ADDRESS)
+    match mapped.ip() {
+        .V4(ip) => {
+            out.push_u16_be(8)
+            out.push_u16_be(1)
+            out.push_u16_be(mapped.port() ^ 0x2112)
+            out.push_u32_be(ip.bits() ^ STUN_MAGIC)
+        }
+        .V6(ip) => {
+            out.push_u16_be(20)
+            out.push_u16_be(2)
+            out.push_u16_be(mapped.port() ^ 0x2112)
+            let octets = ip.octets()
+            for i in 0..16 { out.push_byte(octets[i] ^ xor_mask(transaction, i)) }
+        }
+    }
+    end_stun(mut out, start, password)
+}
+
+/// Appends the answer to a check from someone who claims our own role (error 487).
+pub fn write_stun_role_conflict(mut out: std.bytes.Bytes, transaction: [u8; 12], password: str) {
+    let reason = "Role Conflict"
+    let start = begin_stun(mut out, 0x0111, transaction)
+    out.push_u16_be(STUN_ERROR_CODE)
+    out.push_u16_be((4 + reason.len()).to_u16())
+    out.push_u32_be(0x0457)
+    out.push_str(reason)
+    pad_stun(mut out, reason.len())
+    end_stun(mut out, start, password)
+}
+
+/// Appends a request without credentials, for a public STUN server.
+pub fn write_stun_plain_request(mut out: std.bytes.Bytes, transaction: [u8; 12]) {
+    let start = begin_stun(mut out, 0x0001, transaction)
+    end_stun(mut out, start, "")
+}
+
+priv fn begin_stun(mut out: std.bytes.Bytes, typ: u16, transaction: [u8; 12]) -> u64 {
+    let start = out.len()
+    out.push_u16_be(typ)
+    out.push_u16_be(0)
+    out.push_u32_be(STUN_MAGIC)
+    out.push_bytes(transaction)
+    start
+}
+
+priv fn pad_stun(mut out: std.bytes.Bytes, len: u64) {
+    for _ in 0..(4 - len % 4) % 4 { out.push_byte(0) }
+}
+
+/// Signs the message that began at `start`, unless `password` is empty, and closes it with a fingerprint.
+priv fn end_stun(mut out: std.bytes.Bytes, start: u64, password: str) {
+    let size = out.len() - start - STUN_HEADER
+    if password.len() > 0 {
+        // Each checksum counts the message as if it ended with its own attribute.
+        out.put_u16_be(start + 2, (size + 24).to_u16())
+        let mac = std.crypto.hmac_sha1(password, out.view_range(start, out.len()))
+        out.push_u16_be(STUN_MESSAGE_INTEGRITY)
+        out.push_u16_be(20)
+        out.push_bytes(mac)
+        size += 24
+    }
+    out.put_u16_be(start + 2, (size + 8).to_u16())
+    let crc = std.hash.crc32(out.view_range(start, out.len())) ^ 0x5354_554e
+    out.push_u16_be(STUN_FINGERPRINT)
+    out.push_u16_be(4)
+    out.push_u32_be(crc)
+}

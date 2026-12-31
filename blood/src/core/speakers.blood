@@ -1,0 +1,55 @@
+/// Works out who is talking from the audio levels browsers attach to each packet.
+namespace mk.core
+
+/// Level below which someone counts as silent, in dB below full scale.
+const SPEAKING_DB: f32 = -50.0
+/// How long someone keeps counting as speaking after their last voiced packet.
+const HOLD: u64 = 600_000
+/// Head start for people already being forwarded, so slots don't flip on small differences.
+const INCUMBENT_BONUS_DB: f32 = 4.0
+
+@derive(Copy)
+pub struct Loudness {
+    /// Smoothed level in dB, from -127 to 0.
+    priv db: f32
+    priv last_voice: Option<u64>
+    priv last_packet: Option<u64>
+}
+
+pub fn Loudness.new() -> Loudness { Loudness { db: -127.0, last_voice: .None, last_packet: .None } }
+
+pub fn Loudness.update(mut l: Loudness, level_db: i8, voice: Option<bool>, now: u64) {
+    let level = level_db.to_f32()
+    // Rise quickly, fall slowly.
+    l.db += (level - l.db) * (if level > l.db { 0.3 } else { 0.05 })
+    l.last_packet = .Some(now)
+    if level > SPEAKING_DB && voice != .Some(false) && l.db > SPEAKING_DB { l.last_voice = .Some(now) }
+}
+
+/// Fades out when packets stop, as they do with silence suppression.
+pub fn Loudness.tick(mut l: Loudness, now: u64) {
+    if l.last_packet is .Some(t) && now > t && now - t > 200_000 { l.db += (-127.0 - l.db) * 0.2 }
+}
+
+pub fn Loudness.silence(mut l: Loudness) { l = Loudness.new() }
+
+pub fn Loudness.is_speaking(l: Loudness, now: u64) -> bool { l.last_voice is .Some(t) && (now <= t || now - t < HOLD) }
+
+/// 0 to 1, for level meters.
+pub fn Loudness.normalised(l: Loudness) -> f32 { std.num.clamp((l.db - SPEAKING_DB) / (0.0 - SPEAKING_DB), 0.0, 1.0) }
+
+priv fn Loudness.score(l: Loudness, now: u64) -> f32 { l.db + (if l.is_speaking(now) { 30.0 } else { 0.0 }) }
+
+/// The `n` loudest, preferring those in `current`. Ties go to the smaller key.
+pub fn loudest<K: Copy + Ord>(levels: [(K, Loudness)], current: [K], n: u64, now: u64) -> Vec<K> {
+    let scored: Vec<(K, f32)> = Vec.with_capacity(levels.len())
+    for (key, level) in levels {
+        let bonus = if current.any({ k => k.cmp(key) == .Equal }) { INCUMBENT_BONUS_DB } else { 0.0 }
+        scored.push((key, level.score(now) + bonus))
+    }
+    scored.sort_unstable_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
+    scored.truncate(n)
+    let keys: Vec<K> = Vec.with_capacity(scored.len())
+    for i in 0..scored.len() { keys.push(scored[i].0) }
+    keys
+}

@@ -1,0 +1,104 @@
+/// Sound that survives packet loss: each packet also carries the one or two before it (RFC 2198).
+///
+/// Browsers can't ask us for lost sound again, and there would be no time to wait for it on slow
+/// connections. This costs bandwidth, so only viewers who are losing packets get it.
+namespace mk.core
+
+/// How many earlier packets to repeat for a viewer who loses this share of packets.
+pub fn copies_for(loss: f32, now: u8) -> u8 {
+    if loss > 0.06 { return 2 }
+    if loss > 0.015 { return std.num.max(now, 1) }
+    // Don't switch back and forth around the limit.
+    if loss > 0.005 { return std.num.min(now, 1) }
+    0
+}
+
+@derive(Copy)
+priv struct Heard { seq: u64, timestamp: u32, payload: mk.rtc.Payload }
+
+/// Resent packets come late, so look a little further back than two.
+const KEPT: u64 = 6
+
+/// The latest packets of one microphone. Holds references in a `Pool`: `clear` it before dropping
+/// it.
+pub struct History {
+    /// A ring. `count` packets were ever added.
+    priv packets: [Option<Heard>; 6]
+    priv count: u64
+    /// The newest packet with one and with two copies, made when first needed.
+    priv ready: [Option<mk.rtc.Payload>; 2]
+}
+
+pub fn History.new() -> History { History { packets: [.None; 6], count: 0, ready: [.None; 2] } }
+
+priv fn History.forget_ready(mut h: History, mut pool: mk.rtc.Pool) {
+    for i in 0..2 {
+        if h.ready[i] is .Some(p) { pool.release(p) }
+        h.ready[i] = .None
+    }
+}
+
+/// Call for every packet before asking for copies. Takes its own reference to `payload`.
+pub fn History.push(mut h: History, mut pool: mk.rtc.Pool, seq: u64, timestamp: u32, payload: mk.rtc.Payload) {
+    h.forget_ready(mut pool)
+    let at = h.count % KEPT
+    if h.packets[at] is .Some(old) { pool.release(old.payload) }
+    pool.retain(payload)
+    h.packets[at] = .Some(Heard { seq, timestamp, payload })
+    h.count += 1
+}
+
+/// The payload of the newest packet, with up to `copies` earlier ones. `pt` is the payload type of
+/// what is inside. The caller gets a reference of its own.
+pub fn History.with_copies(mut h: History, mut pool: mk.rtc.Pool, copies: u8, pt: u8) -> Option<mk.rtc.Payload> {
+    if copies == 0 { return .None }
+    let slot: u64 = if copies == 1 { 0 } else { 1 }
+    if h.ready[slot].is_none() { h.ready[slot] = h.build(mut pool, slot + 1, pt) }
+    let .Some(p) = h.ready[slot] else { return .None }
+    pool.retain(p)
+    .Some(p)
+}
+
+/// The packet `n` before `newest`, if it is there and the format can hold it.
+priv fn History.earlier(h: History, newest: Heard, n: u64) -> Option<Heard> {
+    if newest.seq < n { return .None }
+    for i in 0..KEPT {
+        if h.packets[i] is .Some(p) && p.seq == newest.seq - n {
+            // After a silence the previous packet is of no use anyway.
+            let fits = newest.timestamp.wrapping_sub(p.timestamp) < 1 << 14 && p.payload.len < 1 << 10
+            return if fits { .Some(p) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn History.build(h: History, mut pool: mk.rtc.Pool, copies: u64, pt: u8) -> Option<mk.rtc.Payload> {
+    if h.count == 0 { return .None }
+    let .Some(newest) = h.packets[(h.count - 1) % KEPT] else { return .None }
+    // Oldest first.
+    let earlier: [Option<Heard>; 2] = [if copies == 2 { h.earlier(newest, 2) } else { .None }, h.earlier(newest, 1)]
+    let size = 1 + newest.payload.len.to_u64()
+    for e in earlier { if e is .Some(p) { size += 4 + p.payload.len.to_u64() } }
+    if size > 1_100 { return .None }
+    let out = std.bytes.Bytes.with_capacity(size)
+    for e in earlier {
+        if e is .Some(p) {
+            let offset = newest.timestamp.wrapping_sub(p.timestamp)
+            out.push_u32_be((0x80 | pt.to_u32()) << 24 | offset << 10 | p.payload.len)
+        }
+    }
+    out.push_byte(pt)
+    for e in earlier { if e is .Some(p) { out.push_bytes(pool.bytes(p.payload)) } }
+    out.push_bytes(pool.bytes(newest.payload))
+    .Some(pool.add(move out, 0, size))
+}
+
+/// Gives back every reference.
+pub fn History.clear(mut h: History, mut pool: mk.rtc.Pool) {
+    h.forget_ready(mut pool)
+    for i in 0..KEPT {
+        if h.packets[i] is .Some(p) { pool.release(p.payload) }
+        h.packets[i] = .None
+    }
+    h.count = 0
+}

@@ -1,0 +1,137 @@
+/// What threads say to each other.
+///
+/// - The front thread serves HTTP, WebSockets and media over TCP. It owns the list of rooms.
+/// - The reader thread reads the UDP port.
+/// - Each worker thread owns some of the rooms and everything in them.
+/// - The webhook thread makes HTTP requests.
+///
+/// Every thread is forked in `main`'s scope and borrows one `Wires`.
+namespace mk.core
+
+/// A packet from a client. `tcp` is the id of the front's TCP connection, 0 for UDP.
+pub struct Packet {
+    pub peer: u64
+    pub tcp: u64
+    pub source: std.sys.SocketAddr
+    pub destination: std.sys.SocketAddr
+    pub at: u64
+    pub data: std.bytes.Bytes
+}
+
+pub struct JoinOptions {
+    pub resume: Option<str>
+    pub resume_only: bool
+    pub auto_subscribe: mk.proto.AutoSubscribe
+    pub delivery: mk.proto.Delivery
+}
+
+/// `conn` is a WebSocket's id, `req` an HTTP request's. Rooms are named by a number that is never
+/// reused. A message for a room that has closed is answered with `Gone`.
+pub enum ShardMsg {
+    Packet { packet: Packet }
+    Create { room: u64, name: str, config: mk.proto.RoomConfig }
+    Join { room: u64, conn: u64, claims: mk.proto.Claims, options: JoinOptions }
+    Client { room: u64, participant: u32, connection: u32, envelope: mk.proto.ClientEnvelope }
+    /// The WebSocket closed. The participant has a grace period to come back.
+    SignalLost { room: u64, participant: u32, connection: u32 }
+    Info { room: u64, req: u64 }
+    Participants { room: u64, req: u64 }
+    Moderate { room: u64, req: u64, action: mk.proto.ModerationAction }
+    SendData { room: u64, topic: Option<str>, payload: str, to: Vec<str> }
+    /// Tell everyone to reconnect elsewhere and close every room.
+    Shutdown
+}
+
+pub enum FrontMsg {
+    /// Write one message to several WebSockets.
+    Text { conns: Vec<u64>, text: str }
+    /// Close a WebSocket after what came before.
+    Close { conn: u64 }
+    /// The join succeeded. Comes before the first `Text` for `conn`.
+    Joined { conn: u64, room: u64, participant: u32, connection: u32 }
+    Refused { conn: u64, reason: mk.proto.DisconnectReason }
+    /// The room had closed already: look it up again.
+    JoinGone { conn: u64 }
+    /// Remove it from the list of rooms. Comes before any `Gone` or `JoinGone` it causes.
+    RoomClosed { room: u64, name: str }
+    Info { req: u64, info: mk.proto.RoomInfo }
+    Participants { req: u64, list: Vec<mk.proto.ParticipantInfo> }
+    Moderated { req: u64, created: Option<str> }
+    Rejected { req: u64, error: str }
+    Gone { req: u64 }
+    /// One packet for a client connected over TCP, without its length prefix.
+    Tcp { tcp: u64, data: std.bytes.Bytes }
+}
+
+/// An event for the application. `url` is the room's own address if it has one.
+pub struct Hook { pub event: mk.proto.WebhookEvent, pub url: Option<str> }
+
+/// Which worker a connection belongs to.
+@derive(Copy)
+pub struct Route { pub peer: u64, pub shard: u32 }
+
+/// Finds connections for the reader and the front. Workers add and remove entries.
+pub struct Routes {
+    /// By our side of the ICE username.
+    pub ufrags: Map<str, Route>
+    /// Open connections, so stale addresses can be forgotten.
+    pub peers: Map<u64, ()>
+    /// Addresses contacted first, for `stunServer` mode. The reader takes them.
+    pub hints: Vec<(std.sys.SocketAddr, Route)>
+    pub hinted: bool
+}
+
+pub fn Routes.new() -> Routes { Routes { ufrags: Map.new(), peers: Map.new(), hints: Vec.new(), hinted: false } }
+
+/// Counters for `/metrics`, written with relaxed adds.
+pub struct Counters {
+    pub bytes_in: std.sync.Atomic<u64>
+    pub bytes_out: std.sync.Atomic<u64>
+    pub dropped: std.sync.Atomic<u64>
+    pub participants: std.sync.Atomic<i64>
+    pub tracks: std.sync.Atomic<i64>
+}
+
+/// A worker's inbox. `queued` counts packets waiting, so that a stalled worker drops media instead
+/// of growing without end. `rooms` is for placing new rooms.
+pub struct Inbox {
+    pub chan: std.sync.Channel<ShardMsg>
+    pub queued: std.sync.Atomic<u64>
+    pub rooms: std.sync.Atomic<i64>
+}
+
+/// Everything the threads share.
+pub struct Wires {
+    pub shards: Vec<Inbox>
+    /// Workers send what a batch of work produced in one go, then wake the front once.
+    pub front: std.sync.Channel<Vec<FrontMsg>>
+    pub front_waker: std.sys.Waker
+    pub hooks: std.sync.Channel<Hook>
+    pub routes: std.sync.Mutex<Routes>
+    /// Where clients can reach us. Changes when a STUN server reports another address.
+    pub candidates: std.sync.Mutex<Vec<mk.rtc.LocalCandidate>>
+    pub counters: Counters
+    pub stopping: std.sync.Atomic<bool>
+}
+
+/// Settings workers need. Borrowed by every thread.
+pub struct CoreConfig {
+    /// The UDP socket, -1 when UDP is off. Shared by the reader and all workers.
+    pub udp_fd: i32
+    pub dtls: mk.native.DtlsCtx
+    pub fingerprint: [u8; 32]
+    /// Send connectivity checks ourselves (`stunServer` mode).
+    pub sends_checks: bool
+    pub unix_offset_us: u64
+    pub reconnect_grace_us: u64
+    /// STUN and TURN servers for everyone.
+    pub ice_servers: Vec<mk.proto.IceServer>
+    /// Makes short-lived TURN credentials per person when set. See `mk.server.turn`.
+    pub turn_urls: Vec<str>
+    pub turn_secret: Option<str>
+    pub turn_ttl_secs: u64
+    pub hooks_on: bool
+    pub log: mk.server.Log = mk.server.Log { json: false, most: .Some(.Info) }
+}
+
+pub const MAX_QUEUED_PACKETS: u64 = 10_000

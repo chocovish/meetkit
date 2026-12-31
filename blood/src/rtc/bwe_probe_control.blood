@@ -1,0 +1,244 @@
+/// Decides when to probe for more bandwidth, and at what rate.
+namespace mk.rtc
+
+/// How long a probe's result may take.
+priv const PROBE_RESULT_WAIT: u64 = 1_000_000
+priv const PROBE_MAX_FACTOR: f64 = 2.0
+/// A probe that reaches this share of its rate leads to a faster one.
+priv const PROBE_FURTHER: f64 = 0.7
+priv const PROBE_DROP_THRESHOLD: f64 = 0.66
+priv const PROBE_DROP_TIMEOUT: u64 = 5_000_000
+priv const PROBE_AFTER_DROP: f64 = 0.85
+priv const PROBE_ALR_ENDED: u64 = 3_000_000
+priv const PROBE_ALR_INTERVAL: u64 = 5_000_000
+priv const PROBE_STAGNANT_INTERVAL: u64 = 15_000_000
+priv const PROBE_CHANGE: f64 = 0.05
+
+/// What holds the estimate back.
+@derive(Copy, Eq)
+pub enum LimitCause {
+    LossIncreasing
+    Loss
+    Delay
+    /// Queues in the network are growing.
+    DelayIncreased
+}
+
+@derive(Copy)
+priv struct LastProbe {
+    at: u64
+    kind: ProbeKind
+    /// An estimate from here on is worth a faster probe.
+    further: f64
+    estimate: f64
+}
+
+@derive(Copy)
+priv struct LargeDrop {
+    at: u64
+    before: f64
+}
+
+pub struct ProbeControl {
+    priv next_at: u64 = NEVER
+    priv enabled: bool = false
+    priv desired: Option<f64> = .None
+    priv prev_desired: Option<f64> = .None
+    priv estimate: Option<f64> = .None
+    priv cause: LimitCause = .Delay
+    priv prev_estimate: Option<f64> = .None
+    priv changed_at: Option<u64> = .None
+    /// The application sends less than it could since `alr_start`, or did until `alr_stop`.
+    priv alr_start: Option<u64> = .None
+    priv alr_stop: Option<u64> = .None
+    priv last: Option<LastProbe> = .None
+    priv drop: Option<LargeDrop> = .None
+    priv stagnant_at: Option<u64> = .None
+    priv next_id: u32 = 0
+    priv pending: Vec<ProbePlan>
+}
+
+pub fn ProbeControl.new() -> ProbeControl { ProbeControl { pending: Vec.new() } }
+
+pub fn ProbeControl.enable(mut c: ProbeControl, on: bool) {
+    if c.enabled == on { return }
+    c.enabled = on
+    if on {
+        c.next_at = 0
+        return
+    }
+    c.pending.clear()
+    c.estimate = .None
+    c.desired = .None
+    c.prev_desired = .None
+    c.changed_at = .None
+    c.stagnant_at = .None
+    c.last = .None
+    c.prev_estimate = .None
+    c.next_at = NEVER
+}
+
+pub fn ProbeControl.set_desired(mut c: ProbeControl, rate: f64) {
+    if c.desired.is_none() && rate == 0.0 { return }
+    c.desired = .Some(rate)
+    c.next_at = 0
+}
+
+/// Small changes don't count.
+pub fn ProbeControl.set_estimate(mut c: ProbeControl, rate: f64, cause: LimitCause) {
+    if c.estimate is .Some(last) {
+        if rate <= last * (1.0 + PROBE_CHANGE) && rate >= last * (1.0 - PROBE_CHANGE) && c.cause == cause { return }
+    } else if rate == 0.0 {
+        return
+    }
+    c.estimate = .Some(rate)
+    c.cause = cause
+    c.next_at = 0
+}
+
+pub fn ProbeControl.alr_started(mut c: ProbeControl, at: u64) {
+    if c.alr_start.is_some() { return }
+    c.alr_start = .Some(at)
+    c.alr_stop = .None
+    c.next_at = 0
+}
+
+pub fn ProbeControl.alr_stopped(mut c: ProbeControl, at: u64) {
+    if c.alr_start.is_none() || c.alr_stop.is_some() { return }
+    c.alr_start = .None
+    c.alr_stop = .Some(at)
+    c.next_at = 0
+}
+
+pub fn ProbeControl.next_timeout(c: ProbeControl) -> u64 { c.next_at }
+
+/// The next probe to send, if one is due. Call it again after each.
+pub fn ProbeControl.handle(mut c: ProbeControl, now: u64) -> Option<ProbePlan> {
+    if now < c.next_at { return .None }
+    c.next_at = NEVER
+    if !c.enabled { return .None }
+    let .Some(desired) = c.desired else { return .None }
+    let .Some(estimate) = c.estimate else { return .None }
+    // A change of demand counts once, also when no probe is possible now.
+    let before = c.prev_desired
+    c.prev_desired = .Some(desired)
+
+    if c.pending.len() > 0 {
+        c.next_at = 0
+        return c.pop()
+    }
+    if estimate == std.f64.INFINITY || c.cause == .Loss || c.cause == .DelayIncreased { return .None }
+
+    let _ = c.try_initial(now, desired, estimate)
+        || c.try_exponential(now, desired, estimate)
+        || c.try_allocation(now, desired, before, estimate)
+        || c.try_large_drop(now, desired, estimate)
+        || c.try_alr(now, desired)
+        || c.try_stagnant(now, desired, estimate)
+
+    let changed = if c.prev_estimate is .Some(prev) { prev != estimate } else { false }
+    if changed || c.changed_at.is_none() { c.changed_at = .Some(now) }
+    c.prev_estimate = .Some(estimate)
+
+    c.next_at = if c.pending.len() > 0 { 0 } else { now + c.idle_time() }
+    c.pop()
+}
+
+priv fn ProbeControl.pop(mut c: ProbeControl) -> Option<ProbePlan> { c.pending.try_remove(0) }
+
+/// How long until something could change by itself.
+priv fn ProbeControl.idle_time(c: ProbeControl) -> u64 {
+    if c.last is .Some(last) && (last.kind == .Initial || last.kind == .Exponential) { return PROBE_RESULT_WAIT }
+    if c.in_alr() { PROBE_ALR_INTERVAL } else { PROBE_STAGNANT_INTERVAL }
+}
+
+/// At the start: 3 and 6 times the estimate.
+priv fn ProbeControl.try_initial(mut c: ProbeControl, now: u64, desired: f64, estimate: f64) -> bool {
+    if c.last.is_some() { return false }
+    c.add(estimate * 3.0, .Initial, desired, now)
+    c.add(estimate * 6.0, .Initial, desired, now)
+    true
+}
+
+/// The last probe went well: go faster.
+priv fn ProbeControl.try_exponential(mut c: ProbeControl, now: u64, desired: f64, estimate: f64) -> bool {
+    let .Some(last) = c.last else { return false }
+    if estimate < last.further { return false }
+    if estimate == last.estimate && c.since_last(now) < PROBE_RESULT_WAIT { return false }
+    // More careful while losses hold the estimate back.
+    let target = estimate * if c.cause == .LossIncreasing { 1.5 * 1.05 } else { 2.0 }
+    let max = desired * PROBE_MAX_FACTOR
+    if target >= max && last.further >= max * PROBE_FURTHER { return false }
+    c.add(target, .Exponential, desired, now)
+    true
+}
+
+/// More is wanted than before, and than we know to be there.
+priv fn ProbeControl.try_allocation(mut c: ProbeControl, now: u64, desired: f64, before: Option<f64>, estimate: f64) -> bool {
+    if c.is_starting(now) { return false }
+    let .Some(prev) = before else { return false }
+    if desired <= prev || desired <= estimate { return false }
+    let limit = estimate * 2.0
+    let kind = ProbeKind.Allocation { in_alr: c.in_alr() }
+    let first = desired.min(limit)
+    c.add(first, kind, desired, now)
+    let second = (desired * 2.0).min(limit)
+    if second > first { c.add(second, kind, desired, now) }
+    true
+}
+
+/// The estimate fell a lot at once: see whether that was real.
+priv fn ProbeControl.try_large_drop(mut c: ProbeControl, now: u64, desired: f64, estimate: f64) -> bool {
+    if c.is_starting(now) { return false }
+    if c.drop.is_none() && c.prev_estimate is .Some(prev) && estimate < prev * PROBE_DROP_THRESHOLD {
+        c.drop = .Some(LargeDrop { at: now, before: prev })
+    }
+    let .Some(drop) = c.drop else { return false }
+    if less(now, drop.at) > PROBE_DROP_TIMEOUT {
+        c.drop = .None
+        return false
+    }
+    let alr_ended = if c.alr_stop is .Some(at) { less(now, at) < PROBE_ALR_ENDED } else { false }
+    if !c.in_alr() && !alr_ended { return false }
+    if c.since_last(now) < PROBE_ALR_INTERVAL { return false }
+    c.add(drop.before * PROBE_AFTER_DROP, .LargeDrop, desired, now)
+    c.drop = .None
+    true
+}
+
+/// While the application sends little, its packets say nothing about the capacity.
+priv fn ProbeControl.try_alr(mut c: ProbeControl, now: u64, desired: f64) -> bool {
+    if c.is_starting(now) || !c.in_alr() || c.since_last(now) < PROBE_ALR_INTERVAL { return false }
+    c.add(desired * 2.0, .PeriodicAlr, desired, now)
+    true
+}
+
+/// Too little is sent for the estimate to grow and too much to count as application-limited: a
+/// state the estimate would never leave by itself.
+priv fn ProbeControl.try_stagnant(mut c: ProbeControl, now: u64, desired: f64, estimate: f64) -> bool {
+    if c.is_starting(now) || c.in_alr() { return false }
+    let .Some(changed) = c.changed_at else { return false }
+    if less(now, changed) < PROBE_STAGNANT_INTERVAL || desired <= estimate { return false }
+    if c.stagnant_at is .Some(at) && less(now, at) < PROBE_STAGNANT_INTERVAL { return false }
+    c.add(estimate * 2.0, .Stagnant, desired, now)
+    c.stagnant_at = .Some(now)
+    true
+}
+
+priv fn ProbeControl.add(mut c: ProbeControl, rate: f64, kind: ProbeKind, desired: f64, now: u64) {
+    let rate = rate.min(desired * PROBE_MAX_FACTOR)
+    if rate < 5_000.0 { return }
+    c.pending.push(ProbePlan { cluster: c.next_id, rate: rate, kind: kind })
+    c.next_id = c.next_id.wrapping_add(1)
+    c.last = .Some(LastProbe { at: now, kind: kind, further: rate * PROBE_FURTHER, estimate: c.estimate ?? 0.0 })
+}
+
+priv fn ProbeControl.in_alr(c: ProbeControl) -> bool { c.alr_start.is_some() && c.alr_stop.is_none() }
+
+priv fn ProbeControl.since_last(c: ProbeControl, now: u64) -> u64 { if c.last is .Some(last) { less(now, last.at) } else { NEVER } }
+
+/// Results of the first probes are still to come.
+priv fn ProbeControl.is_starting(c: ProbeControl, now: u64) -> bool {
+    if c.last is .Some(last) && (last.kind == .Initial || last.kind == .Exponential) { return less(now, last.at) <= PROBE_RESULT_WAIT }
+    false
+}

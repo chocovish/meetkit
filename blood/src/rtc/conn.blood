@@ -1,0 +1,471 @@
+/// One WebRTC connection: ICE, DTLS, SRTP, RTP streams, feedback, pacing and bandwidth estimation.
+/// A state machine without I/O: packets and time go in, packets (`Io.out`) and events come out.
+/// This file has the life of a connection and its negotiation; `receive.blood` and `send.blood`
+/// have the media.
+namespace mk.rtc
+
+/// No m-line, no stream, no queue.
+priv const NONE: u32 = 0xffff_ffff
+/// Our side of the handshake fits its packets into this.
+priv const DTLS_PACKET: u64 = 2_000
+priv const STATS_INTERVAL: u64 = 1_000_000
+
+pub struct Conn {
+    alive: bool = true
+    /// Everything was given back.
+    freed: bool = false
+    /// The latest time seen. It doesn't go backwards.
+    now: u64
+    unix_offset: u64
+    ice: Ice
+    /// Our restart is part of the offer that waits for its answer.
+    restart_offered: bool = false
+
+    ctx: mk.native.DtlsCtx
+    dtls: Option<mk.native.Dtls> = .None
+    dtls_client: bool = false
+    /// There may be packets to fetch.
+    dtls_stirred: bool = false
+    dtls_due: u64 = NEVER
+    own_fingerprint: Vec<u8>
+    /// Empty until the other side told us.
+    peer_fingerprint: Vec<u8> = []
+    /// For what we send and what we receive. Empty before the handshake is done.
+    keys: Vec<Srtp> = []
+
+    agreed: Agreement
+    /// Every SSRC that sent us something or will.
+    sources: Vec<Source> = []
+    streams: Vec<RxStream> = []
+    twcc_in: TwccReceiver
+    /// Kept for their memory.
+    missing: Vec<u64> = []
+    blocks: Vec<ReceptionReport> = []
+    answers: Vec<DlrrItem> = []
+    /// Other sides' clocks, to be answered with the next sender report.
+    clocks: std.VecDeque<PeerClock>
+    last_nack: u64
+    nack_due: u64 = NEVER
+    last_twcc: u64 = 0
+
+    senders: Vec<TxLine> = []
+    /// Place in `senders` by m-line and by queue, `NONE` if there is none.
+    sender_of_line: Vec<u32> = []
+    sender_of_queue: Vec<u32> = []
+    /// Lines that are gone, until a `Pool` is at hand for their packets.
+    retired: Vec<TxLine> = []
+    egress: Egress
+    /// The line that lends its extensions and payload type to packets that only probe.
+    probe_line: Option<u32> = .None
+    probe_seq: u64 = 0
+    /// Who we say we are in reports when we send nothing.
+    default_ssrc: u32
+    reports_due: u64 = NEVER
+    stats_due: u64
+    /// When `poll` is needed. 0 is at once.
+    wake: u64 = 0
+}
+
+pub fn Conn.new(dtls: mk.native.DtlsCtx, move options: ConnOptions, now: u64) -> Conn needs { mk.native.Crypto } {
+    Conn {
+        now, unix_offset: options.unix_offset_us, ice: Ice.new(options.lite, options.candidates), ctx: dtls,
+        own_fingerprint: options.fingerprint.to_vec(), agreed: Agreement.new(options.subscriber, options.codecs),
+        twcc_in: TwccReceiver.new(), clocks: std.VecDeque.new(), last_nack: now,
+        egress: Egress.new(options.initial_bitrate),
+        default_ssrc: random_u32() | 1, stats_due: now + STATS_INTERVAL,
+    }
+}
+
+/// Says goodbye to the other side and frees what the connection holds. Safe to call twice.
+/// A `Conn` must be closed before it is dropped.
+pub fn Conn.close(mut c: Conn, mut io: Io) needs { mk.native.Crypto } {
+    if c.freed { return }
+    if c.alive && c.ice.path is .Some(path) {
+        if c.is_secured() {
+            let start = io.out.bytes.len()
+            for i in 0..c.senders.len() {
+                let (line, ssrc, rtx) = (c.senders[i].line, c.senders[i].ssrc, c.senders[i].rtx)
+                if line == NONE { continue }
+                start = c.make_room(mut io, start, 16)
+                write_bye(mut io.out.bytes, ssrc)
+                if rtx != 0 { write_bye(mut io.out.bytes, rtx) }
+            }
+            let _ = c.seal_rtcp(mut io, start)
+        }
+        if c.dtls is .Some(d) {
+            mk.native.Crypto.dtls_shutdown(d)
+            c.fetch_dtls(mut io, d, path)
+        }
+    }
+    c.alive = false
+    c.freed = true
+    if c.dtls is .Some(d) { mk.native.Crypto.dtls_free(d) }
+    c.dtls = .None
+    for k in mut c.keys { k.close() }
+    c.keys = []
+    for t in mut c.senders { t.clear(mut io.pool) }
+    c.senders = []
+    c.sender_of_line = []
+    c.sender_of_queue = []
+    c.empty_retired(mut io.pool)
+}
+
+/// False after a failure, a close by the other side, or `close`.
+pub fn Conn.is_alive(c: Conn) -> bool { c.alive }
+pub fn Conn.is_connected(c: Conn) -> bool { c.alive && c.ice.is_connected() && c.is_secured() }
+
+/// SRTP keys exist, and the other side is who its description says.
+pub fn Conn.is_secured(c: Conn) -> bool { !c.keys.is_empty() }
+
+/// Media can leave: there is a path, and something to encrypt it with.
+pub fn Conn.can_send(c: Conn) -> bool { c.is_secured() && c.ice.path is .Some(_) }
+
+priv fn Conn.empty_retired(mut c: Conn, mut pool: Pool) {
+    for t in mut c.retired { t.clear(mut pool) }
+    c.retired.clear()
+}
+
+/// Our ICE username. Changes with an ICE restart. While an offered restart waits for its answer
+/// this is already the new one, and packets for both are accepted.
+pub fn Conn.local_ufrag(c: Conn) -> str { c.ice.offered().ufrag.clone() }
+
+/// Hands over a packet. Ignores what isn't for this connection. Emits at most one `Rtp` event.
+pub fn Conn.receive(mut c: Conn, mut io: Io, mut events: Vec<Event>, move data: std.bytes.Bytes, source: std.sys.SocketAddr, destination: std.sys.SocketAddr, tcp: bool, now: u64) needs { mk.native.Crypto } {
+    if !c.alive { return }
+    c.now = std.num.max(c.now, now)
+    let kind = packet_kind(data.view_of())
+    if kind == .Stun {
+        if c.ice.receive(data.view_of(), source, destination, tcp, c.now, mut io.out) { c.wake = 0 }
+        return
+    }
+    // Everything else only from where the client has proven to be.
+    if !c.ice.is_validated(source) { return }
+    match kind {
+        .Dtls => {
+            // Before there is a description we don't know our role. The client will repeat it.
+            let .Some(d) = c.dtls else { return }
+            let status = mk.native.Crypto.dtls_input(d, data.view_of())
+            c.dtls_stirred = true
+            c.wake = 0
+            c.on_dtls(mut events, d, status)
+        }
+        .Rtp => c.receive_rtp(mut io.pool, mut events, move data)
+        .Rtcp => c.receive_rtcp(mut events, move data)
+        _ => { }
+    }
+}
+
+/// Does what is due: timers, feedback, retransmissions, and sends what the pacer allows. Also call
+/// it after `write`, `request_keyframe`, `set_bitrate`, `add_candidate` and every negotiation.
+pub fn Conn.poll(mut c: Conn, mut io: Io, mut events: Vec<Event>, now: u64) needs { mk.native.Crypto } {
+    if !c.alive { return }
+    c.now = std.num.max(c.now, now)
+    let time = c.now
+    if !c.retired.is_empty() { c.empty_retired(mut io.pool) }
+
+    if c.ice.next_timeout() <= time { c.ice.poll(time, mut io.out) }
+    while c.ice.take_change() is .Some(up) { events.push(.Path { up }) }
+
+    if c.ice.path is .Some(path) && c.dtls is .Some(d) {
+        if c.dtls_due <= time {
+            mk.native.Crypto.dtls_on_timeout(d)
+            c.dtls_stirred = true
+        }
+        if c.dtls_stirred {
+            c.dtls_stirred = false
+            c.fetch_dtls(mut io, d, path)
+            let wait = mk.native.Crypto.dtls_timeout(d)
+            c.dtls_due = if wait < 0 { NEVER } else { time + wait.to_u64() * 1_000 }
+        }
+    }
+
+    c.report(mut io, time)
+    if c.can_send() { c.send_media(mut io, mut events, time) }
+
+    if c.stats_due <= time {
+        c.stats_due = time + STATS_INTERVAL
+        if c.is_secured() { events.push(.Stats { ingress_loss: c.twcc_in.loss(), egress_loss: c.egress.loss(time), rtt: c.egress.rtt() }) }
+    }
+
+    let wake = std.num.min(std.num.min(c.ice.next_timeout(), c.stats_due), std.num.min(c.reports_due, std.num.min(c.nack_due, c.twcc_due())))
+    if c.ice.path is .Some(_) { wake = std.num.min(wake, c.dtls_due) }
+    if c.can_send() && !c.senders.is_empty() { wake = std.num.min(wake, c.egress.next_timeout()) }
+    c.wake = wake
+}
+
+/// Queues the handshake packets that are ready.
+priv fn Conn.fetch_dtls(mut c: Conn, mut io: Io, d: mk.native.Dtls, path: IcePath) needs { mk.native.Crypto } {
+    loop {
+        let start = io.out.bytes.len()
+        io.out.bytes.resize(start + DTLS_PACKET, 0)
+        let len = mk.native.Crypto.dtls_output(d, mut io.out.bytes.slice_mut(start, start + DTLS_PACKET)).to_u64()
+        io.out.bytes.truncate(start + len)
+        if len == 0 { return }
+        io.out.finish(start, path.to, path.tcp)
+    }
+}
+
+/// What a handshake packet led to.
+priv fn Conn.on_dtls(mut c: Conn, mut events: Vec<Event>, d: mk.native.Dtls, status: i32) needs { mk.native.Crypto } {
+    if status == 0 { return }
+    if status != 1 {
+        c.alive = false
+        return
+    }
+    if c.is_secured() { return }
+    let seen: [u8; 32] = [0; 32]
+    let material: [u8; 88] = [0; 88]
+    let profile = mk.native.Crypto.dtls_finish(d, mut seen, mut material)
+    if std.crypto.ct_eq(seen, c.peer_fingerprint) {
+        if Srtp.new(profile, material, c.dtls_client) is .Some(k) { c.keys.push(move k) }
+        if Srtp.new(profile, material, !c.dtls_client) is .Some(k) { c.keys.push(move k) }
+    }
+    std.mem.volatile_zero(mut material)
+    if c.keys.len() != 2 {
+        c.alive = false
+        return
+    }
+    events.push(.Connected)
+}
+
+/// When `poll` must next be called. `u64.MAX`-like far future when nothing is planned.
+pub fn Conn.next_timeout(c: Conn) -> u64 { if c.alive { c.wake } else { NEVER } }
+
+/// Checks what both kinds of description must have, and returns the part about the transport.
+priv fn Conn.check_remote(c: Conn, s: Sdp) -> SdpTransport fails { SdpError } {
+    if c.ice.lite && s.ice_lite { fail refused("Both peers being ICE-Lite not supported") }
+    let t = s.transport()
+    if t.ufrag.is_empty() || t.pwd.is_empty() { fail refused("missing a=ice-ufrag/pwd") }
+    if c.peer_fingerprint.is_empty() {
+        if t.fingerprint is .Some(f) {
+            if f.hash != "sha-256" || f.bytes.len() != 32 { fail refused("unsupported fingerprint hash function: ${f.hash}") }
+        } else {
+            fail refused("missing a=fingerprint")
+        }
+    }
+    t
+}
+
+/// The other side starts over with ICE.
+priv fn Conn.is_restart(c: Conn, t: SdpTransport) -> bool { c.ice.remote is .Some(r) && (r.ufrag != t.ufrag || r.pwd != t.pwd) }
+
+/// Takes over the transport of a description that has been accepted.
+priv fn Conn.adopt(mut c: Conn, s: Sdp, t: SdpTransport) needs { mk.native.Crypto } {
+    c.ice.set_remote(t.ufrag, t.pwd)
+    for line in s.all_candidates() { c.add_candidate(line) }
+    if c.peer_fingerprint.is_empty() && t.fingerprint is .Some(f) { c.peer_fingerprint = f.bytes.clone() }
+    if c.dtls is .None {
+        c.dtls_client = t.setup == .Some(.Passive)
+        c.dtls = mk.native.Crypto.dtls_new(c.ctx, if c.dtls_client { 1 } else { 0 })
+        if c.dtls is .Some(d) {
+            if c.dtls_client { let _ = mk.native.Crypto.dtls_input(d, []) }
+            c.dtls_stirred = true
+        } else {
+            c.alive = false
+        }
+    }
+    c.wake = 0
+}
+
+priv fn Conn.write_description(c: Conn, setup: SdpSetup, creds: IceCreds) -> str {
+    let candidates = ""
+    c.ice.write_candidates(mut candidates)
+    let s = c.agreed.describe(setup)
+    s.ice_lite = c.ice.lite
+    s.ufrag = creds.ufrag.clone()
+    s.pwd = creds.pwd.clone()
+    s.fingerprint = .Some(SdpFingerprint { hash: "sha-256", bytes: c.own_fingerprint.clone() })
+    write_sdp(s, candidates)
+}
+
+/// Applies an offer and returns the answer. On failure the connection is unchanged.
+pub fn Conn.accept_offer(mut c: Conn, sdp: str, now: u64) -> str needs { mk.native.Crypto } fails { SdpError } {
+    let s = parse_sdp(sdp)?
+    if s.lines.is_empty() { fail refused("No m-lines in offer") }
+    let t = c.check_remote(s)?
+    let next = c.agreed.clone()
+    next.accept(s, true)?
+    c.agreed = move next
+
+    if c.is_restart(t) { c.ice.restart(IceCreds.random()) }
+    if c.dtls is .None { c.ice.set_controlling(s.ice_lite) }
+    c.adopt(s, t)
+    c.update_streams()
+    c.write_description(if c.dtls_client { .Active } else { .Passive }, c.ice.local)
+}
+
+/// Adds a send-only m-line to the next offer and returns its index.
+pub fn Conn.add_line(mut c: Conn, kind: mk.proto.TrackKind, stream_id: str, track_id: str) -> u32 needs { mk.native.Crypto } {
+    c.agreed.add_line(kind == .Video, stream_id, track_id)
+}
+
+/// Asks for new ICE credentials in the next offer.
+pub fn Conn.restart_ice(mut c: Conn) needs { mk.native.Crypto } {
+    if !c.restart_offered { c.ice.next = .Some(IceCreds.random()) }
+}
+
+/// The offer for the changes above, or `None` without changes. One offer at a time: the caller
+/// waits for its answer.
+pub fn Conn.offer(mut c: Conn, now: u64) -> Option<str> needs { mk.native.Crypto } {
+    let restarts = c.ice.next is .Some(_)
+    if !c.agreed.has_news() && (!restarts || c.restart_offered) { return .None }
+    c.agreed.propose()
+    c.restart_offered = restarts
+    if c.dtls is .None { c.ice.set_controlling(!c.ice.lite) }
+    .Some(c.write_description(.ActPass, c.ice.offered()))
+}
+
+/// Applies the answer to the last offer.
+pub fn Conn.accept_answer(mut c: Conn, sdp: str, now: u64) needs { mk.native.Crypto } fails { SdpError } {
+    let s = parse_sdp(sdp)?
+    let t = c.check_remote(s)?
+    let restarts = c.is_restart(t)
+    if restarts && !c.restart_offered { fail refused("Ice restart in answer without one in the preceeding offer") }
+    let next = c.agreed.clone()
+    next.accept(s, false)?
+    c.agreed = move next
+
+    if c.restart_offered {
+        // Without new credentials of its own the client stays with ours, too.
+        if restarts || c.ice.remote is .None { c.ice.commit_restart() } else { c.ice.next = .None }
+        c.restart_offered = false
+    }
+    c.adopt(s, t)
+    c.update_streams()
+}
+
+/// Makes the streams match the m-lines after a negotiation.
+priv fn Conn.update_streams(mut c: Conn) {
+    for i in 0..c.agreed.replaced.len() {
+        let line = c.agreed.replaced[i]
+        c.forget_line(line)
+        c.retire_sender(line)
+    }
+    c.probe_line = .None
+    for i in 0..c.agreed.lines.len() {
+        while c.sender_of_line.len() <= i { c.sender_of_line.push(NONE) }
+        for k in 0..c.agreed.lines[i].announced.len() {
+            let x = c.agreed.lines[i].announced[k]
+            c.expect_source(i.to_u32(), x)
+        }
+        c.update_sender(i)
+    }
+    c.wake = 0
+}
+
+/// The m-line's place was given to another one.
+priv fn Conn.retire_sender(mut c: Conn, line: u32) {
+    let i = line.to_u64()
+    if i >= c.sender_of_line.len() || c.sender_of_line[i] == NONE { return }
+    let s = c.sender_of_line[i].to_u64()
+    let queue = c.senders[s].queue
+    c.sender_of_line[i] = NONE
+    c.egress.set_padding_source(queue, false)
+    for k in 0..c.senders[s].waiting.len() {
+        if c.senders[s].waiting.get(k) is .Some(x) { c.egress.dequeued(queue, x.w.payload.len.to_u64(), x.at, NEVER) }
+    }
+    for k in 0..c.senders[s].resends.len() {
+        if c.senders[s].resends.get(k) is .Some(x) { c.egress.dequeued(queue, x.size, x.at, NEVER) }
+    }
+    c.sender_of_queue[queue.to_u64()] = NONE
+    // The place stays, so that the others keep theirs.
+    c.retired.push(std.mem.replace(mut c.senders[s], TxLine.none()))
+}
+
+/// Sets up sending on a line, or changes it.
+priv fn Conn.update_sender(mut c: Conn, i: u64) {
+    let l: view MediaLine = c.agreed.lines[i]
+    if !l.is_media() || l.pending || l.ssrc == 0 { return }
+    let audio = l.kind == .Audio
+    let probe_pt: Option<u8> = .None
+    let padding_pt: Option<u8> = .None
+    for a in c.agreed.codecs {
+        if (a.p.codec == .Opus) != audio || !l.pts.contains(a.p.pt) { continue }
+        if probe_pt is .None && a.p.transport_cc && l.ids.transport_cc != 0 { probe_pt = .Some(a.p.pt) }
+        if padding_pt is .None && a.p.rtx is .Some(_) { padding_pt = .Some(a.p.pt) }
+    }
+    let sends = l.is_sending() && !l.is_disabled()
+    if c.probe_line is .None && sends && probe_pt is .Some(_) { c.probe_line = .Some(i.to_u32()) }
+    if c.sender_of_line[i] == NONE {
+        if !sends { return }
+        let queue = c.egress.add_queue(audio)
+        while c.sender_of_queue.len() <= queue.to_u64() { c.sender_of_queue.push(NONE) }
+        c.sender_of_queue[queue.to_u64()] = c.senders.len().to_u32()
+        c.sender_of_line[i] = c.senders.len().to_u32()
+        c.senders.push(TxLine.new(i.to_u32(), queue, l, padding_pt, probe_pt ?? 0))
+        c.reports_due = 0
+    }
+    let s = c.sender_of_line[i].to_u64()
+    c.egress.set_padding_source(c.senders[s].queue, sends && l.rtx != 0 && padding_pt is .Some(_) && probe_pt is .Some(_))
+}
+
+/// A candidate from the client in SDP form. Unusable ones (`.local` names) are ignored.
+pub fn Conn.add_candidate(mut c: Conn, candidate: str) {
+    if parse_ice_candidate(candidate) is .Some(x) {
+        c.ice.add_candidate(x)
+        c.wake = 0
+    }
+}
+
+/// The m-line's `mid`, and back.
+pub fn Conn.mid(c: Conn, line: u32) -> str { if line.to_u64() < c.agreed.lines.len() { c.agreed.lines[line.to_u64()].mid.clone() } else { "" } }
+pub fn Conn.line_of(c: Conn, mid: str) -> Option<u32> { c.agreed.line_of(mid) }
+
+/// Payload type agreed for a codec, and for Opus with RED.
+pub fn Conn.pt_opus(c: Conn) -> Option<u8> { c.pt_of(.Opus) }
+pub fn Conn.pt_video(c: Conn, codec: mk.proto.VideoCodec) -> Option<u8> { c.pt_of(if codec == .H264 { .H264 } else { .Vp8 }) }
+pub fn Conn.pt_red(c: Conn) -> Option<u8> {
+    for a in c.agreed.codecs { if a.p.red is .Some(pt) { return .Some(pt) } }
+    .None
+}
+
+priv fn Conn.pt_of(c: Conn, codec: SdpCodec) -> Option<u8> {
+    for a in c.agreed.codecs { if a.p.codec == codec { return .Some(a.p.pt) } }
+    .None
+}
+
+/// The video codec behind a payload type. H264 is agreed with more than one.
+pub fn Conn.video_codec_of(c: Conn, pt: u8) -> Option<mk.proto.VideoCodec> {
+    for a in c.agreed.codecs {
+        if a.p.pt != pt { continue }
+        if a.p.codec == .H264 { return .Some(.H264) }
+        if a.p.codec == .Vp8 { return .Some(.Vp8) }
+    }
+    .None
+}
+
+/// The received stream with this SSRC.
+pub fn Conn.stream(c: Conn, ssrc: u32) -> Option<StreamName> {
+    let .Some(i) = c.stream_of(ssrc) else { return .None }
+    .Some(StreamName { line: c.streams[i].line, rid: c.streams[i].rid.clone() })
+}
+
+/// Asks the sender of this SSRC for a keyframe (PLI).
+pub fn Conn.request_keyframe(mut c: Conn, ssrc: u32) {
+    let .Some(i) = c.stream_of(ssrc) else { return }
+    c.streams[i].wants_keyframe = true
+    c.reports_due = 0
+    c.wake = 0
+}
+
+/// Queues a packet on a send-only line. The packet's reference passes to the connection.
+pub fn Conn.write(mut c: Conn, mut io: Io, line: u32, w: Write, now: u64) {
+    let sender = if c.alive && line.to_u64() < c.sender_of_line.len() { c.sender_of_line[line.to_u64()] } else { NONE }
+    // The client may have closed the line, or not answered yet.
+    if sender == NONE || !c.agreed.lines[line.to_u64()].is_sending() {
+        io.pool.release(w.payload)
+        return
+    }
+    c.now = std.num.max(c.now, now)
+    let s = sender.to_u64()
+    c.senders[s].last_time = .Some((w.timestamp, w.captured))
+    c.senders[s].waiting.push_back(Waiting { at: c.now, w })
+    c.egress.enqueued(c.senders[s].queue, w.payload.len.to_u64(), c.now)
+    c.wake = 0
+}
+
+/// What the layers now being sent need, and what would be wanted if the network allowed it.
+pub fn Conn.set_bitrate(mut c: Conn, current: u64, desired: u64) {
+    c.egress.set_bitrate(current, desired, c.probe_line is .Some(_))
+    c.wake = 0
+}

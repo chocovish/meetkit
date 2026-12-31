@@ -1,0 +1,280 @@
+/// One WebRTC connection, and what everything on one worker thread shares.
+namespace mk.core
+
+/// First guess at a viewer's bandwidth. Probing corrects it within a second or two.
+pub const INITIAL_BITRATE: u64 = 1_500_000
+
+/// When a connection wants attention.
+@derive(Copy, Eq, Ord)
+pub struct Timer { pub at: u64, pub peer: u64 }
+
+pub struct NewRoute { pub ufrag: str, pub peer: u64 }
+
+/// Something worth a line in the log.
+pub struct LogLine { pub warning: bool, pub message: str, pub fields: Vec<(str, str)> }
+
+/// Everything rooms on one worker share. What they want other threads to know is collected here,
+/// and handed over at the end of each batch of work.
+pub struct Ctx {
+    pub index: u32
+    pub config: CoreConfig
+    /// The time, read once per message.
+    pub now: u64
+    pub io: mk.rtc.Io
+    /// Where clients can reach us.
+    pub candidates: Vec<mk.rtc.LocalCandidate>
+    /// Which room a connection belongs to.
+    pub peer_rooms: Map<u64, u64>
+    pub timers: std.BinaryHeap<std.Reverse<Timer>>
+    pub next_peer: u64
+    /// For maps with keys chosen by clients.
+    pub hash_key: std.crypto.SipKey
+    pub rng: std.rand.Rng
+
+    pub out: Vec<FrontMsg>
+    pub hooks: Vec<Hook>
+    pub routes: Vec<NewRoute>
+    pub closed_ufrags: Vec<str>
+    pub closed_peers: Vec<u64>
+    pub hints: Vec<(std.sys.SocketAddr, u64)>
+    pub bytes_out: u64
+    pub dropped: u64
+    /// Change since the last batch.
+    pub participants: i64
+    pub tracks: i64
+    pub log: Vec<LogLine>
+}
+
+pub fn Ctx.new(config: CoreConfig, index: u32, now: u64) -> Ctx needs { mk.native.Crypto } {
+    let seed: [u8; 24] = [0; 24]
+    mk.native.Crypto.random(mut seed)
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = seed[i] }
+    Ctx {
+        index, config: config.clone(), now, io: mk.rtc.Io.new(), candidates: [], peer_rooms: Map.new(),
+        timers: std.BinaryHeap.new(), next_peer: 1, hash_key: std.crypto.SipKey.from_bytes(key),
+        rng: std.rand.seeded(std.bytes.load_u64_be(seed, 16)),
+        out: [], hooks: [], routes: [], closed_ufrags: [], closed_peers: [], hints: [],
+        bytes_out: 0, dropped: 0, participants: 0, tracks: 0, log: [],
+    }
+}
+
+/// Notes something for the log.
+pub fn Ctx.info(mut cx: Ctx, message: str, move fields: Vec<(str, str)>) {
+    cx.log.push(LogLine { warning: false, message: message.clone(), fields: move fields })
+}
+
+/// A name for a log line. As text it is quoted, so that it can't pass for another line.
+pub fn Ctx.quoted(cx: Ctx, name: str) -> str { if cx.config.log.json { name.clone() } else { std.json.encode(name) } }
+
+/// Writes to one WebSocket.
+pub fn Ctx.tell(mut cx: Ctx, conn: u64, m: mk.proto.ServerMessage) {
+    cx.out.push(.Text { conns: [conn], text: std.json.encode(m) })
+}
+
+pub fn Ctx.goodbye(mut cx: Ctx, conn: u64, reason: mk.proto.DisconnectReason, move message: Option<str>) {
+    cx.tell(conn, .Disconnected { reason, message: move message })
+    cx.out.push(.Close(conn))
+}
+
+@derive(Copy, Eq)
+pub enum Direction {
+    /// The participant sends to us.
+    Publisher
+    /// We send to the participant.
+    Subscriber
+}
+
+/// A stream being received, and what it is part of.
+@derive(Copy)
+pub struct Source { pub ssrc: u32, pub track: u32, pub layer: u8 }
+
+/// Payload types agreed for each codec.
+@derive(Copy)
+priv struct PayloadTypes { opus: Option<u8>, h264: Option<u8>, vp8: Option<u8>, red: Option<u8> }
+
+pub struct Peer {
+    pub id: u64
+    pub conn: mk.rtc.Conn
+    pub direction: Direction
+    pub owner: u32
+    ufrags: Vec<str>
+    /// Earliest entry in the worker's timer heap.
+    scheduled: Option<u64>
+    pub lost_since: Option<u64>
+    pub dead: bool
+    /// Has work for the next flush.
+    pub dirty: bool
+    pub loss: f32
+    /// How many earlier packets to repeat with each sound packet.
+    pub copies: u8
+    pub rtt: Option<u64>
+    /// The lowest seen, so without any queues on the way.
+    pub best_rtt: Option<u64>
+    pts: PayloadTypes
+    /// Few enough to look through for each packet.
+    pub sources: Vec<Source>
+    /// The front's connection for each address that reached us over TCP.
+    tcp: Vec<(std.sys.SocketAddr, u64)>
+}
+
+pub fn Peer.new(mut cx: Ctx, room: u64, owner: u32, direction: Direction, codecs: Vec<mk.proto.VideoCodec>) -> Peer needs { mk.native.Crypto } {
+    let options = mk.rtc.ConnOptions {
+        subscriber: direction == .Subscriber,
+        codecs: codecs.clone(),
+        // As the side with a fixed address we only need to answer checks. That is less work per
+        // connection. Hosts without incoming UDP must send checks to open a path.
+        lite: !cx.config.sends_checks,
+        fingerprint: cx.config.fingerprint,
+        candidates: cx.candidates.clone(),
+        initial_bitrate: INITIAL_BITRATE,
+        unix_offset_us: cx.config.unix_offset_us,
+    }
+    // Unique across workers.
+    let id = cx.index.to_u64() << 48 | cx.next_peer
+    cx.next_peer += 1
+    cx.peer_rooms.insert(id, room)
+    let p = Peer {
+        id, conn: mk.rtc.Conn.new(cx.config.dtls, move options, cx.now), direction, owner, ufrags: [],
+        scheduled: .None, lost_since: .None, dead: false, dirty: false, loss: 0.0, copies: 0,
+        rtt: .None, best_rtt: .None, pts: PayloadTypes { opus: .None, h264: .None, vp8: .None, red: .None },
+        sources: [], tcp: [],
+    }
+    p.refresh_ufrag(mut cx)
+    p
+}
+
+/// Accept packets for the current ICE credentials. Older ones keep working during a restart.
+pub fn Peer.refresh_ufrag(mut p: Peer, mut cx: Ctx) {
+    let ufrag = p.conn.local_ufrag()
+    if !p.ufrags.contains(ufrag) {
+        cx.routes.push(NewRoute { ufrag: ufrag.clone(), peer: p.id })
+        p.ufrags.push(move ufrag)
+    }
+    if p.ufrags.len() > 3 {
+        if (try p.ufrags.remove(0)).ok() is .Some(old) { cx.closed_ufrags.push(old.clone()) }
+    }
+}
+
+/// A peer must be closed before it is dropped.
+pub fn Peer.close(mut p: Peer, mut cx: Ctx) needs { std.sys.Net, mk.native.Crypto } {
+    p.conn.close(mut cx.io)
+    p.send(mut cx)
+    cx.closed_ufrags.append_move(std.mem.take(mut p.ufrags))
+    cx.closed_peers.push(p.id)
+    let _ = cx.peer_rooms.remove(p.id)
+    p.dead = true
+}
+
+pub fn Peer.receive(mut p: Peer, mut cx: Ctx, move packet: Packet, mut events: Vec<mk.rtc.Event>) needs { std.sys.Net, mk.native.Crypto } {
+    if p.dead { return }
+    let Packet { tcp, source, destination, at, data, .. } = move packet
+    if tcp != 0 { p.remember_tcp(source, tcp) }
+    p.conn.receive(mut cx.io, mut events, move data, source, destination, tcp != 0, at)
+    if p.conn.next_timeout() <= cx.now {
+        p.conn.poll(mut cx.io, mut events, cx.now)
+    }
+    p.settle(mut cx)
+}
+
+/// Does what is due, and sends what was queued.
+pub fn Peer.poll(mut p: Peer, mut cx: Ctx, mut events: Vec<mk.rtc.Event>) needs { std.sys.Net, mk.native.Crypto } {
+    if p.dead { return }
+    p.conn.poll(mut cx.io, mut events, cx.now)
+    p.settle(mut cx)
+}
+
+priv fn Peer.settle(mut p: Peer, mut cx: Ctx) needs { std.sys.Net } {
+    p.send(mut cx)
+    if !p.conn.is_alive() {
+        p.dead = true
+        return
+    }
+    let next = p.conn.next_timeout()
+    if !(p.scheduled is .Some(s)) || next < s { p.schedule(mut cx, next) }
+}
+
+priv fn Peer.schedule(mut p: Peer, mut cx: Ctx, at: u64) {
+    p.scheduled = .Some(at)
+    cx.timers.push(std.Reverse.new(Timer { at, peer: p.id }))
+}
+
+/// Called when a timer entry fires. True if the connection really is due.
+pub fn Peer.timer_due(mut p: Peer, mut cx: Ctx, entry: u64) -> bool {
+    if p.scheduled != .Some(entry) { return false }
+    p.scheduled = .None
+    let next = p.conn.next_timeout()
+    if next <= cx.now { return true }
+    p.schedule(mut cx, next)
+    false
+}
+
+priv fn Peer.remember_tcp(mut p: Peer, source: std.sys.SocketAddr, tcp: u64) {
+    for i in 0..p.tcp.len() {
+        if p.tcp[i].0 == source {
+            p.tcp[i].1 = tcp
+            return
+        }
+    }
+    // Old ones have been given up by the client.
+    if p.tcp.len() == 8 { let _ = p.tcp.try_remove(0) }
+    p.tcp.push((source, tcp))
+}
+
+/// Puts what the connection produced on the network.
+priv fn Peer.send(p: Peer, mut cx: Ctx) needs { std.sys.Net } {
+    if cx.io.out.sends.is_empty() { return }
+    let socket = std.os.from_raw(cx.config.udp_fd)
+    for i in 0..cx.io.out.sends.len() {
+        let s = cx.io.out.sends[i]
+        let bytes = cx.io.out.bytes.view_range(s.start.to_u64(), s.start.to_u64() + s.len.to_u64())
+        cx.bytes_out += s.len.to_u64()
+        if s.tcp {
+            let id = p.tcp_to(s.to)
+            if id == 0 { cx.dropped += 1; continue }
+            let data = std.bytes.Bytes.with_capacity(bytes.len())
+            data.push_bytes(bytes)
+            cx.out.push(.Tcp { tcp: id, data: move data })
+        } else if cx.config.udp_fd >= 0 {
+            if cx.config.sends_checks && bytes.len() > 0 && bytes[0] < 4 { cx.hints.push((s.to, p.id)) }
+            // A full socket buffer means the machine is saturated. Losing the packet is what UDP
+            // would do anyway; blocking would stall every room on this worker.
+            if (try std.sys.Net.send_to(socket, s.to, bytes)).is_err() { cx.dropped += 1 }
+        }
+    }
+    let _ = std.os.into_raw(move socket)
+    cx.io.out.clear()
+}
+
+priv fn Peer.tcp_to(p: Peer, to: std.sys.SocketAddr) -> u64 {
+    for (addr, id) in p.tcp { if addr == to { return id } }
+    0
+}
+
+/// Payload type the other side agreed to for `codec`.
+@inline pub fn Peer.pt(p: Peer, codec: Codec) -> Option<u8> {
+    match codec {
+        .Opus => p.pts.opus,
+        .H264 => p.pts.h264,
+        .Vp8 => p.pts.vp8,
+    }
+}
+
+/// Payload type for sound with copies of earlier packets, if the other side takes it.
+@inline pub fn Peer.red(p: Peer) -> Option<u8> { p.pts.red }
+
+pub fn Peer.codec(p: Peer, pt: u8) -> Option<Codec> {
+    if p.pts.opus == .Some(pt) { return .Some(.Opus) }
+    match p.conn.video_codec_of(pt) {
+        .Some(.H264) => .Some(.H264),
+        .Some(.Vp8) => .Some(.Vp8),
+        .None => .None,
+    }
+}
+
+/// Call after each negotiation.
+pub fn Peer.renegotiated(mut p: Peer) {
+    p.pts = PayloadTypes {
+        opus: p.conn.pt_opus(), h264: p.conn.pt_video(.H264), vp8: p.conn.pt_video(.Vp8), red: p.conn.pt_red(),
+    }
+}

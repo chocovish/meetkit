@@ -1,0 +1,343 @@
+/// What a connection receives: finds out which stream a packet belongs to, decrypts it, and notes
+/// what is missing. Reports from the other side go to those they are about.
+namespace mk.rtc
+
+/// SSRCs and streams remembered per connection. Only somebody misbehaving needs more.
+priv const MAX_SOURCES: u64 = 256
+/// Peers whose clocks we answer.
+priv const MAX_CLOCKS: u64 = 300
+/// Sequence numbers from before the start of a stream look like this or larger.
+priv const BAD_SEQ: u64 = 0x1_0000_0000_0000
+
+/// An SSRC and the packets we had from it. Remembered beyond the stream, against replays.
+@derive(Copy)
+pub struct Source { ssrc: u32, window: Option<ReplayWindow>, stream: u32, used_at: u64 }
+
+/// A clock of the other side: the middle of an NTP time, and when it came.
+@derive(Copy)
+pub struct PeerClock { pub ssrc: u32, pub middle: u32, pub at: u64 }
+
+/// A stream of packets, one per layer. It stays when the browser changes its SSRC.
+pub struct RxStream {
+    pub line: u32
+    pub rid: str
+    pub ssrc: u32
+    pub rtx: Option<u32>
+    /// The SSRC before this one, whose late packets don't bring it back.
+    previous: Option<u32> = .None
+    pub reg: RxRegister
+    pub clock_seen: Option<PeerClock> = .None
+    pub rtt: Option<u64> = .None
+    pub report_due: u64 = 0
+    /// Part of the report being written.
+    pub reporting: bool = false
+    pub wants_keyframe: bool = false
+}
+
+/// The stream that has this as its main SSRC.
+pub fn Conn.stream_of(c: Conn, ssrc: u32) -> Option<u64> {
+    for i in 0..c.streams.len() { if c.streams[i].ssrc == ssrc && c.streams[i].line != NONE { return .Some(i) } }
+    .None
+}
+
+priv fn Conn.source_of(c: Conn, ssrc: u32) -> Option<u64> {
+    for i in 0..c.sources.len() { if c.sources[i].ssrc == ssrc { return .Some(i) } }
+    .None
+}
+
+/// The place where an SSRC is remembered, new if need be. Forgets one without a stream when there
+/// are too many.
+priv fn Conn.remember(mut c: Conn, ssrc: u32) -> Option<u64> {
+    if c.source_of(ssrc) is .Some(i) { return .Some(i) }
+    let fresh = Source { ssrc, window: .None, stream: NONE, used_at: c.now }
+    if c.sources.len() < MAX_SOURCES {
+        c.sources.push(fresh)
+        return .Some(c.sources.len() - 1)
+    }
+    let oldest: Option<u64> = .None
+    for i in 0..c.sources.len() {
+        if c.sources[i].stream != NONE { continue }
+        if oldest is .Some(o) && c.sources[o].used_at <= c.sources[i].used_at { continue }
+        oldest = .Some(i)
+    }
+    if oldest is .Some(o) { c.sources[o] = fresh }
+    oldest
+}
+
+/// The last sequence number known of an SSRC.
+priv fn Conn.last_seq_of(c: Conn, ssrc: u32) -> Option<u64> {
+    if c.source_of(ssrc) is .Some(i) && c.sources[i].window is .Some(w) { .Some(w.last()) } else { .None }
+}
+
+/// Binds an SSRC to a stream.
+priv fn Conn.bind(mut c: Conn, ssrc: u32, stream: u32) {
+    if c.remember(ssrc) is .Some(i) { c.sources[i].stream = stream }
+}
+
+priv fn Conn.add_stream(mut c: Conn, line: u32, rid: str, ssrc: u32, rtx: Option<u32>) {
+    let after = c.last_seq_of(ssrc)
+    let x = RxStream { line, rid: rid.clone(), ssrc, rtx, reg: RxRegister.new(after) }
+    let place = c.streams.len()
+    for i in 0..c.streams.len() { if c.streams[i].line == NONE { place = i } }
+    if place == MAX_SOURCES { return }
+    if place == c.streams.len() { c.streams.push(move x) } else { c.streams[place] = move x }
+    c.bind(ssrc, place.to_u32())
+    if rtx is .Some(r) { c.bind(r, place.to_u32()) }
+    c.reports_due = 0
+}
+
+/// The description says that this SSRC will come.
+pub fn Conn.expect_source(mut c: Conn, line: u32, x: Announced) {
+    if x.ssrc == 0 { return }
+    if c.stream_of(x.ssrc) is .Some(i) {
+        if x.rtx is .Some(r) { c.set_repeat_source(i, r) }
+        return
+    }
+    c.add_stream(line, "", x.ssrc, x.rtx)
+}
+
+priv fn Conn.set_repeat_source(mut c: Conn, stream: u64, ssrc: u32) {
+    let old = c.streams[stream].rtx
+    if old == .Some(ssrc) { return }
+    if old is .Some(o) { c.bind(o, NONE) }
+    c.streams[stream].rtx = .Some(ssrc)
+    c.bind(ssrc, stream.to_u32())
+}
+
+/// The m-line's place was given to another one.
+pub fn Conn.forget_line(mut c: Conn, line: u32) {
+    for i in 0..c.streams.len() {
+        if c.streams[i].line != line { continue }
+        c.streams[i].line = NONE
+        for s in mut c.sources { if s.stream == i.to_u32() { s.stream = NONE } }
+    }
+}
+
+/// Where a packet of an unknown SSRC belongs, by what its header says.
+@derive(Copy)
+priv struct Place { line: u32, rid: ByteSpan, repeats: bool, stream: Option<u64> }
+
+priv fn Conn.place_of(c: Conn, h: RtpHeader, p: SdpPayload, data: [u8]) -> Option<Place> {
+    if h.mid.is_empty() { return .None }
+    let .Some(line) = c.line_with_mid(h.mid.of(data)) else { return .None }
+    let l: view MediaLine = c.agreed.lines[line.to_u64()]
+    let rid = if h.rid.is_empty() { h.repaired_rid } else { h.rid }
+    let repeats = if rid.is_empty() { p.pt != h.pt && p.red != .Some(h.pt) } else { h.rid.is_empty() }
+    // Either all packets say which layer they are, or there is only one.
+    if rid.is_empty() {
+        if !l.rids.is_empty() { return .None }
+    } else if !l.rids.is_empty() && !has_name(l.rids, rid.of(data)) {
+        return .None
+    }
+    let stream: Option<u64> = .None
+    for i in 0..c.streams.len() { if stream is .None && c.streams[i].line == line && same_bytes(c.streams[i].rid, rid.of(data)) { stream = .Some(i) } }
+    if repeats && stream is .None { return .None }
+    .Some(Place { line, rid, repeats, stream })
+}
+
+priv fn has_name(names: Vec<str>, name: [u8]) -> bool {
+    for n in names { if same_bytes(n, name) { return true } }
+    false
+}
+
+priv fn Conn.line_with_mid(c: Conn, mid: [u8]) -> Option<u32> {
+    for i in 0..c.agreed.lines.len() { if same_bytes(c.agreed.lines[i].mid, mid) && c.agreed.lines[i].is_media() { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// Gives an SSRC that has proven itself its place.
+priv fn Conn.settle(mut c: Conn, at: Place, ssrc: u32, data: [u8]) {
+    let .Some(i) = at.stream else {
+        if (try std.bytes.to_str(at.rid.of(data))).ok() is .Some(rid) { c.add_stream(at.line, rid, ssrc, .None) }
+        return
+    }
+    if at.repeats {
+        c.set_repeat_source(i, ssrc)
+        return
+    }
+    if c.streams[i].previous == .Some(ssrc) {
+        // Late packets of an SSRC that was given up. They count on their own.
+        c.add_stream(at.line, c.streams[i].rid.clone(), ssrc, .None)
+        return
+    }
+    let old = c.streams[i].ssrc
+    c.bind(old, NONE)
+    let after = c.last_seq_of(ssrc)
+    c.streams[i].previous = .Some(old)
+    c.streams[i].ssrc = ssrc
+    c.streams[i].reg = RxRegister.new(after)
+    c.streams[i].clock_seen = .None
+    c.streams[i].report_due = 0
+    c.streams[i].wants_keyframe = false
+    c.bind(ssrc, i.to_u32())
+    c.reports_due = 0
+}
+
+/// Takes in a media packet. A new one becomes an event.
+pub fn Conn.receive_rtp(mut c: Conn, mut pool: Pool, mut events: Vec<Event>, move data: std.bytes.Bytes) needs { mk.native.Crypto } {
+    if !c.is_secured() { return }
+    let now = c.now
+    let .Some(h) = parse_rtp(data.view_of(), c.agreed.ids) else { return }
+    let codec = c.agreed.codec_of(h.pt)
+    // SSRC 0 only probes the network, with any payload type.
+    let probes = h.ssrc == 0
+    if !probes && codec is .None { return }
+
+    let source = c.source_of(h.ssrc)
+    let stream: Option<u64> = .None
+    if source is .Some(i) && c.sources[i].stream != NONE { stream = .Some(c.sources[i].stream.to_u64()) }
+    let place: Option<Place> = .None
+    if !probes && stream is .None && codec is .Some(p) {
+        place = c.place_of(h, p, data.view_of())
+        if place is .None && !c.is_early_padding(h, p, data.view_of()) { return }
+    }
+
+    // Repeats have their own sequence numbers.
+    let repeats = false
+    if stream is .Some(s) && codec is .Some(p) { repeats = c.streams[s].rtx == .Some(h.ssrc) || (p.pt != h.pt && p.red != .Some(h.pt)) }
+    if place is .Some(x) && codec is .Some(p) { repeats = x.repeats || (p.pt != h.pt && p.red != .Some(h.pt)) }
+
+    let last = c.last_seq_of(h.ssrc)
+    if stream is .Some(s) && !repeats && c.streams[s].reg.nack.max_seq() is .Some(m) { last = .Some(m) }
+    let seq = extend_u16(last, h.seq)
+    if seq >= BAD_SEQ { return }
+    if stream is .Some(s) && !repeats {
+        if !c.streams[s].reg.nack.accepts(seq) { return }
+    } else if source is .Some(i) && c.sources[i].window is .Some(w) && !w.accepts(seq) {
+        return
+    }
+
+    let from = h.payload_at.to_u64()
+    let size = data.len()
+    let .Some(end) = c.keys[1].unprotect_rtp(mut data.slice_mut(0, size), from, seq) else { return }
+    let .Some(len) = rtp_payload_len(h, data.view_range(from, end)) else { return }
+    if stream is .None && place is .None && !probes && len > 0 { return }
+
+    if h.transport_cc is .Some(number) { c.twcc_in.add(number, now) }
+    c.wake = std.num.min(c.wake, c.twcc_due())
+    if place is .Some(x) {
+        c.settle(x, h.ssrc, data.view_of())
+        if c.source_of(h.ssrc) is .Some(i) && c.sources[i].stream != NONE { stream = .Some(c.sources[i].stream.to_u64()) }
+        c.wake = std.num.min(c.wake, c.reports_due)
+    }
+    // Only now: a stream that starts here must not take its first packet for an old one.
+    c.note_seq(h.ssrc, seq)
+    let .Some(s) = stream else { return }
+    let .Some(p) = codec else { return }
+
+    let packet = RtpPacket {
+        ssrc: c.streams[s].ssrc, line: c.streams[s].line, pt: h.pt, marker: h.marker, timestamp: h.timestamp, seq,
+        audio_level: h.audio_level, voice_activity: h.voice_activity, received_at: now, payload: Payload { slot: 0, start: 0, len: 0 },
+    }
+    if repeats {
+        // Shorter ones are padding.
+        if len < 2 { return }
+        let main = c.streams[s].ssrc
+        let known = c.last_seq_of(main)
+        if c.streams[s].reg.nack.max_seq() is .Some(m) { known = .Some(m) }
+        packet.seq = extend_u16(known, std.bytes.load_u16_be(data.view_of(), from))
+        if packet.seq >= BAD_SEQ { return }
+        packet.pt = p.pt
+        from += 2
+        len -= 2
+        c.note_seq(main, packet.seq)
+    }
+    let is_new = c.streams[s].reg.update(packet.seq, now, h.timestamp, p.clock, repeats)
+    if c.nack_due == NEVER && c.streams[s].reg.nack.pending() {
+        // On a beat of its own, so that packets out of order have a little time.
+        let beats = (now - c.last_nack) / NACK_INTERVAL + 1
+        c.nack_due = c.last_nack + beats * NACK_INTERVAL
+        c.wake = std.num.min(c.wake, c.nack_due)
+    }
+    if !is_new { return }
+    packet.payload = pool.add(move data, from, len)
+    events.push(.Rtp { packet })
+}
+
+/// Remembers a sequence number of an SSRC.
+priv fn Conn.note_seq(mut c: Conn, ssrc: u32, seq: u64) {
+    let .Some(i) = c.remember(ssrc) else { return }
+    let now = c.now
+    c.sources[i].used_at = now
+    if c.sources[i].window is .Some(w) {
+        let next = w
+        next.add(seq)
+        c.sources[i].window = .Some(next)
+    } else {
+        c.sources[i].window = .Some(ReplayWindow.starting(seq))
+    }
+}
+
+/// Browsers probe with padding on a layer's repeat SSRC before the layer has sent anything. It
+/// has no stream yet, but its arrival must be reported.
+priv fn Conn.is_early_padding(c: Conn, h: RtpHeader, p: SdpPayload, data: [u8]) -> bool {
+    if h.mid.is_empty() || !h.padding || !h.rid.is_empty() || h.repaired_rid.is_empty() || p.rtx is .None { return false }
+    let .Some(line) = c.line_with_mid(h.mid.of(data)) else { return false }
+    let l: view MediaLine = c.agreed.lines[line.to_u64()]
+    l.rids.is_empty() || has_name(l.rids, h.repaired_rid.of(data))
+}
+
+/// Takes in reports and requests.
+pub fn Conn.receive_rtcp(mut c: Conn, mut events: Vec<Event>, move data: std.bytes.Bytes) needs { mk.native.Crypto } {
+    if !c.is_secured() { return }
+    let now = c.now
+    let size = data.len()
+    let .Some(len) = c.keys[1].unprotect_rtcp(mut data.slice_mut(0, size)) else { return }
+    let body = data.view_range(0, len)
+    let reader = RtcpReader.new()
+    while reader.next(body) is .Some(x) {
+        match x {
+            .SenderReport { ssrc, ntp, rtp_time } => {
+                let .Some(i) = c.stream_of(ssrc) else { continue }
+                c.streams[i].clock_seen = .Some(PeerClock { ssrc, middle: (ntp >> 16 & 0xffff_ffff).to_u32(), at: now })
+                events.push(.SenderReport { line: c.streams[i].line, rid: c.streams[i].rid.clone(), ntp, rtp_time, received_at: now })
+            }
+            .Report { block } => {
+                let rtt = c.round_trip(block.last_sr, block.last_sr_delay, now)
+                for t in mut c.senders {
+                    if t.line == NONE || t.ssrc != block.ssrc { continue }
+                    t.acked = true
+                    t.rtt = rtt
+                }
+            }
+            .Nack { ssrc, pid, blp } => {
+                for i in 0..c.senders.len() {
+                    if c.senders[i].line != NONE && c.senders[i].ssrc == ssrc { c.senders[i].on_nack(pid, blp, now, mut c.egress) }
+                }
+            }
+            .Pli { ssrc } => c.on_keyframe_request(ssrc)
+            .Fir { ssrc } => c.on_keyframe_request(ssrc)
+            .Twcc { feedback } => c.egress.feedback(feedback, body, c.probe_line is .Some(_), now)
+            .ReferenceTime { from, ntp } => c.on_peer_clock(PeerClock { ssrc: from, middle: (ntp >> 16 & 0xffff_ffff).to_u32(), at: now })
+            .Dlrr { ssrc, last_rr, delay } => {
+                let ours = ssrc == c.default_ssrc
+                for t in c.senders { if t.line != NONE && t.ssrc == ssrc { ours = true } }
+                if !ours { continue }
+                let rtt = c.round_trip(last_rr, delay, now)
+                for s in mut c.streams { s.rtt = rtt }
+            }
+            .Bye { .. } => { }
+        }
+    }
+    // Several requests at once are one.
+    for t in mut c.senders {
+        if !t.asked_keyframe { continue }
+        t.asked_keyframe = false
+        events.push(.KeyframeRequest { line: t.line })
+    }
+    c.wake = 0
+}
+
+priv fn Conn.on_keyframe_request(mut c: Conn, ssrc: u32) {
+    for t in mut c.senders { if t.line != NONE && t.ssrc == ssrc { t.asked_keyframe = true } }
+}
+
+priv fn Conn.on_peer_clock(mut c: Conn, x: PeerClock) {
+    // The newest per peer. There is seldom more than one.
+    for _ in 0..c.clocks.len() {
+        let .Some(old) = c.clocks.pop_front() else { break }
+        if old.ssrc != x.ssrc { c.clocks.push_back(old) }
+    }
+    if c.clocks.len() >= MAX_CLOCKS { let _ = c.clocks.pop_front() }
+    c.clocks.push_back(x)
+}

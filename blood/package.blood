@@ -1,0 +1,29 @@
+/// The MeetKit server in Blood. Speaks the same protocol as the Rust one in `crates/`, so the
+/// SDKs work with either.
+Package {
+    name: "mk"
+    version: "0.1.0"
+    src: "src"
+    entry: "mk.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["mk_*"]
+        archives: [
+            Archive {
+                target: "linux-x64"
+                url: "https://anoma.ly/release/awslc/files/eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597/awslc-5.19.0-1-linux-x64.tar.gz"
+                sha256: "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"
+            },
+            Archive {
+                target: "linux-arm64"
+                url: "https://anoma.ly/release/awslc/files/8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699/awslc-5.19.0-1-linux-arm64.tar.gz"
+                sha256: "8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699"
+            },
+        ]
+        common: Link {
+            c_sources: ["native/rtc_shim.c", "native/client_shim.c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-O2"]
+            libs: ["anomaly_awslc_ssl", "anomaly_awslc_crypto"]
+        }
+    }
+}

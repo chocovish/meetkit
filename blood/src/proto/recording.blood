@@ -1,0 +1,92 @@
+/// Recording options and status.
+namespace mk.proto
+
+@derive(std.Json) @std.Json(tag: "type", rename_all: "kebab-case", rename_all_fields: "camelCase")
+pub enum Layout {
+    Grid
+    Speaker
+    SingleSpeaker
+    Pinned { identity: str }
+    Presentation { presenter: PresenterPosition = .BottomRight }
+    SideBySide { @std.Json(omit_empty: true) left: Option<str> = .None, @std.Json(omit_empty: true) right: Option<str> = .None }
+    Custom { tiles: Vec<CustomTile> }
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "kebab-case")
+pub enum PresenterPosition { BottomRight, BottomLeft, TopRight, TopLeft, Side, Hidden }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct CustomTile {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub content: TileContent
+    pub fit: Fit = .Cover
+}
+
+@derive(std.Json) @std.Json(tag: "type", rename_all: "kebab-case", rename_all_fields: "camelCase")
+pub enum TileContent { Participant { identity: str }, ActiveSpeaker, ScreenShare, Index { index: u32 } }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum Fit { Cover, Contain }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum RecordingMode { Composed, Source, Raw }
+
+@derive(std.Json) @std.Json(tag: "type", rename_all: "kebab-case", rename_all_fields: "camelCase")
+pub enum StorageTarget {
+    Local
+    S3 { endpoint: str, bucket: str, r#region: str, access_key: str, secret_key: str, path_style: bool = true }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct RecordingOptions {
+    pub mode: RecordingMode = .Composed
+    pub layout: Layout = .Grid
+    @std.Json(omit_empty: true) pub path: Option<str> = .None
+    @std.Json(omit_empty: true) pub raw_path: Option<str> = .None
+    pub keep_raw: bool = false
+    @std.Json(omit_empty: true) pub storage: Option<StorageTarget> = .None
+    @std.Json(omit_empty: true) pub webhook_url: Option<str> = .None
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub fps: u32 = 30
+    pub video_bitrate: u32 = 0
+    pub audio_bitrate: u32 = 128_000
+    pub audio_only: bool = false
+    pub show_names: bool = true
+    pub show_camera_off: bool = true
+    pub stage_only: bool = true
+    pub exclude: Vec<str> = []
+    pub background: str = "#111418"
+    @std.Json(omit_empty: true) pub logo: Option<str> = .None
+    pub max_duration: u32 = 0
+    @std.Json(omit_empty: true) pub identity: Option<str> = .None
+    pub solo_audio: bool = false
+    @std.Json(omit_empty: true) pub source: Option<TrackSource> = .None
+    pub hls: bool = false
+    pub file: bool = true
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "lowercase")
+pub enum RecordingStatus { Starting, Active, Paused, Ending, Queued, Composing, Complete, Failed }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct RecordingInfo {
+    pub id: str
+    pub room: str
+    pub mode: RecordingMode
+    pub status: RecordingStatus
+    pub started_at: u64
+    @std.Json(omit_empty: true) pub ended_at: Option<u64>
+    pub duration_ms: u64
+    pub files: Vec<RecordingFile>
+    @std.Json(omit_empty: true) pub progress: Option<u32>
+    @std.Json(omit_empty: true) pub raw_file: Option<RecordingFile>
+    @std.Json(omit_empty: true) pub hls_url: Option<str>
+    @std.Json(omit_empty: true) pub error: Option<str>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct RecordingFile { pub path: str, pub size: u64, pub duration_ms: u64 }

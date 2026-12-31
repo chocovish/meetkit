@@ -1,0 +1,581 @@
+/// Delivers events to your backend.
+///
+/// One thread serves every address, so nothing here may wait: sockets don't block, names are looked
+/// up in the background, and what comes next is a matter of what each address is waiting for.
+namespace mk.server
+
+/// Seconds to wait before each retry.
+const RETRIES: [u64; 4] = [1, 2, 4, 8]
+/// One attempt, from looking up the name to the answer.
+const ATTEMPT_LIMIT: u64 = 10_000_000
+/// How long an address keeps its queue and connection after the last event.
+const HOOK_IDLE: u64 = 90_000_000
+/// What is left when the server stops gets this long to arrive.
+const DRAIN_LIMIT: u64 = 3_000_000
+/// Before trying the next address of a name, if there is one.
+const CONNECT_LIMIT: u64 = 1_000_000
+/// For the rest of an answer that has been decided, so that the connection can be used again.
+const LINGER: u64 = 250_000
+const MAX_REPLY: u64 = 65_536
+const MAX_REDIRECTS: u64 = 10
+
+/// An event on its way to one address.
+priv struct HookItem { id: str, body: str }
+
+priv enum HookPhase { Idle, LookingUp, Connecting, Exchanging }
+
+/// One queue per address keeps events in order and stops one slow receiver from delaying the others.
+priv struct Address {
+    url: str
+    /// Where the request goes: `url`, or where that redirected us.
+    target: Option<std.url.Url>
+    redirects: u64
+    queue: Vec<HookItem>
+    phase: HookPhase
+    /// Attempts at the first event that failed.
+    failed: u64
+    /// When to start the next attempt, or when the last event was done with.
+    since: u64
+    /// When to give up on what `phase` is waiting for.
+    limit: u64
+    /// When to give up on the attempt.
+    deadline: u64
+    lookup: Option<mk.native.Lookup>
+    found: Vec<std.sys.SocketAddr>
+    fd: Option<i32>
+    /// The socket has something for us.
+    ready: bool
+    watching_writes: bool
+    /// The connection has served a request before, so the other side may have closed it.
+    reused: bool
+    tls: Option<mk.native.Tls>
+    /// The request, until TLS has taken it.
+    request: std.bytes.Bytes
+    /// Bytes for the socket, and how many of them it has taken.
+    out: std.bytes.Bytes
+    sent: u64
+    reply: std.bytes.Bytes
+}
+
+/// What is the same for every address.
+priv struct HookSender {
+    key: mk.proto.ApiKey
+    /// Made for the first https address.
+    tls: Option<mk.native.TlsCtx>
+    scratch: std.bytes.Bytes
+}
+
+/// The webhook thread: takes events from `x.hooks` until it is closed, then gives what is left a few
+/// seconds to arrive.
+pub fn run_hooks(x: mk.core.Wires, c: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, mk.native.Crypto, mk.native.Client } {
+    let poll = std.sys.Poll.open() catch {
+        _ => {
+            std.sys.Stdio.eprintln("ERROR webhooks are off: the system has no room for another poll queue")
+            return
+        }
+    }
+    let sender = HookSender { key: c.keys[0].clone(), tls: .None, scratch: std.bytes.Bytes.zeroed(16_384) }
+    let all: Vec<Address> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let fresh: Vec<mk.core.Hook> = []
+    let stop_at: Option<u64> = .None
+    while true {
+        let now = mk.now_us()
+        if stop_at.is_none() && x.hooks.is_closed() { stop_at = .Some(now + DRAIN_LIMIT) }
+        let _ = x.hooks.drain(mut fresh)
+        for hook in fresh { enqueue(mut all, c, hook, now) }
+        fresh.clear()
+
+        let (wait, sockets): (u64, bool) = (200_000, false)
+        for a in mut all {
+            a.advance(mut poll, mut sender, now)
+            wait = std.num.min(wait, a.wait(now))
+            if a.phase is .Connecting | .Exchanging { sockets = true }
+        }
+        let i: u64 = 0
+        while i < all.len() {
+            if all[i].queue.is_empty() && now > all[i].since + HOOK_IDLE {
+                all[i].hang_up(mut poll)
+                let _ = all.try_remove(i)
+            } else { i += 1 }
+        }
+        if stop_at is .Some(end) {
+            if now >= end || !all.any({ a => !a.queue.is_empty() }) { break }
+        }
+
+        if sockets {
+            // New events come through a channel, which this doesn't wake up for.
+            let until = std.num.min(wait, 10_000) * 1_000
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until)) catch { _ => 0 }
+            for e in events {
+                for a in mut all {
+                    if a.fd is .Some(fd) && fd.to_u64() == e.token.raw { a.ready = true }
+                }
+            }
+        } else if stop_at.is_some() {
+            std.sys.Clock.sleep(std.time.Duration { ns: (wait * 1_000).to_i64() })
+        } else if x.hooks.recv_timeout(wait * 1_000) is .Ok(hook) {
+            enqueue(mut all, c, hook, mk.now_us())
+        }
+    }
+    let lost: u64 = 0
+    for a in mut all {
+        lost += a.queue.len()
+        a.hang_up(mut poll)
+    }
+    if lost > 0 { std.sys.Stdio.eprintln("WARN webhooks left undelivered at the end: $lost") }
+    if sender.tls is .Some(ctx) { mk.native.Client.tls_ctx_free(ctx) }
+    std.sys.Poll.close(mut poll) catch { _ => {} }
+}
+
+/// Queues an event for the address it names, or else for every configured one.
+priv fn enqueue(mut all: Vec<Address>, c: Config, hook: mk.core.Hook, now: u64) {
+    let body = std.json.encode(hook.event)
+    if hook.url is .Some(url) { enqueue_at(mut all, url, hook.event.id, body, now) } else {
+        for url in c.webhook_urls { enqueue_at(mut all, url, hook.event.id, body, now) }
+    }
+}
+
+priv fn enqueue_at(mut all: Vec<Address>, url: str, id: str, body: str, now: u64) {
+    let at = all.find_index({ a => a.url == url }) ?? all.len()
+    if at == all.len() { all.push(Address.new(url)) }
+    if all[at].queue.is_empty() { all[at].since = now }
+    all[at].queue.push(HookItem { id: id.clone(), body: body.clone() })
+}
+
+priv fn Address.new(url: str) -> Address {
+    Address {
+        url: url.clone(), target: .None, redirects: 0, queue: [], phase: .Idle, failed: 0, since: 0, limit: 0,
+        deadline: 0, lookup: .None, found: [], fd: .None, ready: false, watching_writes: false, reused: false,
+        tls: .None, request: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), sent: 0,
+        reply: std.bytes.Bytes.new(),
+    }
+}
+
+/// Microseconds until this address needs a turn, whatever its socket does.
+priv fn Address.wait(a: Address, now: u64) -> u64 {
+    let at = match a.phase {
+        .Idle => if a.queue.is_empty() { std.u64.MAX } else { a.since },
+        .LookingUp => now + 2_000,
+        .Connecting | .Exchanging => a.limit,
+    }
+    if at > now { at - now } else { 0 }
+}
+
+/// Goes as far as it can without waiting.
+priv fn Address.advance(mut a: Address, mut poll: std.sys.Poller, mut s: HookSender, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, mk.native.Client } {
+    if a.phase is .Idle {
+        // The other side closed the connection, or says something nobody asked for.
+        if a.ready { a.hang_up(mut poll) }
+        if a.queue.is_empty() || now < a.since { return }
+        a.deadline = now + ATTEMPT_LIMIT
+        a.redirects = 0
+        if a.fd.is_none() { a.target = (try std.url.parse(a.url)).ok() }
+        a.start(mut poll, mut s, now)
+    }
+    if a.phase is .LookingUp && a.lookup is .Some(l) {
+        let n = mk.native.Client.lookup_poll(l, mut s.scratch.slice_mut(0, mk.native.LOOKUP_BYTES))
+        if n >= 0 {
+            mk.native.Client.lookup_free(l)
+            a.lookup = .None
+            let port = a.port()
+            for i in 0..n.to_u64() {
+                let at = i * mk.native.LOOKUP_ENTRY
+                a.found.push(socket_addr(s.scratch.view_range(at, at + mk.native.LOOKUP_ENTRY), port))
+            }
+            if n == 0 { a.fail("the name could not be looked up", mut poll, now) } else { a.connect(mut poll, mut s, now) }
+        }
+    }
+    if a.phase is .Connecting && a.ready {
+        a.ready = false
+        let up = on_socket(a.fd ?? -1, { f => (try std.sys.Net.connect_finish(f)).is_ok() })
+        if up { a.greet(mut poll, mut s, now) } else { a.connect(mut poll, mut s, now) }
+    } else if a.phase is .Connecting && now >= a.limit && now < a.deadline { a.connect(mut poll, mut s, now) }
+    if a.phase is .Exchanging { a.exchange(mut poll, mut s, now) }
+    if !(a.phase is .Idle) && now >= a.deadline { a.fail("no answer in time", mut poll, now) }
+}
+
+priv fn Address.port(a: Address) -> u16 {
+    let .Some(t) = a.target else { return 0 }
+    t.port ?? (if t.scheme == "https" { 443 } else { 80 })
+}
+
+/// Sends the first event over the connection there is, or else over a new one.
+priv fn Address.start(mut a: Address, mut poll: std.sys.Poller, mut s: HookSender, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, mk.native.Client } {
+    let .Some(t) = a.target else {
+        a.fail("the address is malformed", mut poll, now)
+        return
+    }
+    if t.scheme != "http" && t.scheme != "https" || t.host.is_empty() {
+        a.fail("the address is malformed", mut poll, now)
+        return
+    }
+    let signed = a.redirects == 0 || a.same_place()
+    a.request.clear()
+    write_request(mut a.request, t, a.queue[0].body, s.key, signed, mk.proto.now_secs())
+    a.reply.clear()
+    a.out.clear()
+    a.sent = 0
+    if a.fd.is_some() {
+        a.reused = true
+        a.begin()
+        return
+    }
+    a.reused = false
+    a.found.clear()
+    let host = bare_host(t.host)
+    if (try std.sys.IpAddr.parse_bytes(host)).ok() is .Some(ip) {
+        a.found.push(std.sys.SocketAddr.from_ip(ip, a.port()))
+        a.connect(mut poll, mut s, now)
+        return
+    }
+    a.lookup = mk.native.Client.lookup_start(host)
+    a.phase = .LookingUp
+    if a.lookup.is_none() { a.fail("the name could not be looked up", mut poll, now) }
+}
+
+/// Whether a redirect stayed with the receiver we know. Others don't get to see our signature.
+priv fn Address.same_place(a: Address) -> bool {
+    let .Some(t) = a.target else { return false }
+    let .Some(home) = (try std.url.parse(a.url)).ok() else { return false }
+    t.scheme == home.scheme && t.host == home.host && t.port == home.port
+}
+
+/// An IPv6 address without its brackets.
+priv fn bare_host(host: str) -> str {
+    if host.starts_with("[") && host.len() > 2 { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+/// Reads an entry of `lookup_poll`.
+priv fn socket_addr(entry: [u8], port: u16) -> std.sys.SocketAddr {
+    if entry[0] == 4 {
+        let v4: [u8; 4] = [entry[1], entry[2], entry[3], entry[4]]
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(v4), port)
+    }
+    let v6: [u8; 16] = [0; 16]
+    for i in 0..16 { v6[i] = entry[i + 1] }
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(v6), port)
+}
+
+priv fn write_request(mut out: std.bytes.Bytes, t: std.url.Url, body: str, key: mk.proto.ApiKey, signed: bool, now_secs: u64) {
+    let path = if t.path.is_empty() { "/" } else { t.path.clone() }
+    if t.query is .Some(q) { path = "$path?$q" }
+    out.push_str("POST $path HTTP/1.1\r\n")
+    if signed {
+        let claims = mk.proto.Claims {
+            iss: key.key.clone(),
+            exp: now_secs + 300,
+            sha256: .Some(std.enc.base64_str(std.crypto.sha256(body), .Standard)),
+        }
+        out.push_str("authorization: ${mk.proto.sign_token(claims, key.secret)}\r\n")
+    }
+    let host = if t.port is .Some(p) { "${t.host}:$p" } else { t.host.clone() }
+    out.push_str("content-type: application/webhook+json\r\naccept: */*\r\nhost: $host\r\ncontent-length: ${body.len()}\r\n\r\n")
+    out.push_str(body)
+}
+
+/// Lends a descriptor that is kept as a number.
+priv fn on_socket<T>(raw: i32, f: |std.os.Fd| -> T) -> T {
+    let fd = std.os.from_raw(raw)
+    let result = f(fd)
+    let _ = std.os.into_raw(move fd)
+    result
+}
+
+/// Tries the next address of the name.
+priv fn Address.connect(mut a: Address, mut poll: std.sys.Poller, mut s: HookSender, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, mk.native.Client } {
+    while true {
+        a.hang_up(mut poll)
+        let .Some(to) = a.found.try_remove(0) else {
+            a.fail("could not connect", mut poll, now)
+            return
+        }
+        a.phase = .Connecting
+        a.limit = if a.found.is_empty() { a.deadline } else { std.num.min(now + CONNECT_LIMIT, a.deadline) }
+        let started = (try std.sys.Net.connect_start(to)).ok()
+        match move started {
+            .None => continue,
+            .Some(.Connected(fd)) => {
+                if a.watch(mut poll, std.os.into_raw(move fd), false) {
+                    a.greet(mut poll, mut s, now)
+                    return
+                }
+            },
+            .Some(.InProgress(fd)) => { if a.watch(mut poll, std.os.into_raw(move fd), true) { return } },
+        }
+    }
+}
+
+priv fn interest(writes: bool) -> std.sys.Interest {
+    let i = std.sys.Interest.of(.Readable)
+    if writes { i.with(.Writable) } else { i }
+}
+
+priv fn Address.watch(mut a: Address, mut poll: std.sys.Poller, fd: i32, writes: bool) -> bool needs { std.sys.Poll } {
+    a.fd = .Some(fd)
+    a.watching_writes = writes
+    (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, interest(writes))).is_ok()
+}
+
+/// The socket is connected.
+priv fn Address.greet(mut a: Address, mut poll: std.sys.Poller, mut s: HookSender, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, mk.native.Client } {
+    let .Some(t) = a.target else { return }
+    if t.scheme == "https" {
+        if s.tls.is_none() { s.tls = mk.native.Client.tls_ctx_new() }
+        let .Some(ctx) = s.tls else {
+            a.fail("there is no file of trusted certificates. SSL_CERT_FILE can name one", mut poll, now)
+            return
+        }
+        a.tls = mk.native.Client.tls_new(ctx, bare_host(t.host))
+        if a.tls.is_none() {
+            a.fail("the address is malformed", mut poll, now)
+            return
+        }
+    }
+    a.begin()
+}
+
+priv fn Address.begin(mut a: Address) {
+    a.phase = .Exchanging
+    a.limit = a.deadline
+    // TLS takes the request once the two sides have agreed on keys.
+    if a.tls.is_none() {
+        a.out.push_bytes(a.request)
+        a.request.clear()
+    }
+}
+
+/// Moves what can be moved in both directions, and looks at the answer.
+priv fn Address.exchange(mut a: Address, mut poll: std.sys.Poller, mut s: HookSender, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, mk.native.Client } {
+    let .Some(fd) = a.fd else { return }
+    a.ready = false
+    let ended = false
+    let more = true
+    while more {
+        more = false
+        if a.tls is .Some(t) {
+            if !a.request.is_empty() {
+                let n = mk.native.Client.tls_write(t, a.request)
+                if n > 0 { a.request.consume(n.to_u64()) }
+                if n < 0 {
+                    let why = tls_problem(t, mut s.scratch)
+                    a.fail(why, mut poll, now)
+                    return
+                }
+            }
+            while true {
+                let n = mk.native.Client.tls_drain(t, mut s.scratch.slice_mut(0, 16_384)).to_u64()
+                if n == 0 { break }
+                a.out.push_bytes(s.scratch.view_range(0, n))
+            }
+        }
+        while a.sent < a.out.len() {
+            let went = on_socket(fd, { f => try std.sys.Net.send_from(f, a.out, a.sent) })
+            match went {
+                .Ok(n) => { a.sent += n },
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) { ended = true }
+                    break
+                },
+            }
+        }
+        if a.sent == a.out.len() {
+            a.out.clear()
+            a.sent = 0
+        }
+
+        let input = std.bytes.Bytes.new()
+        let came = on_socket(fd, { f => try std.sys.Net.recv_upto(f, mut input, 16_384) })
+        match came {
+            .Ok(n) => if n == 0 { ended = true } else { more = true },
+            .Err(e) => if !(e.kind is .WouldBlock) { ended = true },
+        }
+        if a.tls is .Some(t) {
+            mk.native.Client.tls_feed(t, input)
+            while a.reply.len() <= MAX_REPLY {
+                let n = mk.native.Client.tls_read(t, mut s.scratch.slice_mut(0, 16_384))
+                if n == 0 { break }
+                if n == -1 {
+                    let why = tls_problem(t, mut s.scratch)
+                    a.fail(why, mut poll, now)
+                    return
+                }
+                if n < 0 {
+                    ended = true
+                    break
+                }
+                a.reply.push_bytes(s.scratch.view_range(0, n.to_u64()))
+            }
+        } else { a.reply.push_bytes(input) }
+        if a.reply.len() > MAX_REPLY || ended { break }
+    }
+
+    let writes = !a.out.is_empty()
+    if writes != a.watching_writes && !ended {
+        a.watching_writes = writes
+        let _ = try std.sys.Poll.modify(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, interest(writes))
+    }
+    if read_reply(a.reply) is .Some(r) {
+        let over = ended || r.whole || a.reply.len() > MAX_REPLY
+        if over || now >= a.limit {
+            a.answered(r, r.whole && r.keep && !ended && a.request.is_empty() && a.out.is_empty(), mut poll, mut s, now)
+        } else if a.limit == a.deadline { a.limit = std.num.min(a.deadline, now + LINGER) }
+    } else if a.reply.len() > MAX_REPLY { a.fail("the answer isn't HTTP", mut poll, now) } else if ended {
+        // It may have closed the connection just before we used it. That doesn't count.
+        if a.reused && a.reply.is_empty() {
+            a.hang_up(mut poll)
+            a.start(mut poll, mut s, now)
+        } else { a.fail("the connection was closed", mut poll, now) }
+    }
+}
+
+priv fn tls_problem(t: mk.native.Tls, mut scratch: std.bytes.Bytes) -> str needs { mk.native.Client } {
+    let n = mk.native.Client.tls_problem(t, mut scratch.slice_mut(0, 256)).to_u64()
+    if n == 0 { return "TLS failed" }
+    std.bytes.to_str(scratch.view_range(0, n)) ?? "TLS failed"
+}
+
+/// The start of an answer, or all of it.
+priv struct HookReply {
+    status: u64
+    /// Its body has arrived too.
+    whole: bool
+    /// The connection can take another request.
+    keep: bool
+    location: Option<str>
+}
+
+/// `.None` while the head isn't complete, or when it makes no sense.
+priv fn read_reply(bytes: [u8]) -> Option<HookReply> {
+    let from: u64 = 0
+    while true {
+        let .Some(head) = head_end(bytes, from) else { return .None }
+        let lines = std.text.from_utf8_lossy(bytes[from..head - 4]).split("\r\n")
+        let first = lines[0]
+        if !first.starts_with("HTTP/1.") || first.len() < 12 { return .None }
+        let status: u64 = 0
+        for i in 9..12 {
+            let c = first.byte(i)
+            if c < '0' || c > '9' { return .None }
+            status = status * 10 + (c - '0').to_u64()
+        }
+        if status < 100 { return .None }
+        from = head
+        // 1xx: the real answer follows.
+        if status < 200 { continue }
+        let r = HookReply { status, whole: false, keep: first.starts_with("HTTP/1.1"), location: .None }
+        let length: Option<u64> = if status == 204 || status == 304 { .Some(0) } else { .None }
+        let chunked = false
+        for i in 1..lines.len() {
+            let field = lines[i].split_once(":") catch { _ => continue }
+            let (name, value) = (std.text.ascii_lower_str(field.before), field.after.trim())
+            match name {
+                "content-length" => { if length.is_none() { length = (try std.num.parse_u64(value)).ok() } },
+                "transfer-encoding" => { chunked = true },
+                "connection" => { if std.text.ascii_lower_str(value).contains("close") { r.keep = false } },
+                "location" => { r.location = .Some(value.clone()) },
+                _ => {},
+            }
+        }
+        let got = bytes.len() - head
+        if chunked { r.whole = chunks_end(bytes[head..]) } else if length is .Some(n) { r.whole = got >= n } else {
+            // The body ends with the connection.
+            r.keep = false
+            r.whole = true
+        }
+        return .Some(r)
+    }
+    .None
+}
+
+/// The position after the empty line that ends a head.
+priv fn head_end(bytes: [u8], from: u64) -> Option<u64> {
+    let i = from + 3
+    while i < bytes.len() {
+        if bytes[i] == '\n' && bytes[i - 1] == '\r' && bytes[i - 2] == '\n' && bytes[i - 3] == '\r' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether the last chunk of a body is there.
+priv fn chunks_end(body: [u8]) -> bool {
+    let at: u64 = 0
+    while at < body.len() {
+        let (size, digits): (u64, u64) = (0, 0)
+        while at < body.len() && std.enc.hex_nibble(body[at]) is .Some(d) && digits < 8 {
+            size = size << 4 | d.to_u64()
+            digits += 1
+            at += 1
+        }
+        while at < body.len() && body[at] != '\n' { at += 1 }
+        at += 1
+        if digits == 0 { return false }
+        // Nobody sends us trailers, so an empty line is all that is left.
+        if size == 0 { return at + 2 <= body.len() }
+        at += size + 2
+    }
+    false
+}
+
+priv fn Address.answered(mut a: Address, r: HookReply, keep: bool, mut poll: std.sys.Poller, mut s: HookSender, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, mk.native.Client } {
+    if (r.status == 307 || r.status == 308) && r.location is .Some(to) && a.redirects < MAX_REDIRECTS && a.target is .Some(t) {
+        if (try t.resolve(to)).ok() is .Some(next) {
+            a.hang_up(mut poll)
+            a.target = .Some(next)
+            a.redirects += 1
+            a.start(mut poll, mut s, now)
+            return
+        }
+    }
+    if r.status < 200 || r.status >= 300 {
+        a.fail("status ${r.status}", mut poll, now)
+        return
+    }
+    if !keep || a.redirects > 0 { a.hang_up(mut poll) }
+    a.next(now)
+}
+
+/// Done with the first event.
+priv fn Address.next(mut a: Address, now: u64) {
+    let _ = a.queue.try_remove(0)
+    a.phase = .Idle
+    a.failed = 0
+    a.since = now
+}
+
+priv fn Address.fail(mut a: Address, why: str, mut poll: std.sys.Poller, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, mk.native.Client } {
+    a.hang_up(mut poll)
+    a.phase = .Idle
+    let id = a.queue[0].id.clone()
+    std.sys.Stdio.eprintln("WARN webhook failed: $why (event $id)")
+    if a.failed == RETRIES.len() {
+        std.sys.Stdio.eprintln("WARN webhook given up on after ${a.failed + 1} attempts (event $id)")
+        a.next(now)
+        return
+    }
+    a.since = now + RETRIES[a.failed] * 1_000_000
+    a.failed += 1
+}
+
+/// Lets go of the connection and of what was going on to get one.
+priv fn Address.hang_up(mut a: Address, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, mk.native.Client } {
+    if a.lookup is .Some(l) { mk.native.Client.lookup_free(l) }
+    a.lookup = .None
+    if a.tls is .Some(t) { mk.native.Client.tls_free(t) }
+    a.tls = .None
+    if a.fd is .Some(fd) {
+        let _ = try std.sys.Poll.deregister(mut poll, fd)
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+    a.fd = .None
+    a.ready = false
+}

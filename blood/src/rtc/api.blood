@@ -1,0 +1,144 @@
+/// What the rooms and the WebRTC layer exchange. All times are microseconds of `mk.now_us()`.
+namespace mk.rtc
+
+/// An address of this server. `base` is the socket's own address when `addr` is what a STUN
+/// server saw.
+@derive(Copy)
+pub struct LocalCandidate { pub addr: std.sys.SocketAddr, pub tcp: bool = false, pub base: Option<std.sys.SocketAddr> = .None }
+
+/// A stretch of a buffer in a `Pool`. Whoever holds one owns one reference to the buffer.
+@derive(Copy)
+pub struct Payload { pub slot: u32, pub start: u32, pub len: u32 }
+
+priv struct PoolSlot { data: std.bytes.Bytes, refs: u32 }
+
+/// Packets shared by every connection of one worker thread, counted by hand: a packet is stored
+/// once however many people it is sent to, and stays for as long as someone may ask for it again.
+pub struct Pool { priv slots: Vec<PoolSlot>, priv free: Vec<u32> }
+
+pub fn Pool.new() -> Pool { Pool { slots: Vec.new(), free: Vec.new() } }
+
+/// Takes a buffer in. The result is its first reference, to `start..start + len`.
+pub fn Pool.add(mut p: Pool, move data: std.bytes.Bytes, start: u64, len: u64) -> Payload {
+    let entry = PoolSlot { data: move data, refs: 1 }
+    let slot: u32 = if (try p.free.pop()).ok() is .Some(s) {
+        p.slots[s.to_u64()] = move entry
+        s
+    } else {
+        p.slots.push(move entry)
+        (p.slots.len() - 1).to_u32()
+    }
+    Payload { slot, start: start.to_u32(), len: len.to_u32() }
+}
+
+@inline pub fn Pool.retain(mut p: Pool, x: Payload) { p.slots[x.slot.to_u64()].refs += 1 }
+
+/// Gives one reference back. The buffer is freed with the last one.
+pub fn Pool.release(mut p: Pool, x: Payload) {
+    let i = x.slot.to_u64()
+    p.slots[i].refs -= 1
+    if p.slots[i].refs == 0 {
+        p.slots[i].data = std.bytes.Bytes.new()
+        p.free.push(x.slot)
+    }
+}
+
+@inline pub fn Pool.bytes(p: Pool, x: Payload) -> [u8] from { p } {
+    let from = x.start.to_u64()
+    p.slots[x.slot.to_u64()].data.view_range(from, from + x.len.to_u64())
+}
+
+/// Buffers in use, for tests: 0 once everything has been released.
+pub fn Pool.live(p: Pool) -> u64 { p.slots.len() - p.free.len() }
+
+/// A finished packet in an `Outbox`.
+@derive(Copy)
+pub struct Send { pub start: u32, pub len: u32, pub to: std.sys.SocketAddr, pub tcp: bool }
+
+/// Packets ready for the network. The worker sends and clears them after each connection's turn,
+/// so the buffer is reused.
+pub struct Outbox { pub bytes: std.bytes.Bytes, pub sends: Vec<Send> }
+
+pub fn Outbox.new() -> Outbox { Outbox { bytes: std.bytes.Bytes.with_capacity(65_536), sends: Vec.new() } }
+pub fn Outbox.clear(mut o: Outbox) { o.bytes.clear(); o.sends.clear() }
+
+/// What a connection works with besides itself. One per worker thread.
+pub struct Io { pub pool: Pool, pub out: Outbox }
+
+pub fn Io.new() -> Io { Io { pool: Pool.new(), out: Outbox.new() } }
+
+/// Replaces up to this many bytes of a VP8 payload descriptor.
+pub const VP8_PATCH_BYTES: u64 = 4
+
+@derive(Copy)
+pub struct Vp8Patch { pub len: u8 = 0, pub offsets: [u8; 4] = [0; 4], pub bytes: [u8; 4] = [0; 4] }
+
+/// A packet that arrived. The receiver of the event owns the reference in `payload`.
+@derive(Copy)
+pub struct RtpPacket {
+    pub ssrc: u32
+    /// Index of its m-line.
+    pub line: u32
+    pub pt: u8
+    pub marker: bool
+    pub timestamp: u32
+    /// Sequence number extended to 64 bits.
+    pub seq: u64
+    /// dBov, 0 to -127.
+    pub audio_level: Option<i8>
+    pub voice_activity: Option<bool>
+    pub received_at: u64
+    pub payload: Payload
+}
+
+/// A packet to send on an m-line. `Conn.write` takes over the reference in `payload`.
+@derive(Copy)
+pub struct Write {
+    pub pt: u8
+    pub seq: u64
+    pub timestamp: u32
+    /// When it was captured, for sender reports.
+    pub captured: u64
+    pub marker: bool
+    /// Kept to be sent again on request.
+    pub nackable: bool
+    pub audio_level: Option<i8> = .None
+    pub voice_activity: Option<bool> = .None
+    pub payload: Payload
+    pub vp8: Option<Vp8Patch> = .None
+}
+
+pub enum Event {
+    /// ICE and DTLS are done; media can flow. Once per connection.
+    Connected
+    /// The path came up or went away (str0m's Connected/Completed and Disconnected).
+    Path { up: bool }
+    Rtp { packet: RtpPacket }
+    /// `ntp` is the 32.32 fixed point time of the sender report.
+    SenderReport { line: u32, rid: str, ntp: u64, rtp_time: u32, received_at: u64 }
+    KeyframeRequest { line: u32 }
+    /// Bits per second this subscriber can take.
+    Estimate { bitrate: u64 }
+    /// Once per second. Losses are fractions, `rtt` microseconds.
+    Stats { ingress_loss: Option<f32>, egress_loss: Option<f32>, rtt: Option<u64> }
+}
+
+pub struct ConnOptions {
+    /// We send media. Turns on RED for Opus and bandwidth estimation. Otherwise we receive it, and
+    /// ask for lost Opus packets again.
+    pub subscriber: bool
+    pub codecs: Vec<mk.proto.VideoCodec>
+    /// Only answer connectivity checks.
+    pub lite: bool = true
+    pub fingerprint: [u8; 32]
+    pub candidates: Vec<LocalCandidate>
+    pub initial_bitrate: u64 = 1_500_000
+    /// Unix time minus `mk.now_us()`, for NTP times in sender reports.
+    pub unix_offset_us: u64
+}
+
+/// The name of a stream that is being received. `rid` is empty without simulcast.
+pub struct StreamName { pub line: u32, pub rid: str }
+
+/// Why an SDP was refused.
+pub struct SdpError { pub reason: str }

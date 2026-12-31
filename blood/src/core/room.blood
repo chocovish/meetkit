@@ -1,0 +1,774 @@
+/// A room: who is in it, what they may do, and what everyone is told.
+///
+/// Moderation is in `moderate.blood`, media in `media.blood` and `forwarding.blood`.
+namespace mk.core
+
+const MAX_ATTRIBUTES: u64 = 64
+const MAX_METADATA: u64 = 16 * 1024
+const PING_INTERVAL: u32 = 15
+
+pub struct Participant {
+    pub key: u32
+    pub sid: str
+    pub identity: str
+    pub name: str
+    pub metadata: Option<str>
+    pub attributes: Map<str, str>
+    pub role: mk.proto.Role
+    pub grants: mk.proto.Grants
+    pub permissions: mk.proto.Permissions
+    pub joined_at: u64
+    pub hand_raised_at: Option<u64>
+
+    /// The WebSocket.
+    pub signal: Option<u64>
+    /// Tells a replaced WebSocket apart from the one that took over.
+    pub connection: u32
+    pub signal_lost_at: Option<u64>
+    pub resume_token: str
+    pub limit: RateLimit
+
+    /// Participants this one has been told about.
+    pub sees: Set<u32>
+    pub auto_subscribe: mk.proto.AutoSubscribe
+    pub delivery: mk.proto.Delivery
+    pub demands: Map<u32, Demand>
+    pub sub: Subscriber
+    /// 0 for none.
+    pub publisher: u64
+    pub clock: SenderClock
+    pub tracks: Vec<u32>
+    pub quality: mk.proto.ConnectionQuality
+}
+
+pub struct Waiting {
+    pub key: u32
+    pub claims: mk.proto.Claims
+    pub auto_subscribe: mk.proto.AutoSubscribe
+    pub delivery: mk.proto.Delivery
+    pub signal: u64
+    pub since: u64
+}
+
+pub struct Room {
+    pub key: u64
+    pub name: str
+    pub sid: str
+    pub config: mk.proto.RoomConfig
+    pub created_at: u64
+    pub stage: mk.proto.Stage
+    pub spotlight: Option<str>
+
+    pub people: Table<Participant>
+    pub by_identity: std.SecureMap<str, u32>
+    pub waiting: Vec<Waiting>
+    pub banned: std.SecureMap<str, ()>
+    pub social: Social
+    /// Numbers participants and tracks.
+    pub next_key: u32
+
+    pub tracks: Table<Track>
+    pub peers: Table<Peer>
+    /// Connections with work for the next flush.
+    pub dirty: Vec<u64>
+    pub scratch: Vec<mk.rtc.Event>
+    pub keyframes: Vec<(u32, u8)>
+    pub media: MediaState
+
+    pub count_changed: bool
+    pub idle_since: u64
+    pub ever_joined: bool
+    pub ending: bool
+    pub closed: bool
+    /// Waits for `flush`.
+    pub touched: bool
+}
+
+fn refuse<T>(reason: str) -> T fails { mk.proto.Refusal } { fail mk.proto.Refusal { reason: reason.clone() } }
+
+/// Microseconds from `then` to `now`, 0 when `then` is later.
+@inline fn since(then: u64, now: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+/// What a role allows, adjusted by explicit grants.
+fn permissions_for(role: mk.proto.Role, g: mk.proto.Grants) -> mk.proto.Permissions {
+    let sources: Vec<mk.proto.TrackSource> = if !(g.can_publish ?? role.is_stage()) {
+        []
+    } else if g.can_publish_sources is .Some(s) {
+        s.clone()
+    } else {
+        [.Camera, .Microphone, .ScreenShare, .ScreenShareAudio]
+    }
+    mk.proto.Permissions {
+        can_publish: !sources.is_empty(),
+        can_publish_sources: move sources,
+        can_subscribe: g.can_subscribe ?? true,
+        can_publish_data: g.can_publish_data ?? role.is_stage(),
+        can_update_metadata: g.can_update_metadata ?? false,
+        can_moderate: g.room_admin || role.can_moderate(),
+        can_record: g.room_record,
+    }
+}
+
+fn check_metadata(metadata: Option<str>, attributes: Map<str, str>) fails { mk.proto.Refusal } {
+    let size: u64 = if metadata is .Some(m) { m.len() } else { 0 }
+    attributes.for_each { k, v => size += k.len() + v.len() }
+    if size > MAX_METADATA || attributes.len() > MAX_ATTRIBUTES { refuse<()>("metadata is too large")? }
+}
+
+/// The same entries in the order the Rust server lists them.
+fn in_order(attributes: Map<str, str>) -> Map<str, str> {
+    let keys = attributes.keys()
+    keys.sort()
+    let out: Map<str, str> = Map.new()
+    for k in keys { if attributes.get_cloned(k) is .Some(v) { out.insert(k.clone(), v.clone()) } }
+    out
+}
+
+fn length_in_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// Names as the Rust server logs them.
+priv fn role_name(r: mk.proto.Role) -> str {
+    match r {
+        .Attendee => "Attendee",
+        .Speaker => "Speaker",
+        .CoHost => "CoHost",
+        .Host => "Host",
+    }
+}
+
+priv fn reason_name(r: mk.proto.DisconnectReason) -> str {
+    let json = std.json.encode(r)
+    "${std.text.upper(json[1..2])}${json[2..json.len() - 1]}"
+}
+
+pub fn Room.new(mut cx: Ctx, key: u64, move name: str, move config: mk.proto.RoomConfig) -> Room needs { std.sys.Clock, mk.native.Crypto } {
+    let backstage = config.kind == .Webinar && config.start_backstage
+    let r = Room {
+        key, name: move name, sid: mk.proto.new_id("RM"), config: move config, created_at: mk.proto.now_ms(),
+        stage: if backstage { .Backstage } else { .Live }, spotlight: .None,
+        people: Table.new(), by_identity: std.SecureMap.with_key(cx.hash_key), waiting: [],
+        banned: std.SecureMap.with_key(cx.hash_key), social: Social.new(), next_key: 1,
+        tracks: Table.new(), peers: Table.new(), dirty: [], scratch: [], keyframes: [], media: MediaState.new(),
+        count_changed: false, idle_since: cx.now, ever_joined: false, ending: false, closed: false, touched: false,
+    }
+    cx.info("room created", [("room", cx.quoted(r.name))])
+    r.emit(mut cx, .RoomStarted, .None, .None)
+    r
+}
+
+pub fn Room.info(r: Room) -> mk.proto.RoomInfo {
+    let participants: u32 = 0
+    let attendees: u32 = 0
+    for p in r.people.items {
+        if p.grants.hidden { continue }
+        participants += 1
+        if p.role == .Attendee { attendees += 1 }
+    }
+    mk.proto.RoomInfo {
+        sid: r.sid.clone(),
+        name: r.name.clone(),
+        kind: r.config.kind,
+        stage: r.stage,
+        metadata: r.config.metadata.clone(),
+        created_at: r.created_at,
+        max_participants: r.config.max_participants,
+        participant_count: participants,
+        attendee_count: attendees,
+        locked: r.config.locked,
+        waiting_room: r.config.waiting_room,
+        chat_enabled: r.config.chat_enabled,
+        chat_slow_mode: r.config.chat_slow_mode,
+        recording: false,
+        spotlight: r.spotlight.clone(),
+        hls_url: .None,
+    }
+}
+
+fn Room.person_info(r: Room, p: Participant) -> mk.proto.ParticipantInfo {
+    let tracks: Vec<mk.proto.TrackInfo> = Vec.with_capacity(p.tracks.len())
+    for k in p.tracks { if r.tracks.at(k.to_u64()) is .Some(i) { tracks.push(r.tracks.items[i].info()) } }
+    mk.proto.ParticipantInfo {
+        sid: p.sid.clone(),
+        identity: p.identity.clone(),
+        name: p.name.clone(),
+        metadata: p.metadata.clone(),
+        attributes: p.attributes.clone(),
+        role: p.role,
+        permissions: p.permissions.clone(),
+        joined_at: p.joined_at,
+        hidden: p.grants.hidden,
+        hand_raised_at: p.hand_raised_at,
+        tracks: move tracks,
+    }
+}
+
+/// Sorts people by when they came. Several can come within one millisecond, and everyone must
+/// still see them in the same order.
+priv fn Room.infos_in_order(r: Room, move places: Vec<u64>) -> Vec<mk.proto.ParticipantInfo> {
+    places.sort_by { a, b =>
+        let (x, y) = (r.people.items[a].joined_at, r.people.items[b].joined_at)
+        if x != y { x.cmp(y) } else { r.people.items[a].key.cmp(r.people.items[b].key) }
+    }
+    [r.person_info(r.people.items[i]) for i in places]
+}
+
+pub fn Room.participants(r: Room) -> Vec<mk.proto.ParticipantInfo> { r.infos_in_order([i for i in 0..r.people.len()]) }
+
+/// Position of a participant that is known to be here.
+@inline fn Room.person(r: Room, key: u32) -> u64 { r.people.at(key.to_u64()) ?? std.u64.MAX }
+
+/// Whether anyone wants webhook events of this room.
+fn Room.is_hooked(r: Room, cx: Ctx) -> bool { cx.config.hooks_on || r.config.webhook_url.is_some() }
+
+fn Room.emit(
+    r: Room, mut cx: Ctx, event: mk.proto.WebhookKind,
+    move participant: Option<mk.proto.ParticipantInfo>, move track: Option<mk.proto.TrackInfo>,
+) needs { std.sys.Clock, mk.native.Crypto } {
+    if !r.is_hooked(cx) { return }
+    cx.hooks.push(Hook {
+        event: mk.proto.WebhookEvent {
+            id: mk.proto.new_id("EV"), event, created_at: mk.proto.now_ms(), room: r.info(),
+            participant: move participant, track: move track, recording: .None,
+        },
+        url: r.config.webhook_url.clone(),
+    })
+}
+
+/// An event about one participant.
+fn Room.emit_about(
+    r: Room, mut cx: Ctx, event: mk.proto.WebhookKind, key: u32, move track: Option<mk.proto.TrackInfo>,
+) needs { std.sys.Clock, mk.native.Crypto } {
+    if !r.is_hooked(cx) { return }
+    r.emit(mut cx, event, .Some(r.person_info(r.people.items[r.person(key)])), move track)
+}
+
+// -------------------------------------------------------------------- telling people
+
+/// To one participant.
+fn Room.tell(r: Room, mut cx: Ctx, key: u32, m: mk.proto.ServerMessage) {
+    if r.people.at(key.to_u64()) is .Some(i) && r.people.items[i].signal is .Some(conn) { cx.tell(conn, m) }
+}
+
+/// To everyone `wants` picks. The text is made once.
+fn Room.tell_if(r: Room, mut cx: Ctx, m: mk.proto.ServerMessage, wants: Participant -> bool) {
+    let conns: Vec<u64> = []
+    for p in r.people.items { if p.signal is .Some(conn) && wants(p) { conns.push(conn) } }
+    if !conns.is_empty() { cx.out.push(.Text { conns: move conns, text: std.json.encode(m) }) }
+}
+
+fn Room.broadcast(r: Room, mut cx: Ctx, m: mk.proto.ServerMessage) { r.tell_if(mut cx, m, { _ => true }) }
+
+/// To everyone who has been told about `about`, and to `about` itself.
+fn Room.broadcast_about(r: Room, mut cx: Ctx, about: u32, m: mk.proto.ServerMessage) {
+    r.tell_if(mut cx, m, { p => p.key == about || p.sees.contains(about) })
+}
+
+fn Room.room_updated(r: Room, mut cx: Ctx) { r.broadcast(mut cx, .RoomUpdated(r.info())) }
+
+// -------------------------------------------------------------------- joining
+
+pub fn Room.join(mut r: Room, mut cx: Ctx, conn: u64, move claims: mk.proto.Claims, options: JoinOptions) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    if r.closed {
+        cx.out.push(.JoinGone(conn))
+        return
+    }
+    let identity = claims.sub.clone()
+    if identity.is_empty() || identity.len() > 256 { return cx.out.push(.Refused { conn, reason: .InvalidToken }) }
+
+    let present = r.by_identity.get_cloned(identity)
+    if options.resume is .Some(token) && present is .Some(key) && r.people.items[r.person(key)].resume_token == token {
+        return r.resume(mut cx, key, conn)
+    }
+    if options.resume_only { return cx.out.push(.Refused { conn, reason: .InvalidToken }) }
+
+    let usual = if claims.grants.room_admin { mk.proto.Role.CoHost } else { mk.proto.Role.default_for(r.config.kind) }
+    let role = claims.grants.role ?? usual
+    claims.grants.role = .Some(role)
+    let moderator = permissions_for(role, claims.grants).can_moderate
+    if r.banned.contains(identity) { return cx.out.push(.Refused { conn, reason: .Banned }) }
+    if r.config.locked && !moderator { return cx.out.push(.Refused { conn, reason: .RoomLocked }) }
+    let max = r.config.max_participants
+    if max > 0 && !moderator && present.is_none() && r.people.len() >= max {
+        return cx.out.push(.Refused { conn, reason: .RoomFull })
+    }
+    if (try check_metadata(claims.metadata, claims.attributes)).is_err() {
+        return cx.out.push(.Refused { conn, reason: .InvalidToken })
+    }
+
+    let key = r.next_key
+    r.next_key += 1
+    cx.out.push(.Joined { conn, room: r.key, participant: key, connection: 1 })
+    let waits = r.config.waiting_room && !moderator && !claims.grants.skip_waiting_room
+    let entry = Waiting {
+        key, claims: move claims, auto_subscribe: options.auto_subscribe, delivery: options.delivery,
+        signal: conn, since: mk.proto.now_ms(),
+    }
+    if waits {
+        if r.place_in_line(identity) is .Some(at) {
+            cx.goodbye(r.waiting[at].signal, .DuplicateIdentity, .None)
+            let _ = r.waiting.try_remove(at)
+        }
+        cx.tell(conn, .Waiting)
+        r.waiting.push(move entry)
+        r.waiting_changed(mut cx)
+        return
+    }
+    r.admit(mut cx, move entry)
+}
+
+priv fn Room.resume(mut r: Room, mut cx: Ctx, key: u32, conn: u64) needs { std.sys.Clock } {
+    let i = r.person(key)
+    // The new WebSocket takes over. The old one is of no more use.
+    if r.people.items[i].signal is .Some(old) { cx.out.push(.Close(old)) }
+    r.people.items[i].connection += 1
+    r.people.items[i].signal = .Some(conn)
+    r.people.items[i].signal_lost_at = .None
+    cx.out.push(.Joined { conn, room: r.key, participant: key, connection: r.people.items[i].connection })
+    cx.tell(conn, .Joined(r.joined_state(cx, key, true)))
+    // Repeat what may have been lost while the socket was down.
+    if r.people.items[i].sub.pending_offer() is .Some(offer) { cx.tell(conn, offer) }
+    r.send_slots(mut cx, key)
+}
+
+fn Room.admit(mut r: Room, mut cx: Ctx, move w: Waiting) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let Waiting { key, claims, auto_subscribe, delivery, signal, .. } = move w
+    let mk.proto.Claims { sub: identity, name, metadata, attributes, grants, .. } = move claims
+    if r.by_identity.get_cloned(identity) is .Some(old) { r.leave(mut cx, old, .DuplicateIdentity, .None) }
+    let role = grants.role ?? mk.proto.Role.default_for(r.config.kind)
+    let permissions = permissions_for(role, grants)
+    let shown: str = if name is .Some(n) && !n.trim().is_empty() { n.clone() } else { identity.clone() }
+    let direct = permissions.can_publish || delivery == .Webrtc
+    let hidden = grants.hidden
+    let p = Participant {
+        key,
+        sid: mk.proto.new_id("PA"),
+        identity: identity.clone(),
+        name: move shown,
+        metadata: move metadata,
+        attributes: in_order(attributes),
+        role,
+        grants: move grants,
+        permissions: move permissions,
+        joined_at: mk.proto.now_ms(),
+        hand_raised_at: .None,
+        signal: .Some(signal),
+        connection: 1,
+        signal_lost_at: .None,
+        resume_token: "${mk.proto.new_id("RT")}${mk.proto.new_id("")}",
+        limit: RateLimit.new(40.0, 10.0),
+        sees: Set.new(),
+        auto_subscribe,
+        delivery: if direct { .Webrtc } else { .Hls },
+        demands: Map.new(),
+        sub: Subscriber.none(),
+        publisher: 0,
+        clock: SenderClock.new(),
+        tracks: [],
+        quality: .Excellent,
+    }
+    cx.info("joined", [("room", cx.quoted(r.name)), ("identity", cx.quoted(identity)), ("role", role_name(role))])
+    r.by_identity.insert(move identity, key)
+    r.people.insert(key.to_u64(), move p)
+    cx.participants += 1
+    r.ever_joined = true
+    r.count_changed = true
+
+    // The first message carries everyone already here, so mark them as seen first.
+    let i = r.person(key)
+    for t in 0..r.people.len() {
+        if r.can_see(r.people.items[i], r.people.items[t]) {
+            let seen = r.people.items[t].key
+            let _ = r.people.items[i].sees.insert(seen)
+        }
+    }
+    cx.tell(signal, .Joined(r.joined_state(cx, key, false)))
+    r.sync_visibility_of(mut cx, key)
+    if direct { r.start_subscriber(mut cx, key) }
+    if !hidden { r.emit_about(mut cx, .ParticipantJoined, key, .None) }
+}
+
+priv fn Room.set_delivery(mut r: Room, mut cx: Ctx, key: u32, delivery: mk.proto.Delivery) needs { std.sys.Net, mk.native.Crypto } fails { mk.proto.Refusal } {
+    let i = r.person(key)
+    if r.people.items[i].delivery == delivery { return }
+    if delivery == .Hls && r.people.items[i].permissions.can_publish { refuse<()>("speakers can't watch over HLS")? }
+    r.people.items[i].delivery = delivery
+    // For HLS this only closes the old connection.
+    r.start_subscriber(mut cx, key)
+}
+
+priv fn Room.joined_state(r: Room, cx: Ctx, key: u32, resumed: bool) -> mk.proto.JoinedState needs { std.sys.Clock } {
+    let p: view Participant = r.people.items[r.person(key)]
+    let moderator = p.permissions.can_moderate
+    let others: Vec<u64> = []
+    for k in p.sees.items_view() { if r.people.at(k.to_u64()) is .Some(i) { others.push(i) } }
+    mk.proto.JoinedState {
+        room: r.info(),
+        me: r.person_info(p),
+        participants: r.infos_in_order(move others),
+        resume_token: p.resume_token.clone(),
+        resumed,
+        delivery: p.delivery,
+        ice_servers: mk.proto.ice_servers_for(cx.config, p.identity, mk.proto.now_secs()),
+        codecs: r.config.codecs.clone(),
+        ping_interval: PING_INTERVAL,
+        server_time: mk.proto.now_ms(),
+        chat: r.social.chat_for(p.identity),
+        questions: r.social.questions(moderator),
+        polls: r.social.polls(moderator),
+        recordings: [],
+        waiting: if moderator { r.waiting_list() } else { [] },
+    }
+}
+
+pub fn Room.signal_lost(mut r: Room, mut cx: Ctx, key: u32, connection: u32) {
+    if r.waiting.find_index({ w => w.key == key }) is .Some(at) {
+        let _ = r.waiting.try_remove(at)
+        r.waiting_changed(mut cx)
+    } else if r.people.at(key.to_u64()) is .Some(i) && r.people.items[i].connection == connection {
+        r.people.items[i].signal = .None
+        if r.people.items[i].signal_lost_at.is_none() { r.people.items[i].signal_lost_at = .Some(cx.now) }
+    }
+}
+
+// -------------------------------------------------------------------- messages
+
+pub fn Room.on_client(mut r: Room, mut cx: Ctx, key: u32, connection: u32, e: mk.proto.ClientEnvelope) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    if r.waiting.find_index({ w => w.key == key }) is .Some(at) {
+        if e.message is .Leave {
+            cx.goodbye(r.waiting[at].signal, .ClientLeft, .None)
+            let _ = r.waiting.try_remove(at)
+            r.waiting_changed(mut cx)
+        } else if e.message is .Ping(t) {
+            cx.tell(r.waiting[at].signal, .Pong(t))
+        }
+        return
+    }
+    let .Some(i) = r.people.at(key.to_u64()) else { return }
+    if r.people.items[i].connection != connection { return }
+    if e.message is .Ping(t) { return r.tell(mut cx, key, .Pong(t)) }
+    if e.message is .Leave { return r.leave(mut cx, key, .ClientLeft, .None) }
+    let result = try r.handle(mut cx, key, e.message)
+    if e.id is .Some(id) {
+        let m: mk.proto.ServerMessage = match result {
+            .Ok(created) => .Ack { id, error: .None, created: created.clone() },
+            .Err(refusal) => .Ack { id, error: .Some(refusal.reason.clone()), created: .None },
+        }
+        r.tell(mut cx, key, m)
+    }
+    r.close_if_ending(mut cx)
+}
+
+/// Returns the id of anything that was made.
+priv fn Room.handle(mut r: Room, mut cx: Ctx, key: u32, m: mk.proto.ClientMessage) -> Option<str> needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } fails { mk.proto.Refusal } {
+    let i = r.person(key)
+    let chatty = match m {
+        .Chat { .. } => true,
+        .React(_) => true,
+        .RaiseHand(_) => true,
+        .AskQuestion { .. } => true,
+        .UpvoteQuestion { .. } => true,
+        .VotePoll { .. } => true,
+        .UpdateSelf { .. } => true,
+        _ => false,
+    }
+    if chatty && !r.people.items[i].limit.allow(cx.now) { refuse<()>("slow down")? }
+
+    match m {
+        .Join { .. } => refuse<()>("already joined")?,
+        .Ping(_) => (),
+        .Leave => (),
+        .Publish { sdp, tracks, fresh } => r.on_publish(mut cx, key, sdp, tracks, fresh)?,
+        .Unpublish(sid) => {
+            let track = r.own_track(key, sid)?
+            r.unpublish(mut cx, track)
+        },
+        .SetMuted { sid, muted } => {
+            let track = r.own_track(key, sid)?
+            r.set_muted(mut cx, track, muted)
+        },
+        .Answer { offer_id, sdp } => r.on_answer(mut cx, key, offer_id, sdp)?,
+        .RestartIce(fresh) => r.restart_subscriber(mut cx, key, fresh),
+        .SetDelivery(delivery) => r.set_delivery(mut cx, key, delivery)?,
+        .Candidate { target, candidate } => r.on_candidate(key, target, candidate),
+        .Subscriptions(tracks) => r.on_subscriptions(key, tracks),
+        .SendData { topic, payload, to } => {
+            if !r.people.items[i].permissions.can_publish_data { refuse<()>("you may not send data")? }
+            if payload.len() > 64 * 1024 { refuse<()>("data messages are limited to 48 KB")? }
+            r.send_data(mut cx, .Some(key), topic, payload, to)
+        },
+        .Chat { text, to } => return r.chat(mut cx, key, text, to)?,
+        .React(emoji) => {
+            if emoji.is_empty() || length_in_chars(emoji) > 16 { refuse<()>("invalid reaction")? }
+            r.broadcast(mut cx, .Reaction { from: r.people.items[i].identity.clone(), emoji: emoji.clone() })
+        },
+        .RaiseHand(raised) => r.set_hand(mut cx, key, raised),
+        .AskQuestion { text, anonymous } => {
+            let id = r.social.ask(r.people.items[i].identity, r.people.items[i].name, text, anonymous)?
+            r.question_changed(mut cx, id)
+            return .Some(id)
+        },
+        .UpvoteQuestion { question_id, upvoted } => {
+            r.social.upvote(r.people.items[i].identity, question_id, upvoted)?
+            r.question_changed(mut cx, question_id)
+        },
+        .VotePoll { poll_id, choices } => {
+            r.social.vote(r.people.items[i].identity, poll_id, choices)?
+            r.poll_changed(mut cx, poll_id)
+        },
+        .UpdateSelf { name, metadata, attributes } => r.update_self(mut cx, key, name, metadata, attributes)?,
+        .Moderate(action) => return r.moderate(mut cx, .Some(key), action)?,
+    }
+    .None
+}
+
+priv fn Room.chat(mut r: Room, mut cx: Ctx, key: u32, text: str, to: Option<str>) -> Option<str> needs { std.sys.Clock, mk.native.Crypto } fails { mk.proto.Refusal } {
+    let i = r.person(key)
+    let moderator = r.people.items[i].permissions.can_moderate
+    if !r.config.chat_enabled && !moderator { refuse<()>("chat is off")? }
+    let target: Option<u32> = .None
+    if to is .Some(name) {
+        target = r.by_identity.get_cloned(name)
+        let .Some(other) = target else { return refuse("no such participant")? }
+        // Attendees can't discover each other, but they can write to the stage.
+        if !r.people.items[i].sees.contains(other) && !r.people.items[r.person(other)].sees.contains(key) {
+            refuse<()>("no such participant")?
+        }
+    }
+    let slow: u32 = if moderator { 0 } else { r.config.chat_slow_mode }
+    let message = r.social.add_chat(r.people.items[i].identity, r.people.items[i].name, text, to, slow, cx.now)?
+    let id = message.id.clone()
+    r.tell_if(mut cx, .Chat(move message), { p => target.is_none() || p.key == key || target == .Some(p.key) })
+    .Some(id)
+}
+
+priv fn Room.update_self(
+    mut r: Room, mut cx: Ctx, key: u32, name: Option<str>, metadata: Option<str>, attributes: Option<Map<str, str>>,
+) fails { mk.proto.Refusal } {
+    let i = r.person(key)
+    if !r.people.items[i].permissions.can_update_metadata { refuse<()>("you may not change your details")? }
+    let changes: Map<str, str> = if attributes is .Some(a) { in_order(a) } else { Map.new() }
+    check_metadata(metadata, changes)?
+    if name is .Some(n) {
+        let n = n.trim()
+        if n.is_empty() || length_in_chars(n) > 128 { refuse<()>("invalid name")? }
+        r.people.items[i].name = move n
+    }
+    if metadata is .Some(_) { r.people.items[i].metadata = metadata.clone() }
+    let mine = r.people.items[i].attributes.clone()
+    changes.for_each { k, v =>
+        // An empty value removes the attribute.
+        if v.is_empty() {
+            let _ = mine.remove(k)
+        } else if mine.len() < MAX_ATTRIBUTES {
+            mine.insert(k.clone(), v.clone())
+        }
+    }
+    r.people.items[i].attributes = in_order(mine)
+    r.participant_updated(mut cx, key)
+}
+
+priv fn Room.own_track(r: Room, key: u32, sid: str) -> u32 fails { mk.proto.Refusal } {
+    for t in r.people.items[r.person(key)].tracks {
+        if r.tracks.at(t.to_u64()) is .Some(i) && r.tracks.items[i].sid == sid { return t }
+    }
+    refuse("no such track")?
+}
+
+pub fn Room.send_data(r: Room, mut cx: Ctx, from: Option<u32>, topic: Option<str>, payload: str, to: Vec<str>) {
+    let identity: Option<str> = if from is .Some(k) { .Some(r.people.items[r.person(k)].identity.clone()) } else { .None }
+    r.tell_if(mut cx, .Data { from: move identity, topic: topic.clone(), payload: payload.clone() }, { p =>
+        from != .Some(p.key) && (to.is_empty() || to.contains(p.identity))
+    })
+}
+
+fn Room.set_hand(mut r: Room, mut cx: Ctx, key: u32, raised: bool) needs { std.sys.Clock } {
+    let i = r.person(key)
+    if r.people.items[i].hand_raised_at.is_some() == raised { return }
+    r.people.items[i].hand_raised_at = if raised { .Some(mk.proto.now_ms()) } else { .None }
+    r.participant_updated(mut cx, key)
+}
+
+fn Room.participant_updated(r: Room, mut cx: Ctx, key: u32) {
+    r.broadcast_about(mut cx, key, .ParticipantUpdated(r.person_info(r.people.items[r.person(key)])))
+}
+
+/// Moderators and the audience may see different versions.
+fn Room.question_changed(r: Room, mut cx: Ctx, id: str) {
+    for moderator in [false, true] {
+        if r.social.question(id, moderator) is .Some(q) {
+            r.tell_if(mut cx, .Question(q.clone()), { p => p.permissions.can_moderate == moderator })
+        }
+    }
+}
+
+fn Room.poll_changed(r: Room, mut cx: Ctx, id: str) {
+    for moderator in [false, true] {
+        if r.social.poll(id, moderator) is .Some(poll) {
+            r.tell_if(mut cx, .Poll(poll.clone()), { p => p.permissions.can_moderate == moderator })
+        }
+    }
+}
+
+// -------------------------------------------------------------------- visibility
+
+priv fn Room.can_see(r: Room, viewer: Participant, target: Participant) -> bool {
+    if viewer.key == target.key || target.grants.hidden { return false }
+    if r.config.kind == .Meeting || viewer.permissions.can_moderate { return true }
+    // In a webinar the audience is only a number, and sees nothing until it goes live.
+    target.role.is_stage() && (viewer.role.is_stage() || r.stage == .Live)
+}
+
+/// Changes whether `viewer` knows `target`. True if that is a change.
+priv fn Room.sync_pair(mut r: Room, v: u64, t: u64, should: bool) -> bool {
+    let (viewer, target) = (r.people.items[v].key, r.people.items[t].key)
+    if should == r.people.items[v].sees.contains(target) { return false }
+    if should {
+        let _ = r.people.items[v].sees.insert(target)
+    } else {
+        let _ = r.people.items[v].sees.remove(target)
+        for k in 0..r.people.items[t].tracks.len() {
+            let track = r.people.items[t].tracks[k]
+            r.withdraw_track(viewer, track)
+        }
+    }
+    let _ = r.media.refresh.insert(viewer)
+    true
+}
+
+/// Tells everyone who should know `target` about it, and everyone who shouldn't that it is gone.
+fn Room.sync_visibility_of(mut r: Room, mut cx: Ctx, target: u32) {
+    let t = r.person(target)
+    let joined: Vec<u64> = []
+    let left: Vec<u64> = []
+    for v in 0..r.people.len() {
+        let should = r.can_see(r.people.items[v], r.people.items[t])
+        if r.sync_pair(v, t, should) && r.people.items[v].signal is .Some(conn) {
+            if should { joined.push(conn) } else { left.push(conn) }
+        }
+    }
+    if !joined.is_empty() {
+        let m = mk.proto.ServerMessage.ParticipantJoined(r.person_info(r.people.items[t]))
+        cx.out.push(.Text { conns: move joined, text: std.json.encode(m) })
+    }
+    if !left.is_empty() {
+        let m = mk.proto.ServerMessage.ParticipantLeft(r.people.items[t].identity.clone())
+        cx.out.push(.Text { conns: move left, text: std.json.encode(m) })
+    }
+}
+
+fn Room.sync_visibility_for(mut r: Room, mut cx: Ctx, viewer: u32) {
+    let v = r.person(viewer)
+    for t in 0..r.people.len() {
+        let should = r.can_see(r.people.items[v], r.people.items[t])
+        if !r.sync_pair(v, t, should) { continue }
+        if should {
+            r.tell(mut cx, viewer, .ParticipantJoined(r.person_info(r.people.items[t])))
+        } else {
+            r.tell(mut cx, viewer, .ParticipantLeft(r.people.items[t].identity.clone()))
+        }
+    }
+}
+
+// -------------------------------------------------------------------- leaving
+
+fn Room.leave(mut r: Room, mut cx: Ctx, key: u32, reason: mk.proto.DisconnectReason, move message: Option<str>) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let .Some(i) = r.people.at(key.to_u64()) else { return }
+    if r.people.items[i].signal is .Some(conn) { cx.goodbye(conn, reason, move message) }
+    r.people.items[i].signal = .None
+    for k in r.people.items[i].tracks.clone() { r.unpublish(mut cx, k) }
+    let identity = r.people.items[i].identity.clone()
+    cx.info("left", [("room", cx.quoted(r.name)), ("identity", cx.quoted(identity)), ("reason", reason_name(reason))])
+    let told = !r.people.items[i].grants.hidden && r.is_hooked(cx)
+    let info: Option<mk.proto.ParticipantInfo> = if told { .Some(r.person_info(r.people.items[i])) } else { .None }
+    let (publisher, subscriber) = (r.people.items[i].publisher, r.people.items[i].sub.peer)
+    let _ = r.people.remove(key.to_u64())
+    let _ = r.by_identity.remove(identity)
+    if publisher != 0 { r.close_peer(mut cx, publisher) }
+    if subscriber != 0 { r.close_peer(mut cx, subscriber) }
+    r.release_slots(key)
+    cx.participants -= 1
+    r.count_changed = true
+    r.idle_since = cx.now
+
+    let conns: Vec<u64> = []
+    for o in mut r.people.items { if o.sees.remove(key) && o.signal is .Some(conn) { conns.push(conn) } }
+    if !conns.is_empty() {
+        let m = mk.proto.ServerMessage.ParticipantLeft(identity.clone())
+        cx.out.push(.Text { conns: move conns, text: std.json.encode(m) })
+    }
+    if !r.closed && r.spotlight is .Some(who) && who == identity { r.set_spotlight(mut cx, .None) }
+    if told { r.emit(mut cx, .ParticipantLeft, move info, .None) }
+}
+
+pub fn Room.close(mut r: Room, mut cx: Ctx, reason: mk.proto.DisconnectReason) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    if r.closed { return }
+    cx.info("room closed", [("room", cx.quoted(r.name)), ("reason", reason_name(reason))])
+    r.closed = true
+    for w in r.waiting { cx.goodbye(w.signal, reason, .None) }
+    r.waiting.clear()
+    while r.people.len() > 0 {
+        let key = r.people.items[0].key
+        r.leave(mut cx, key, reason, .None)
+    }
+    cx.out.push(.RoomClosed { room: r.key, name: r.name.clone() })
+    r.stage = .Ended
+    r.emit(mut cx, .RoomFinished, .None, .None)
+}
+
+fn Room.close_if_ending(mut r: Room, mut cx: Ctx) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    if r.ending {
+        r.ending = false
+        r.close(mut cx, .RoomEnded)
+    }
+}
+
+/// Timeouts that end a participant's session or the room.
+priv fn Room.check_timeouts(mut r: Room, mut cx: Ctx) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    if r.closed { return }
+    let gone: Vec<u32> = []
+    for p in r.people.items {
+        if p.signal_lost_at is .Some(t) && since(t, cx.now) > cx.config.reconnect_grace_us { gone.push(p.key) }
+    }
+    for key in gone { r.leave(mut cx, key, .ConnectionLost, .None) }
+    // Hidden participants don't keep a room open.
+    if r.waiting.is_empty() && r.people.items.all({ p => p.grants.hidden }) {
+        let limit = if r.ever_joined { r.config.departure_timeout } else { r.config.empty_timeout }
+        if since(r.idle_since, cx.now) > limit.to_u64() * 1_000_000 { r.close(mut cx, .RoomEnded) }
+    } else {
+        r.idle_since = cx.now
+    }
+}
+
+// -------------------------------------------------------------------- periodic
+
+pub fn Room.tick(mut r: Room, mut cx: Ctx) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    r.media_tick(mut cx)
+    r.check_timeouts(mut cx)
+    if r.count_changed {
+        r.count_changed = false
+        if r.config.kind == .Webinar {
+            let info = r.info()
+            r.broadcast(mut cx, .ParticipantCount { participants: info.participant_count, attendees: info.attendee_count })
+        }
+    }
+}
+
+pub fn Room.on_packet(mut r: Room, mut cx: Ctx, move packet: Packet) needs { std.sys.Net, mk.native.Crypto } {
+    let peer = packet.peer
+    let at = packet.at
+    let .Some(i) = r.peers.at(peer) else { return }
+    let events = std.mem.take(mut r.scratch)
+    r.peers.items[i].receive(mut cx, move packet, mut events)
+    r.on_events(mut cx, peer, events, at)
+    events.clear()
+    r.scratch = move events
+}
+
+/// `entry` is the time the timer was set to.
+pub fn Room.on_timer(mut r: Room, mut cx: Ctx, peer: u64, entry: u64) needs { std.sys.Net, mk.native.Crypto } {
+    if r.peers.at(peer) is .Some(i) && r.peers.items[i].timer_due(mut cx, entry) { r.poll_peer(mut cx, peer) }
+}

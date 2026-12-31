@@ -1,0 +1,115 @@
+namespace mk.server
+
+const SECRET: str = "0123456789abcdef0123456789abcdef"
+
+priv fn message_of(vars: [(str, str)]) -> str {
+    let .Some(e) = (try Config.from_vars(vars, true)).err() else { return "" }
+    e.message.clone()
+}
+
+test "keys are required and must be strong" {
+    assert (try Config.from_vars([], false)).is_err()
+    assert (try Config.from_vars([("MEETKIT_KEYS", "k:short")], false)).is_err()
+    let c = Config.from_vars([("MEETKIT_KEYS", "a:$SECRET, b:${SECRET}x")], false)?
+    assert c.keys.len() == 2 && c.keys[1].key == "b" && c.keys[1].secret.len() == 33
+    let d = Config.from_vars([], true)?
+    assert d.keys[0].key == "devkey" && d.keys[0].secret == "secret"
+    assert message_of([("MEETKIT_KEYS", "a")]) == "MEETKIT_KEYS must be key:secret"
+}
+
+test "defaults" {
+    let c = Config.from_vars([], true)?
+    assert "${c.bind}" == "0.0.0.0:7880"
+    assert c.udp_bind is .Some(u) && u.port() == 7882
+    assert c.tcp_bind is .Some(t) && t.port() == 7881
+    assert c.auto_create && c.workers == 0 && c.stun_server.is_none() && c.warnings.len() == 1
+}
+
+test "Railway is detected" {
+    let c = Config.from_vars([
+        ("MEETKIT_KEYS", "a:$SECRET"),
+        ("PORT", "8080"),
+        ("RAILWAY_ENVIRONMENT_NAME", "production"),
+        ("RAILWAY_TCP_PROXY_DOMAIN", "roundhouse.proxy.rlwy.net"),
+        ("RAILWAY_TCP_PROXY_PORT", "11105"),
+        ("RAILWAY_TCP_APPLICATION_PORT", "7000"),
+    ], false)?
+    assert c.bind.port() == 8080
+    assert c.tcp_bind is .Some(t) && t.port() == 7000
+    assert c.tcp_advertise_host == .Some("roundhouse.proxy.rlwy.net:11105")
+    assert c.stun_server == .Some("stun.cloudflare.com:3478")
+}
+
+test "a public IP covers both transports and UDP can be turned off" {
+    let c = Config.from_vars([("MEETKIT_PUBLIC_IP", "1.2.3.4")], true)?
+    assert c.udp_advertise_hosts == ["1.2.3.4:7882"]
+    assert c.tcp_advertise_host == .Some("1.2.3.4:7881")
+    assert c.stun_server.is_none()
+    let d = Config.from_vars([
+        ("MEETKIT_PUBLIC_IP", "1.2.3.4"), ("MEETKIT_UDP_PORT", "off"), ("MEETKIT_TCP_ADVERTISE", "1.2.3.4:443"),
+    ], true)?
+    assert d.udp_bind.is_none() && d.udp_advertise_hosts.is_empty()
+    assert d.tcp_advertise_host == .Some("1.2.3.4:443")
+    let six = Config.from_vars([("MEETKIT_PUBLIC_IP", "2001:db8::1")], true)?
+    assert six.udp_advertise_hosts == ["[2001:db8::1]:7882"]
+}
+
+test "recording storage" {
+    assert Config.from_vars([], true)?.recorder is .Some(r) && r.storage is .Local
+    assert Config.from_vars([("MEETKIT_RECORDING", "off")], true)?.recorder.is_none()
+    assert message_of([("MEETKIT_S3_BUCKET", "b")]) == "MEETKIT_S3_BUCKET also needs MEETKIT_S3_ENDPOINT"
+    let c = Config.from_vars([
+        ("MEETKIT_S3_BUCKET", "b"), ("MEETKIT_S3_ENDPOINT", "https://s3.example.com"),
+        ("MEETKIT_S3_ACCESS_KEY", "a"), ("MEETKIT_S3_SECRET_KEY", "s"), ("MEETKIT_HLS_URL", "https://cdn/hls//"),
+    ], true)?
+    let .Some(r) = c.recorder else { fail std.NotFound {} }
+    let .S3 { path_style, r#region, .. } = r.storage else { fail std.NotFound {} }
+    assert path_style && r#region == "auto"
+    assert r.hls_base == "https://cdn/hls"
+}
+
+test "roles" {
+    let c = Config.from_vars([], true)?
+    assert c.role == .All && c.compose_limit == 1
+    for role in ["rtc", "recorder"] { assert message_of([("MEETKIT_ROLE", role.clone())]).contains("MEETKIT_REDIS_URL") }
+    let rtc = Config.from_vars([("MEETKIT_ROLE", "rtc"), ("MEETKIT_REDIS_URL", "redis://localhost")], true)?
+    assert rtc.recorder is .Some(r) && r.composed_elsewhere
+    assert Config.from_vars([("MEETKIT_ROLE", "rtc"), ("MEETKIT_RECORDING", "off")], true)?.role == .Rtc
+    assert message_of([("MEETKIT_ROLE", "recorder"), ("MEETKIT_REDIS_URL", "redis://x")]).contains("isn't available")
+    assert message_of([("MEETKIT_ROLE", "both")]) == "MEETKIT_ROLE is all, rtc or recorder, not \"both\""
+    assert message_of([("MEETKIT_COMPOSE_LIMIT", "0")]).contains("from 1 to 1000")
+    assert message_of([("MEETKIT_MAX_RECORDINGS", "4")]).contains("MEETKIT_COMPOSE_LIMIT")
+}
+
+test "other settings are checked" {
+    assert message_of([("PORT", "off")]) == "PORT can't be off"
+    assert message_of([("PORT", "70000")]).starts_with("PORT")
+    assert message_of([("MEETKIT_BIND_IP", "x")]).starts_with("MEETKIT_BIND_IP")
+    assert message_of([("MEETKIT_TURN_URLS", "turn:x")]).starts_with("set both")
+    assert message_of([("MEETKIT_ICE_SERVERS", "{}")]).starts_with("MEETKIT_ICE_SERVERS")
+    let c = Config.from_vars([
+        ("MEETKIT_ICE_SERVERS", "[{\"urls\":[\"stun:a\"]}]"), ("MEETKIT_WEBHOOK_URLS", " http://a , ,http://b"),
+        ("MEETKIT_STUN_SERVER", "off"), ("MEETKIT_AUTO_CREATE", "no"), ("MEETKIT_WORKERS", " 3 "),
+    ], true)?
+    assert c.static_ice_servers[0].urls == ["stun:a"]
+    assert c.webhook_urls == ["http://a", "http://b"]
+    assert !c.auto_create && c.workers == 3 && c.stun_server.is_none()
+}
+
+test "the command line" {
+    assert Command.parse([]) is .Serve(dev) && !dev
+    assert Command.parse(["--dev"]) is .Serve(dev) && dev
+    assert Command.parse(["--what"]) is .Help
+    assert Command.parse(["render"]) is .Help
+    let .Render { from, to, options } = Command.parse(["render", "a", "b"]) else { fail std.NotFound {} }
+    assert from == "a" && to == "b" && options == "{}"
+}
+
+test "addresses are looked up" {
+    provide { std.sys.Dns.Live } {
+        assert "${resolve("127.0.0.1:80")?[0]}" == "127.0.0.1:80"
+        assert "${resolve("[::1]:80")?[0]}" == "[::1]:80"
+        assert (try resolve("127.0.0.1")).is_err()
+        assert (try resolve("nowhere.invalid:80")).is_err()
+    }
+}

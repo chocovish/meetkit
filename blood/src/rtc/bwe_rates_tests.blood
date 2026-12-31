@@ -1,0 +1,149 @@
+namespace mk.rtc
+
+priv const RT0: u64 = 9_000_000
+priv fn rms(n: u64) -> u64 { RT0 + n * 1_000 }
+
+test "no arrival rate before the first half second" {
+    let a = AckedRate {}
+    a.add(rms(0), 950)
+    a.add(rms(250), 381)
+    a.add(rms(499), 1_110)
+    assert a.estimate.is_none()
+    a.add(rms(501), 1_110)
+    assert a.estimate == .Some(39_056.0)
+}
+
+test "the arrival rate follows later windows" {
+    let a = AckedRate {}
+    a.add(rms(0), 2_500)
+    a.add(rms(250), 1_392)
+    a.add(rms(499), 4_021)
+    a.add(rms(500), 0)
+    assert a.estimate.is_some()
+    a.add(rms(550), 271)
+    a.add(rms(558), 813)
+    a.add(rms(648), 731)
+    a.add(rms(651), 900)
+    assert a.estimate == .Some(108_320.0)
+}
+
+test "a gap longer than the window keeps its remainder" {
+    let a = AckedRate {}
+    for i in 0..50u64 { a.add(rms(i * 10), 1_000) }
+    a.add(rms(501), 1_000)
+    assert a.estimate.is_some()
+    for at in [550u64, 650, 875, 925] { a.add(rms(at), 1_000) }
+    let before = a.estimate
+    a.add(rms(1_005), 1_000)
+    assert a.estimate != before
+}
+
+test "link capacity is the best probe of the last minute" {
+    let l = LinkCapacity {}
+    assert l.get(RT0).is_none()
+    l.add(10_000_000.0, RT0)
+    l.add(5_000_000.0, RT0)
+    assert l.get(RT0) == .Some(10_000_000.0)
+    l.add(15_000_000.0, RT0)
+    l.add(-std.f64.INFINITY, RT0)
+    assert l.get(RT0 + 59_000_000) == .Some(15_000_000.0)
+    assert l.get(RT0 + 61_000_000).is_none()
+}
+
+/// Sends `count` packets of `bytes`, one every `gap` us.
+priv fn send_media(mut a: AlrDetector, from: u64, count: u64, gap: u64, bytes: u64) { for i in 0..count { a.sent(bytes, from + i * gap) } }
+
+priv fn alr(estimate: f64) -> AlrDetector {
+    let a = AlrDetector {}
+    a.set_estimate(estimate)
+    a
+}
+
+test "alr credit and debt have limits" {
+    let a = alr(1_000_000.0)
+    assert a.max == 40_625 && a.ratio() == 0.0
+    a.sent(0, RT0)
+    a.sent(5_000, RT0)
+    assert a.spare == -5_000
+    a.sent(0, RT0 + 100_000)
+    assert a.spare == 3_125
+    a.sent(0, RT0 + 900_000)
+    assert a.ratio() == 1.0
+    a.set_estimate(500_000.0)
+    assert a.spare == 20_313 || a.spare == 20_312
+    a.sent(100_000, RT0 + 900_000)
+    assert a.ratio() == -1.0
+}
+
+test "silence is alr" {
+    let a = alr(1_000_000.0)
+    assert a.since.is_none()
+    a.handle(RT0)
+    a.handle(RT0 + 500_000)
+    assert a.since == .Some(RT0 + 500_000)
+}
+
+test "frequent timeouts don't change alr" {
+    let a = alr(250_000.0)
+    let b = alr(250_000.0)
+    a.sent(0, RT0)
+    b.sent(0, RT0)
+    for tick in 1..10_000u64 {
+        let now = RT0 + tick * 100
+        a.handle(now)
+        if tick % 50 == 0 {
+            a.sent(100, now)
+            b.sent(100, now)
+            assert a.spare == b.spare && a.since == b.since
+        }
+    }
+}
+
+test "alr starts with little media and ends with much" {
+    let a = alr(1_000_000.0)
+    send_media(mut a, RT0, 50, 10_000, 100)
+    assert a.since.is_some() && a.ratio() > 0.8
+    send_media(mut a, RT0 + 500_000, 50, 10_000, 10_000)
+    assert a.since.is_none() && a.ratio() < 0.5
+}
+
+test "no alr when sending at or above the target" {
+    let a = alr(1_000_000.0)
+    send_media(mut a, RT0, 100, 10_000, 812)
+    assert a.since.is_none() && a.ratio() < 0.8 && a.ratio() > -0.2
+    let fast = alr(8_250_000.0)
+    send_media(mut fast, RT0, 100, 1_115, 1_150)
+    assert fast.since.is_none()
+    let faster = alr(8_250_000.0)
+    send_media(mut faster, RT0, 100, 200, 1_150)
+    assert faster.since.is_none()
+    let bursts = alr(1_000_000.0)
+    for i in 0..100u64 { bursts.sent(if i % 10 == 0 { 50_000 } else { 5_000 }, RT0 + i * 33_000) }
+    assert bursts.since.is_none()
+}
+
+test "alr follows the estimate" {
+    let a = alr(1_000_000.0)
+    send_media(mut a, RT0, 100, 10_000, 250)
+    assert a.since.is_some()
+    a.set_estimate(300_000.0)
+    send_media(mut a, RT0 + 1_000_000, 100, 10_000, 312)
+    assert a.since.is_none()
+}
+
+test "the estimate is averaged, small changes stay quiet" {
+    let s = EstimateSmoother.new()
+    s.add(500_000.0, rms(0))
+    assert s.take() == .Some(500_000.0)
+    assert s.take().is_none()
+    s.add(1_700_000.0, rms(2_000))
+    assert s.take() == .Some(1_100_000.0)
+
+    let t = EstimateSmoother.new()
+    t.add(1_000_000.0, rms(0))
+    assert t.take() == .Some(1_000_000.0)
+    t.add(1_040_000.0, rms(100))
+    assert t.take().is_none()
+    t.add(1_040_000.0, rms(3_200))
+    assert t.take() == .Some(1_040_000.0)
+}

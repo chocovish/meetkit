@@ -1,0 +1,545 @@
+/// ICE (RFC 8445): finds out which path between us and the client works, and keeps watching it.
+///
+/// `lite` only answers connectivity checks, which is enough for a server everyone can reach. The
+/// client decides then, and a path counts as lost 15 s after its last check. Without `lite` we
+/// send checks ourselves, and may be the one who decides.
+namespace mk.rtc
+
+/// A path is alive this long after a check on it.
+priv const ICE_ALIVE: u64 = 15_000_000
+/// A path chosen within this time isn't given up for one with a lower priority.
+priv const ICE_CHOSEN: u64 = 6_000_000
+/// Between two checks of ours.
+priv const ICE_PACE: u64 = 50_000
+priv const ICE_TRIES: u64 = 9
+priv const ICE_FIRST_RETRY: u64 = 250_000
+priv const ICE_LAST_RETRY: u64 = 3_000_000
+/// How long checks wait for the client's SDP: as long as the client keeps repeating them.
+priv const ICE_EARLY_AGE: u64 = 21_500_000
+priv const ICE_MAX_PAIRS: u64 = 100
+
+pub struct IceCreds { pub ufrag: str, pub pwd: str }
+
+pub fn IceCreds.random() -> IceCreds needs { mk.native.Crypto } {
+    IceCreds { ufrag: random_token(16), pwd: random_token(22) }
+}
+
+/// Letters and digits.
+priv fn random_token(len: u64) -> str needs { mk.native.Crypto } {
+    let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let out = ""
+    let raw: [u8; 32] = [0; 32]
+    while out.len() < len {
+        mk.native.Crypto.random(mut raw)
+        for b in raw {
+            let i = (b & 63).to_u64()
+            if i < digits.len() && out.len() < len { out.push_byte(digits.byte(i) & 0x7f) }
+        }
+    }
+    out
+}
+
+priv fn random_u64() -> u64 needs { mk.native.Crypto } {
+    let raw: [u8; 8] = [0; 8]
+    mk.native.Crypto.random(mut raw)
+    std.bytes.load_u64_be(raw, 0)
+}
+
+priv fn random_u32() -> u32 needs { mk.native.Crypto } { (random_u64() >> 32).to_u32() }
+
+/// A candidate of the other side.
+pub struct IceCandidate { pub addr: std.sys.SocketAddr, pub tcp: bool, pub active: bool, pub priority: u32, pub ufrag: str }
+
+/// Reads `candidate:...`, with or without the `a=` of an SDP line. `None` for those we can't use:
+/// host names, other components, unknown protocols.
+pub fn parse_ice_candidate(line: str) -> Option<IceCandidate> {
+    let words = std.text.words_views(line)
+    if words.len() < 8 { return .None }
+    if !words[0].starts_with("candidate:") && !words[0].starts_with("a=candidate:") { return .None }
+    if words[1] != "1" || words[6] != "typ" { return .None }
+    let tcp = words[2].eq_ignore_ascii_case("tcp")
+    if !tcp && !words[2].eq_ignore_ascii_case("udp") { return .None }
+    let priority = (try std.text.parse_u64(words[3])).ok() ?? 0xffff_ffff_ffff
+    let port = (try std.text.parse_u64(words[5])).ok() ?? 0
+    if priority > 0xffff_ffff || port == 0 || port > 65_535 { return .None }
+    let .Some(ip) = (try std.sys.IpAddr.parse(words[4])).ok() else { return .None }
+    let kind: view str = words[7]
+    if kind != "host" && kind != "srflx" && kind != "prflx" && kind != "relay" { return .None }
+    let c = IceCandidate { addr: std.sys.SocketAddr.from_ip(ip, port.to_u16()), tcp, active: false, priority: priority.to_u32(), ufrag: "" }
+    let i: u64 = 8
+    while i + 1 < words.len() {
+        if words[i] == "ufrag" { c.ufrag = words[i + 1].to_owned() }
+        if words[i] == "tcptype" { c.active = words[i + 1] == "active" }
+        i += 2
+    }
+    if usable_peer(c.addr) { .Some(c) } else { .None }
+}
+
+priv fn same_bytes(a: str, b: [u8]) -> bool {
+    let x: [u8] = a
+    x == b
+}
+
+priv fn usable_peer(a: std.sys.SocketAddr) -> bool {
+    a.port() != 0 && a.ip() != std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED) && a.ip() != std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED)
+}
+
+/// Whether an address of ours can be offered: not link-local, broadcast, multicast or unspecified.
+priv fn usable_host(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v) => {
+            let b = v.bits()
+            b != 0 && b != 0xffff_ffff && b >> 16 != 0xa9fe && b >> 28 != 0xe
+        }
+        .V6(v) => v.octets()[0] != 0xff && v != std.sys.Ipv6Addr.UNSPECIFIED
+    }
+}
+
+/// One of our addresses with the priority it has among them.
+@derive(Copy)
+priv struct IceLocal { addr: std.sys.SocketAddr, base: std.sys.SocketAddr, tcp: bool, reflexive: bool, order: u32 }
+
+/// Priority of a candidate of ours (RFC 8445, 5.1.2.1). `type_pref` orders the kinds.
+@inline priv fn IceLocal.priority(l: IceLocal, type_pref: u32) -> u32 { type_pref << 24 | l.order << 8 | 255 }
+
+priv fn IceLocal.own_priority(l: IceLocal) -> u32 { l.priority(if l.reflexive { 100 } else if l.tcp { 90 } else { 126 }) }
+
+/// What the other side would give the address it sees us on.
+priv fn IceLocal.seen_priority(l: IceLocal) -> u32 { l.priority(if l.tcp { 80 } else { 110 }) }
+
+@derive(Copy)
+priv enum Nomination {
+    None
+    /// The next check says so.
+    Wanted
+    Asked
+    Done
+}
+
+/// A check we sent.
+@derive(Copy)
+priv struct IceAttempt { transaction: [u8; 12], sent_at: u64, answered: bool, nominated: bool, controlling: bool }
+
+/// One of our addresses with one of theirs.
+priv struct IcePair {
+    id: u64
+    local: IceLocal
+    remote: std.sys.SocketAddr
+    remote_priority: u32
+    priority: u64 = 0
+    works: bool = false
+    nomination: Nomination = .None
+    /// Last check that came from there. Until the first, when the pair was made.
+    asked_at: Option<u64> = .None
+    /// Last time the other side chose it.
+    chosen_at: Option<u64> = .None
+    attempts: Vec<IceAttempt>
+    /// When our next check is due.
+    next_at: u64 = 0
+}
+
+priv fn IcePair.is_chosen(p: IcePair) -> bool { p.works && !(p.nomination is .None) }
+
+/// Our last checks that got no answer.
+priv fn IcePair.unanswered(p: IcePair) -> u64 {
+    let n: u64 = 0
+    while n < p.attempts.len() && !p.attempts[p.attempts.len() - 1 - n].answered { n += 1 }
+    n
+}
+
+priv fn retry_delay(sent: u64) -> u64 {
+    if sent == 0 { return 0 }
+    let by = if sent - 1 < 4 { sent - 1 } else { 4 }
+    let d = ICE_FIRST_RETRY << by
+    if d < ICE_LAST_RETRY { d } else { ICE_LAST_RETRY }
+}
+
+priv fn IcePair.plan(mut p: IcePair, now: u64) {
+    if p.nomination is .Wanted {
+        p.next_at = 0
+        return
+    }
+    let len = p.attempts.len()
+    if len == 0 {
+        p.next_at = 0
+        return
+    }
+    let missed = p.unanswered()
+    let quiet = missed > 0 && since(now, p.attempts[len - missed].sent_at) > ICE_LAST_RETRY / 2
+    p.next_at = p.attempts[len - 1].sent_at + retry_delay(if quiet { missed } else { len })
+}
+
+/// Whether the pair may still work, or still does.
+priv fn IcePair.possible(p: IcePair, now: u64) -> bool {
+    if p.asked_at is .Some(t) && since(now, t) < ICE_ALIVE { return true }
+    if p.unanswered() < ICE_TRIES { return true }
+    since(now, p.attempts[p.attempts.len() - 1].sent_at) < ICE_LAST_RETRY
+}
+
+/// A check that came before we knew the client's SDP.
+priv struct EarlyCheck { m: StunMessage, remote_ufrag: str, for_next: bool, source: std.sys.SocketAddr, destination: std.sys.SocketAddr, tcp: bool, at: u64 }
+
+@derive(Copy, Eq)
+priv enum IceState { Checking, Connected, Disconnected }
+
+/// Where to send.
+@derive(Copy)
+pub struct IcePath { pub to: std.sys.SocketAddr, pub tcp: bool }
+
+pub struct Ice {
+    pub lite: bool
+    priv controlling: bool = false
+    priv tie_breaker: u64
+    pub local: IceCreds
+    /// Offered for a restart that hasn't been answered yet.
+    pub next: Option<IceCreds> = .None
+    pub remote: Option<IceCreds> = .None
+    priv locals: Vec<IceLocal>
+    priv pairs: Vec<IcePair>
+    priv next_id: u64 = 1
+    /// Whether we know any address of the other side.
+    priv has_remote: bool = false
+    priv early: Vec<EarlyCheck>
+    /// The pair in use, 0 for none, and its path. The path stays when the pair is gone.
+    priv chosen: u64 = 0
+    pub path: Option<IcePath> = .None
+    priv state: IceState = .Checking
+    priv reported: IceState = .Checking
+    priv last_check: u64 = 0
+    priv settled_at: u64 = 0
+}
+
+pub fn Ice.new(lite: bool, candidates: Vec<LocalCandidate>) -> Ice needs { mk.native.Crypto } {
+    let locals: Vec<IceLocal> = []
+    for c in candidates {
+        let reflexive = c.base is .Some(_)
+        if !usable_host(c.addr.ip()) || (lite && reflexive) { continue }
+        // Two apart, so IPv6 and IPv4 alternate.
+        let same: u32 = 0
+        for l in locals { if l.reflexive == reflexive && l.addr.is_v6() == c.addr.is_v6() { same += 2 } }
+        let first: u32 = (if reflexive { 32_766 } else { 65_534 }) + (if c.addr.is_v6() { 1 } else { 0 })
+        if same < first { locals.push(IceLocal { addr: c.addr, base: c.base ?? c.addr, tcp: c.tcp, reflexive, order: first - same }) }
+    }
+    Ice { lite, tie_breaker: random_u64(), local: IceCreds.random(), locals, pairs: [], early: [] }
+}
+
+/// Set once, by the first offer.
+pub fn Ice.set_controlling(mut ice: Ice, controlling: bool) { ice.controlling = controlling }
+
+pub fn Ice.is_connected(ice: Ice) -> bool { ice.state is .Connected }
+
+/// The credentials the next SDP of ours carries.
+pub fn Ice.offered(ice: Ice) -> view IceCreds {
+    if ice.next is .Some(n) { n } else { ice.local }
+}
+
+/// Appends our candidates as SDP lines.
+pub fn Ice.write_candidates(ice: Ice, mut out: str) {
+    for l in ice.locals {
+        let kind = if l.reflexive { "srflx" } else { "host" }
+        let proto = if l.tcp { "tcp" } else { "udp" }
+        let ip = l.addr.ip().text()
+        // The same for candidates of one kind, address and protocol, whatever the port.
+        let source = "$kind $proto ${l.base.ip().text()}"
+        let foundation = std.hash.crc32(source)
+        out.push("a=candidate:$foundation 1 $proto ${l.own_priority()} $ip ${l.addr.port()} typ $kind")
+        if l.reflexive { out.push(if l.addr.is_v6() { " raddr :: rport 0" } else { " raddr 0.0.0.0 rport 0" }) }
+        if l.tcp { out.push(" tcptype passive") }
+        out.push(" ufrag ${ice.offered().ufrag}\r\n")
+    }
+}
+
+/// Starts over with new credentials because the other side has new ones. Media keeps going to the
+/// old path until there is a new one.
+pub fn Ice.restart(mut ice: Ice, move creds: IceCreds) {
+    ice.local = move creds
+    ice.next = .None
+    ice.remote = .None
+    ice.pairs = []
+    ice.has_remote = false
+    ice.early = []
+    ice.chosen = 0
+    ice.state = .Checking
+    ice.reported = .Checking
+}
+
+/// The restart we offered was answered.
+pub fn Ice.commit_restart(mut ice: Ice) {
+    let .Some(creds) = std.mem.replace(mut ice.next, .None) else { return }
+    let early = std.mem.replace(mut ice.early, [])
+    ice.restart(move creds)
+    for e in move early { if e.for_next { ice.early.push(EarlyCheck { for_next: false, ..e }) } }
+}
+
+pub fn Ice.set_remote(mut ice: Ice, ufrag: str, pwd: str) { ice.remote = .Some(IceCreds { ufrag: ufrag.clone(), pwd: pwd.clone() }) }
+
+/// Whether media from this address may be looked at: it has proven to belong to the client.
+pub fn Ice.is_validated(ice: Ice, source: std.sys.SocketAddr) -> bool {
+    if ice.path is .Some(p) && p.to == source { return true }
+    for p in ice.pairs { if p.works && p.remote == source { return true } }
+    false
+}
+
+pub fn Ice.add_candidate(mut ice: Ice, c: IceCandidate) {
+    if ice.remote is .Some(r) && !c.ufrag.is_empty() && c.ufrag != r.ufrag { return }
+    ice.has_remote = true
+    // Nobody listens on the port of an active TCP candidate; the client connects to us.
+    if c.tcp && c.active { return }
+    for i in 0..ice.locals.len() {
+        let l = ice.locals[i]
+        if l.reflexive || l.tcp != c.tcp || l.addr.is_v6() != c.addr.is_v6() { continue }
+        let known = false
+        for p in mut ice.pairs {
+            if p.local.addr == l.addr && p.local.tcp == l.tcp && p.remote == c.addr {
+                known = true
+                if c.priority > p.remote_priority { p.remote_priority = c.priority }
+            }
+        }
+        if !known { ice.add_pair(l, c.addr, c.priority) }
+    }
+    ice.sort_pairs()
+}
+
+priv fn Ice.add_pair(mut ice: Ice, local: IceLocal, remote: std.sys.SocketAddr, remote_priority: u32) {
+    if ice.pairs.len() >= ICE_MAX_PAIRS { return }
+    ice.pairs.push(IcePair { id: ice.next_id, local, remote, remote_priority, attempts: [] })
+    ice.next_id += 1
+}
+
+/// Works out the priorities (RFC 8445, 6.1.2.3) and puts the best pair first.
+priv fn Ice.sort_pairs(mut ice: Ice) {
+    let controlling = ice.controlling
+    for p in mut ice.pairs {
+        let ours = p.local.own_priority().to_u64()
+        let theirs = p.remote_priority.to_u64()
+        let (g, d) = if controlling { (ours, theirs) } else { (theirs, ours) }
+        p.priority = if g > d { (d << 32) + 2 * g + 1 } else { (g << 32) + 2 * d }
+    }
+    ice.pairs.sort_by { a, b => b.priority.cmp(a.priority) }
+}
+
+/// Takes a STUN message. False if it isn't for us. Answers go to `out`.
+pub fn Ice.receive(mut ice: Ice, data: [u8], source: std.sys.SocketAddr, destination: std.sys.SocketAddr, tcp: bool, now: u64, mut out: Outbox) -> bool {
+    if !usable_peer(source) { return false }
+    let .Some(m) = parse_stun(data) else { return false }
+    match m.kind {
+        .Request => ice.receive_check(m, data, source, destination, tcp, now, mut out)
+        .Indication => false
+        _ => ice.receive_answer(m, data, now)
+    }
+}
+
+priv fn Ice.receive_check(mut ice: Ice, m: StunMessage, data: [u8], source: std.sys.SocketAddr, destination: std.sys.SocketAddr, tcp: bool, now: u64, mut out: Outbox) -> bool {
+    let .Some(ours) = m.local_ufrag(data) else { return false }
+    let .Some(theirs) = m.remote_ufrag(data) else { return false }
+    let for_next = false
+    if ice.next is .Some(n) && same_bytes(n.ufrag, ours) {
+        if !m.check_integrity(data, n.pwd) { return false }
+        for_next = true
+    } else {
+        if !same_bytes(ice.local.ufrag, ours) || !m.check_integrity(data, ice.local.pwd) { return false }
+        if ice.remote is .Some(r) && !same_bytes(r.ufrag, theirs) { return false }
+    }
+    if for_next || ice.remote is .None {
+        let .Some(name) = (try std.bytes.to_str(theirs)).ok() else { return false }
+        if ice.early.len() >= ICE_MAX_PAIRS { let _ = ice.early.try_remove(0) }
+        ice.early.push(EarlyCheck { m, remote_ufrag: name, for_next, source, destination, tcp, at: now })
+        return true
+    }
+    ice.answer_check(m, source, destination, tcp, now, mut out)
+    ice.settle(now)
+    true
+}
+
+priv fn Ice.answer_check(mut ice: Ice, m: StunMessage, source: std.sys.SocketAddr, destination: std.sys.SocketAddr, tcp: bool, at: u64, mut out: Outbox) {
+    let local: Option<IceLocal> = .None
+    for l in ice.locals { if !l.reflexive && l.addr == destination && l.tcp == tcp { local = .Some(l) } }
+    let .Some(l) = local else { return }
+
+    let claim = if ice.controlling { m.controlling } else { m.controlled }
+    if claim is .Some(theirs) {
+        // Both claim one role. With `lite` ours is certain.
+        if ice.lite || ice.tie_breaker >= theirs {
+            let start = out.bytes.len()
+            write_stun_role_conflict(mut out.bytes, m.transaction, ice.local.pwd)
+            out.finish(start, source, tcp)
+            return
+        }
+        ice.switch_role()
+    }
+    if m.use_candidate && ice.controlling { return }
+
+    ice.has_remote = true
+    if ice.pair_of(l, source) is .None {
+        ice.add_pair(l, source, m.priority ?? 0)
+        ice.sort_pairs()
+    }
+    let .Some(i) = ice.pair_of(l, source) else { return }
+    ice.pairs[i].asked_at = .Some(at)
+    if ice.lite {
+        ice.pairs[i].works = true
+        if m.use_candidate { ice.pairs[i].chosen_at = .Some(at) }
+    }
+    if m.use_candidate && !ice.controlling && ice.pairs[i].nomination is .None {
+        ice.pairs[i].nomination = if ice.lite { .Done } else { .Wanted }
+        ice.pairs[i].next_at = 0
+    }
+    let start = out.bytes.len()
+    write_stun_success(mut out.bytes, m.transaction, source, ice.local.pwd)
+    out.finish(start, source, tcp)
+}
+
+priv fn Ice.pair_of(ice: Ice, l: IceLocal, remote: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..ice.pairs.len() {
+        if ice.pairs[i].local.addr == l.addr && ice.pairs[i].local.tcp == l.tcp && ice.pairs[i].remote == remote { return .Some(i) }
+    }
+    .None
+}
+
+/// Queues what was written since `start` as one packet.
+pub fn Outbox.finish(mut o: Outbox, start: u64, to: std.sys.SocketAddr, tcp: bool) {
+    o.sends.push(Send { start: start.to_u32(), len: (o.bytes.len() - start).to_u32(), to, tcp })
+}
+
+priv fn Ice.switch_role(mut ice: Ice) {
+    ice.controlling = !ice.controlling
+    ice.sort_pairs()
+}
+
+priv fn Ice.receive_answer(mut ice: Ice, m: StunMessage, data: [u8], now: u64) -> bool {
+    let .Some(remote) = ice.remote else { return false }
+    let found: Option<(u64, u64)> = .None
+    for i in 0..ice.pairs.len() {
+        for k in 0..ice.pairs[i].attempts.len() { if ice.pairs[i].attempts[k].transaction == m.transaction { found = .Some((i, k)) } }
+    }
+    let .Some(at) = found else { return false }
+    if !m.check_integrity(data, remote.pwd) { return false }
+    let attempt = ice.pairs[at.0].attempts[at.1]
+    if m.kind is .Failure {
+        // The other side insists on our role.
+        if m.error == .Some(487) && attempt.controlling == ice.controlling && !ice.lite { ice.switch_role() }
+        return true
+    }
+    ice.pairs[at.0].attempts[at.1].answered = true
+    ice.pairs[at.0].works = true
+    if attempt.nominated && ice.pairs[at.0].nomination is .Asked { ice.pairs[at.0].nomination = .Done }
+    ice.pairs[at.0].plan(now)
+    ice.settle(now)
+    true
+}
+
+/// Drops dead pairs, answers waiting checks and sends the check that is due.
+pub fn Ice.poll(mut ice: Ice, now: u64, mut out: Outbox) needs { mk.native.Crypto } {
+    let lite = ice.lite
+    if ice.remote is .Some(r) && !ice.early.is_empty() {
+        let known = r.ufrag.clone()
+        for e in move std.mem.replace(mut ice.early, []) {
+            if e.for_next { ice.early.push(e) } else if e.remote_ufrag == known { ice.answer_check(e.m, e.source, e.destination, e.tcp, e.at, mut out) }
+        }
+    }
+    ice.early.retain { e => since(now, e.at) < ICE_EARLY_AGE }
+    if ice.remote is .Some(_) {
+        for p in mut ice.pairs { if lite && p.asked_at is .None { p.asked_at = .Some(now) } }
+    }
+    ice.pairs.retain { p => if lite { p.asked_at is .None || since(now, p.asked_at ?? now) < ICE_ALIVE } else { p.possible(now) } }
+    ice.settle(now)
+    if !lite { ice.send_check(now, mut out) }
+}
+
+priv fn Ice.send_check(mut ice: Ice, now: u64, mut out: Outbox) needs { mk.native.Crypto } {
+    let .Some(remote) = ice.remote else { return }
+    if ice.last_check != 0 && now < ice.last_check + ICE_PACE { return }
+    let best: Option<u64> = .None
+    for i in 0..ice.pairs.len() {
+        if best is .Some(b) && ice.pairs[b].next_at <= ice.pairs[i].next_at { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return }
+    if ice.pairs[i].next_at > now { return }
+    let username = "${remote.ufrag}:${ice.local.ufrag}"
+    let pwd = remote.pwd.clone()
+    let controlling = ice.controlling
+    let transaction: [u8; 12] = [0; 12]
+    mk.native.Crypto.random(mut transaction)
+    ice.last_check = now
+    if ice.pairs[i].nomination is .Wanted { ice.pairs[i].nomination = .Asked }
+    let nominated = !(ice.pairs[i].nomination is .None)
+    ice.pairs[i].attempts.push(IceAttempt { transaction, sent_at: now, answered: false, nominated, controlling })
+    if ice.pairs[i].attempts.len() > ICE_TRIES { let _ = ice.pairs[i].attempts.try_remove(0) }
+    ice.pairs[i].plan(now)
+    let l = ice.pairs[i].local
+    let start = out.bytes.len()
+    write_stun_check(mut out.bytes, transaction, username, pwd, l.seen_priority(), controlling, ice.tie_breaker, controlling && nominated)
+    out.finish(start, ice.pairs[i].remote, l.tcp)
+}
+
+/// Picks the path to use and works out the state.
+priv fn Ice.settle(mut ice: Ice, now: u64) {
+    ice.choose(now)
+    ice.settled_at = now
+    let chosen = false
+    let possible = !ice.has_remote || ice.locals.is_empty()
+    for p in ice.pairs { if p.is_chosen() { chosen = true } else if p.possible(now) { possible = true } }
+    ice.state = if chosen { .Connected } else if possible { .Checking } else { .Disconnected }
+}
+
+priv fn Ice.choose(mut ice: Ice, now: u64) {
+    let current: Option<u64> = .None
+    let best: Option<u64> = .None
+    for i in 0..ice.pairs.len() {
+        let p = ice.pairs[i]
+        if p.id == ice.chosen { current = .Some(i) }
+        if !(if ice.controlling { p.works } else { p.is_chosen() }) { continue }
+        if best is .Some(b) && !(ice.lite && ranks_above(p, ice.pairs[b], now)) { continue }
+        best = .Some(i)
+    }
+    let .Some(b) = best else { return }
+    if current is .Some(c) {
+        // Two that are equally good don't take turns.
+        if c == b || (ice.lite && !ranks_above(ice.pairs[b], ice.pairs[c], now)) { return }
+    }
+    if ice.pairs[b].nomination is .None {
+        ice.pairs[b].nomination = .Wanted
+        ice.pairs[b].next_at = 0
+    }
+    ice.chosen = ice.pairs[b].id
+    ice.path = .Some(IcePath { to: ice.pairs[b].remote, tcp: ice.pairs[b].local.tcp })
+}
+
+/// Whether the client would rather use `a`, going by what it chose last and how good the paths
+/// are. A choice that was repeated within 6 s counts first by priority.
+priv fn ranks_above(a: IcePair, b: IcePair, now: u64) -> bool {
+    let (ta, tb) = (a.chosen_at ?? 0, b.chosen_at ?? 0)
+    let (ra, rb) = (since(now, ta) < ICE_CHOSEN, since(now, tb) < ICE_CHOSEN)
+    if ra != rb { return ra }
+    if ra { return a.priority > b.priority || (a.priority == b.priority && ta > tb) }
+    ta > tb || (ta == tb && a.priority > b.priority)
+}
+
+/// Whether the path came up or went away since the last call.
+pub fn Ice.take_change(mut ice: Ice) -> Option<bool> {
+    if ice.state == ice.reported { return .None }
+    ice.reported = ice.state
+    if ice.state is .Checking { .None } else { .Some(ice.state is .Connected) }
+}
+
+/// When `poll` has something to do.
+pub fn Ice.next_timeout(ice: Ice) -> u64 {
+    let at = NEVER
+    if ice.remote is .None {
+        for e in ice.early { at = std.num.min(at, e.at + ICE_EARLY_AGE) }
+        return at
+    }
+    for e in ice.early { if !e.for_next { return 0 } }
+    for p in ice.pairs {
+        if ice.lite {
+            let .Some(t) = p.asked_at else { return 0 }
+            at = std.num.min(at, t + ICE_ALIVE)
+            // Another path may be better once this choice is old.
+            if p.id == ice.chosen && ice.pairs.len() > 1 && p.chosen_at is .Some(c) && c + ICE_CHOSEN > ice.settled_at { at = std.num.min(at, c + ICE_CHOSEN) }
+        } else {
+            at = std.num.min(at, std.num.max(p.next_at, if ice.last_check == 0 { 0 } else { ice.last_check + ICE_PACE }))
+        }
+    }
+    at
+}

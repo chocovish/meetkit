@@ -1,0 +1,224 @@
+/// Rewrites RTP so that switching between simulcast layers or between speakers looks like one
+/// continuous stream to the receiver.
+namespace mk.core
+
+@derive(Copy, Eq)
+pub enum Codec { Opus, H264, Vp8 }
+
+pub fn Codec.clock_rate(c: Codec) -> u32 { if c == .Opus { 48_000 } else { 90_000 } }
+
+/// True if this packet begins a frame a decoder can start from.
+pub fn is_keyframe_start(codec: Codec, payload: [u8]) -> bool {
+    match codec {
+        .Opus => true,
+        .H264 => h264_starts_keyframe(payload),
+        .Vp8 => vp8_starts_keyframe(payload),
+    }
+}
+
+/// Senders put the SPS in front of every IDR, and a decoder needs it, so wait for that.
+priv fn h264_starts_keyframe(p: [u8]) -> bool {
+    let sps: u8 = 7
+    if p.len() == 0 { return false }
+    let kind = p[0] & 0x1f
+    if kind == sps { return true }
+    // STAP-A: several NAL units, each after a 2-byte length.
+    if kind == 24 {
+        let at: u64 = 1
+        while at + 2 < p.len() {
+            if p[at + 2] & 0x1f == sps { return true }
+            at += 2 + (p[at].to_u64() << 8 | p[at + 1].to_u64())
+        }
+        return false
+    }
+    // FU-A carrying the first fragment of an SPS. Unusual but legal.
+    kind == 28 && p.len() > 1 && p[1] & 0x80 != 0 && p[1] & 0x1f == sps
+}
+
+priv fn vp8_starts_keyframe(p: [u8]) -> bool {
+    // Start of partition 0.
+    if p.len() == 0 || p[0] & 0x10 == 0 || p[0] & 0x07 != 0 { return false }
+    vp8_payload_offset(p) is .Some(at) && p[at] & 0x01 == 0
+}
+
+/// Bytes of VP8 payload descriptor before the frame data.
+pub fn vp8_payload_offset(p: [u8]) -> Option<u64> {
+    let n = p.len()
+    if n == 0 { return .None }
+    let i: u64 = 1
+    if p[0] & 0x80 != 0 {
+        if n < 2 { return .None }
+        let ext = p[1]
+        i = 2
+        if ext & 0x80 != 0 {
+            if n < 3 { return .None }
+            i += if p[2] & 0x80 != 0 { 2 } else { 1 }
+        }
+        if ext & 0x40 != 0 { i += 1 }
+        if ext & 0x30 != 0 { i += 1 }
+    }
+    if i < n { .Some(i) } else { .None }
+}
+
+/// Finds the packets at which someone can start to receive a stream.
+@derive(Copy)
+pub struct Entrance { priv newest: Option<u64> }
+
+pub fn Entrance.new() -> Entrance { Entrance { newest: .None } }
+
+/// Call for every packet of the stream.
+pub fn Entrance.opens(mut e: Entrance, codec: Codec, seq: u64, payload: [u8]) -> bool {
+    // When a keyframe's first packet was lost and comes late, the packets after it are already
+    // gone. Starting there would leave a hole that can't be filled. The next keyframe will do.
+    if e.newest is .Some(n) && seq <= n { return false }
+    e.newest = .Some(seq)
+    is_keyframe_start(codec, payload)
+}
+
+/// Where a VP8 payload descriptor keeps the numbers that count frames. Offset 0 means absent.
+@derive(Copy)
+priv struct Vp8Descriptor {
+    pic: u16
+    pic_at: u8
+    /// The picture id takes 15 bits instead of 7.
+    long: bool
+    tl0: u8
+    tl0_at: u8
+}
+
+priv fn parse_vp8(p: [u8]) -> Option<Vp8Descriptor> {
+    let d = Vp8Descriptor { pic: 0, pic_at: 0, long: false, tl0: 0, tl0_at: 0 }
+    let n = p.len()
+    if n == 0 { return .None }
+    let at: u64 = 1
+    if p[0] & 0x80 != 0 {
+        if n < 2 { return .None }
+        let ext = p[1]
+        // TL0PICIDX makes no sense without a layer.
+        if ext & 0x60 == 0x40 { return .None }
+        at = 2
+        if ext & 0x80 != 0 {
+            if at >= n { return .None }
+            d.pic_at = at.to_u8()
+            d.long = p[at] & 0x80 != 0
+            d.pic = (p[at] & 0x7f).to_u16()
+            at += 1
+            if d.long {
+                if at >= n { return .None }
+                d.pic = d.pic << 8 | p[at].to_u16()
+                at += 1
+            }
+        }
+        if ext & 0x40 != 0 {
+            if at >= n { return .None }
+            d.tl0_at = at.to_u8()
+            d.tl0 = p[at]
+            at += 1
+        }
+        if ext & 0x30 != 0 { at += 1 }
+    }
+    if at < n { .Some(d) } else { .None }
+}
+
+priv fn put(mut patch: mk.rtc.Vp8Patch, at: u8, byte: u8) {
+    let i = patch.len.to_u64()
+    patch.offsets[i] = at
+    patch.bytes[i] = byte
+    patch.len += 1
+}
+
+/// Maps one or more source streams onto a single outgoing one.
+@derive(Copy)
+pub struct Munger {
+    priv clock_rate: u32
+    priv started: bool
+    /// Outgoing minus incoming, wrapping.
+    priv seq_offset: u64
+    priv ts_offset: u32
+    /// First source sequence number since the last switch. Older ones belong to the past.
+    priv source_start: u64
+    priv last_seq: u64
+    priv last_ts: u32
+    priv last_wallclock: Option<u64>
+    priv pic_offset: u16
+    priv tl0_offset: u8
+    priv last_pic: Option<u16>
+    priv last_tl0: Option<u8>
+}
+
+@derive(Copy)
+pub struct Mapped { pub seq: u64, pub ts: u32, pub vp8_patch: Option<mk.rtc.Vp8Patch> }
+
+/// `first_seq` is short, since receivers start with a rollover count of zero.
+pub fn Munger.new(clock_rate: u32, first_seq: u16) -> Munger {
+    Munger {
+        clock_rate, started: false, seq_offset: 0, ts_offset: 0, source_start: 0,
+        last_seq: first_seq.to_u64(), last_ts: 0, last_wallclock: .None,
+        pic_offset: 0, tl0_offset: 0, last_pic: .None, last_tl0: .None,
+    }
+}
+
+/// Continue the outgoing stream from a new source, whose next packet is `(seq, ts)`.
+pub fn Munger.switch(mut m: Munger, codec: Codec, seq: u64, ts: u32, wallclock: u64, payload: [u8]) {
+    m.seq_offset = m.last_seq.wrapping_add(1).wrapping_sub(seq)
+    m.source_start = seq
+    let next_ts = if m.last_wallclock is .Some(last) {
+        // Advance by the real time that passed, and never go backwards.
+        let elapsed = if wallclock > last { wallclock - last } else { 0 }
+        let ticks = std.num.min(elapsed.to_f64() / 1e6 * m.clock_rate.to_f64(), std.u32.MAX.to_f64() / 4.0).to_u32()
+        m.last_ts.wrapping_add(std.num.max(ticks, 1))
+    } else { ts }
+    m.ts_offset = next_ts.wrapping_sub(ts)
+    m.started = true
+
+    if codec == .Vp8 && parse_vp8(payload) is .Some(d) {
+        if d.pic_at != 0 && m.last_pic is .Some(last) {
+            m.pic_offset = last.wrapping_add(1).wrapping_sub(d.pic)
+        }
+        if d.tl0_at != 0 && m.last_tl0 is .Some(last) {
+            m.tl0_offset = last.wrapping_add(1).wrapping_sub(d.tl0)
+        }
+    }
+}
+
+/// `.None` for a packet from before the last switch.
+pub fn Munger.map(mut m: Munger, codec: Codec, seq: u64, ts: u32, wallclock: u64, payload: [u8]) -> Option<Mapped> {
+    if !m.started || seq < m.source_start { return .None }
+    let out_seq = seq.wrapping_add(m.seq_offset)
+    let out_ts = ts.wrapping_add(m.ts_offset)
+    let newest = out_seq > m.last_seq
+    if newest {
+        m.last_seq = out_seq
+        m.last_ts = out_ts
+        m.last_wallclock = .Some(wallclock)
+    }
+    let vp8_patch: Option<mk.rtc.Vp8Patch> = if codec == .Vp8 { m.patch_vp8(payload, newest) } else { .None }
+    .Some(Mapped { seq: out_seq, ts: out_ts, vp8_patch })
+}
+
+priv fn Munger.patch_vp8(mut m: Munger, payload: [u8], newest: bool) -> Option<mk.rtc.Vp8Patch> {
+    let .Some(d) = parse_vp8(payload) else { return .None }
+    let patch = mk.rtc.Vp8Patch {}
+    let fits = true
+    if d.pic_at != 0 {
+        // Chrome always sends the 15-bit form.
+        let out = d.pic.wrapping_add(m.pic_offset) & 0x7fff
+        if newest { m.last_pic = .Some(out) }
+        if m.pic_offset != 0 {
+            if d.long {
+                put(mut patch, d.pic_at, 0x80 | (out >> 8).to_u8())
+                put(mut patch, d.pic_at + 1, out.to_u8())
+            } else if out <= 0x7f {
+                put(mut patch, d.pic_at, out.to_u8())
+            } else {
+                fits = false
+            }
+        }
+    }
+    if d.tl0_at != 0 {
+        let out = d.tl0.wrapping_add(m.tl0_offset)
+        if newest { m.last_tl0 = .Some(out) }
+        if m.tl0_offset != 0 { put(mut patch, d.tl0_at, out) }
+    }
+    if fits && patch.len > 0 { .Some(patch) } else { .None }
+}

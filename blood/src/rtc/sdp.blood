@@ -1,0 +1,784 @@
+/// Session descriptions (RFC 8866, RFC 8829) as browsers write them, and the same data written the
+/// way str0m does it. What to agree on is decided elsewhere.
+namespace mk.rtc
+
+pub const EXT_AUDIO_LEVEL: str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level"
+pub const EXT_TRANSPORT_CC: str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+pub const EXT_MID: str = "urn:ietf:params:rtp-hdrext:sdes:mid"
+pub const EXT_RID: str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id"
+pub const EXT_REPAIRED_RID: str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id"
+
+@derive(Copy, Eq)
+pub enum SdpKind { Audio, Video, Application, Other }
+
+@derive(Copy, Eq)
+pub enum SdpDirection { SendRecv, SendOnly, RecvOnly, Inactive }
+
+@derive(Copy, Eq)
+pub enum SdpSetup { ActPass, Active, Passive }
+
+/// `hash` is in lower case. Only `sha-256` can be compared with what `dtls_finish` returns.
+@derive(Eq)
+pub struct SdpFingerprint { pub hash: str, pub bytes: Vec<u8> }
+
+@derive(Copy, Eq)
+pub enum SdpCodec { Opus, H264, Vp8 }
+
+/// The parameters of `a=fmtp` that decide whether two sides mean the same, or that we write.
+@derive(Copy, Eq)
+pub struct SdpFormat {
+    pub minptime: Option<u8> = .None
+    pub stereo: Option<bool> = .None
+    pub sprop_stereo: Option<bool> = .None
+    pub inband_fec: Option<bool> = .None
+    pub dtx: Option<bool> = .None
+    pub level_asymmetry_allowed: Option<bool> = .None
+    pub packetization_mode: Option<u8> = .None
+    pub profile_level_id: Option<u32> = .None
+}
+
+/// A codec with everything that belongs to it. Codecs we don't know are left out.
+@derive(Copy, Eq)
+pub struct SdpPayload {
+    pub pt: u8
+    pub codec: SdpCodec
+    pub clock: u32
+    pub channels: Option<u8> = .None
+    pub format: SdpFormat = SdpFormat {}
+    pub transport_cc: bool = false
+    pub remb: bool = false
+    pub fir: bool = false
+    pub nack: bool = false
+    pub pli: bool = false
+    /// Payload type of packets sent again.
+    pub rtx: Option<u8> = .None
+    /// Payload type that carries this codec with redundancy.
+    pub red: Option<u8> = .None
+}
+
+/// `stream` and `track` are empty if there is none (`-`).
+@derive(Eq)
+pub struct SdpMsid { pub stream: str, pub track: str }
+
+/// Something the other side sends. `repairs` is the SSRC whose packets this one sends again.
+@derive(Eq)
+pub struct SdpSsrc { pub ssrc: u32, pub repairs: Option<u32> = .None, pub cname: str = "", pub stream: str = "", pub track: str = "" }
+
+/// Layers by their `rid`, in order. Directions are as the description's author sees them.
+@derive(Eq)
+pub struct SdpSimulcast { pub send: Vec<str>, pub recv: Vec<str> }
+
+/// An m-line and what follows it.
+pub struct SdpLine {
+    pub kind: SdpKind
+    /// What the line calls itself: `audio`, `video`, `application` or anything else.
+    pub media: str
+    /// Port 0: rejected, or only valid as part of the bundle.
+    pub disabled: bool = false
+    pub mid: str
+    pub direction: SdpDirection = .Inactive
+    pub setup: Option<SdpSetup> = .None
+    /// Empty if they aren't given here.
+    pub ufrag: str = ""
+    pub pwd: str = ""
+    pub fingerprint: Option<SdpFingerprint> = .None
+    /// As written, from `candidate:` on.
+    pub candidates: Vec<str> = []
+    /// Numbers of the header extensions we know.
+    pub extensions: RtpExtIds = RtpExtIds {}
+    pub msid: Option<SdpMsid> = .None
+    /// All payload types in their order of preference.
+    pub pts: Vec<u8> = []
+    /// Codecs in the order of their `a=rtpmap`.
+    pub payloads: Vec<SdpPayload> = []
+    /// From `a=rid`, in any direction.
+    pub rids: Vec<str> = []
+    pub simulcast: Option<SdpSimulcast> = .None
+    pub ssrcs: Vec<SdpSsrc> = []
+    pub sctp_port: Option<u16> = .None
+    pub max_message_size: Option<u64> = .None
+}
+
+pub struct Sdp {
+    pub id: u64 = 0
+    pub ice_lite: bool = false
+    /// The mids of the BUNDLE group in order.
+    pub bundle: Vec<str> = []
+    pub setup: Option<SdpSetup> = .None
+    pub ufrag: str = ""
+    pub pwd: str = ""
+    pub fingerprint: Option<SdpFingerprint> = .None
+    pub candidates: Vec<str> = []
+    pub lines: Vec<SdpLine> = []
+}
+
+/// How to reach the author of a description, wherever in it that was written.
+pub struct SdpTransport {
+    pub ufrag: str
+    pub pwd: str
+    pub fingerprint: Option<SdpFingerprint>
+    pub setup: Option<SdpSetup>
+}
+
+/// More SSRCs than a line needs, which has six with three layers. Each is looked up among them.
+priv const SDP_MAX_SSRCS: u64 = 64
+
+/// What a payload type stands for, as far as it matters while reading.
+@derive(Copy, Eq)
+priv enum SdpUse { Unknown, Codec, Rtx, Red }
+
+/// `a=fmtp` or `a=rtcp-fb` for a payload type. Its text is at `from..to`.
+@derive(Copy)
+priv struct SdpNote { pt: u8, from: u64, to: u64 }
+
+/// What is collected about an m-line until its end is reached.
+priv struct SdpDraft {
+    line: SdpLine
+    srtp: bool
+    mids: u64
+    setups: u64
+    directions: u64
+    /// By payload type: how many `a=rtpmap`, the first one's meaning and its place in `payloads`.
+    maps: [u8; 128]
+    uses: [SdpUse; 128]
+    places: [u8; 128]
+    formats: Vec<SdpNote>
+    feedback: Vec<SdpNote>
+}
+
+/// Reads and checks a description. It fails like str0m's parser and `assert_consistency`: a line
+/// without exactly one `mid`, or with several directions; a payload type without `rtpmap`; the
+/// same mid twice; a bundle that isn't the active lines in order. What it doesn't know it ignores.
+pub fn parse_sdp(text: str) -> Sdp fails { SdpError } {
+    let s = Sdp {}
+    let at: u64 = 0
+    if next_row(text, mut at) != "v=0" { fail SdpError { reason: "The first line isn't v=0" } }
+    let .Some(id) = session_id(next_row(text, mut at)) else { fail SdpError { reason: "The second line isn't a valid o=" } }
+    s.id = id
+    let bundled = false
+    while at < text.len() && !std.text.matches_at(text, at, "m=") {
+        let row = next_row(text, mut at)
+        if !row.starts_with("a=") { continue }
+        let colon = next_mark(row, 2, ':')
+        let value: view str = if colon < row.len() { row[colon + 1..row.len()] } else { "" }
+        if row.starts_with("a=group:BUNDLE") && !bundled {
+            bundled = true
+            for mid in std.text.words_views(row[14..row.len()]) { s.bundle.push(mid.to_owned()) }
+        } else {
+            s.read_attribute(row[2..colon], value)
+        }
+    }
+    while at < text.len() {
+        s.lines.push(read_line(text, mut at)?)
+    }
+    if !bundled { fail SdpError { reason: "Session attribute a=group missing" } }
+    s.check_lines()?
+    s
+}
+
+/// The row that starts at `at`, without its end, and moves `at` to the next one.
+priv fn next_row(text: str, mut at: u64) -> view str {
+    if at >= text.len() { return "" }
+    let from = at
+    let to = std.bytes.next_line(text, mut at)
+    text[from..to]
+}
+
+/// Reads an m-line and everything up to the next.
+priv fn read_line(text: str, mut at: u64) -> SdpLine fails { SdpError } {
+    let first = next_row(text, mut at)
+    let d = begin_line(first[2..first.len()])?
+    while at < text.len() && !std.text.matches_at(text, at, "m=") {
+        let from = at
+        let row = next_row(text, mut at)
+        if !row.starts_with("a=") { continue }
+        let colon = next_mark(row, 2, ':')
+        let value = if colon < row.len() { colon + 1 } else { colon }
+        d.read_attribute(text, row[2..colon], from + value, from + row.len())
+    }
+    finish_line(move d, text)?
+}
+
+/// `o=<username> <id> <version> …`
+priv fn session_id(row: str) -> Option<u64> {
+    if !row.starts_with("o=") { return .None }
+    let words = std.text.words_views(row)
+    if words.len() < 3 { .None } else { number_up_to(words[1], 18_446_744_073_709_551_615) }
+}
+
+priv fn number_up_to(s: str, most: u64) -> Option<u64> {
+    let .Some(n) = (try std.text.parse_u64(s)).ok() else { return .None }
+    if n <= most { .Some(n) } else { .None }
+}
+
+/// The first position of `mark` from `from` on, or the end.
+@inline priv fn next_mark(s: str, from: u64, mark: u8) -> u64 { std.bytes.find_byte(s, from, s.len(), mark) }
+
+/// `a=setup`, `a=ice-ufrag`, `a=ice-pwd`, `a=fingerprint`, `a=candidate` and `a=ice-lite` of the session.
+priv fn Sdp.read_attribute(mut s: Sdp, name: str, value: view str) {
+    match name {
+        "ice-lite" => { s.ice_lite = true }
+        "ice-ufrag" => { if s.ufrag.len() == 0 { s.ufrag = value.to_owned() } }
+        "ice-pwd" => { if s.pwd.len() == 0 { s.pwd = value.to_owned() } }
+        "setup" => { if s.setup is .None { s.setup = parse_setup(value) } }
+        "fingerprint" => { prefer_fingerprint(mut s.fingerprint, value) }
+        "candidate" => { s.candidates.push("candidate:$value") }
+        _ => {}
+    }
+}
+
+priv fn parse_setup(value: str) -> Option<SdpSetup> {
+    match value {
+        "actpass" => .Some(.ActPass)
+        "active" => .Some(.Active)
+        "passive" => .Some(.Passive)
+        _ => .None
+    }
+}
+
+/// Replaces `best` if there is none yet, or if `value` has a hash we'd rather check.
+priv fn prefer_fingerprint(mut best: Option<SdpFingerprint>, value: str) {
+    let space = next_mark(value, 0, ' ')
+    if space == 0 || space == value.len() { return }
+    let given = value[0..space].clone()
+    let hash = std.text.ascii_lower_str(given)
+    let rank = hash_rank(hash)
+    if best is .Some(old) && hash_rank(old.hash) <= rank { return }
+    let bytes: Vec<u8> = []
+    let digits: [u8] = value
+    let at = space + 1
+    loop {
+        if value.len() - at < 2 { return }
+        let .Some(high) = hex_digit(digits[at]) else { return }
+        let .Some(low) = hex_digit(digits[at + 1]) else { return }
+        bytes.push(high << 4 | low)
+        at += 2
+        if at == value.len() { break }
+        if digits[at] != ':' { return }
+        at += 1
+    }
+    best = .Some(SdpFingerprint { hash, bytes })
+}
+
+priv fn hash_rank(hash: str) -> u8 { if hash == "sha-256" { 0 } else if hash == "sha-1" { 1 } else { 2 } }
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let small = b | 0x20
+    if small >= 'a' && small <= 'f' { .Some(small - 'a' + 10) } else { .None }
+}
+
+/// `<media> <port> <protocol> <payload types>`
+priv fn begin_line(row: str) -> SdpDraft fails { SdpError } {
+    let words = std.text.words_views(row)
+    if words.len() < 4 { fail SdpError { reason: "Invalid m= line" } }
+    let srtp = words[2] == "UDP/TLS/RTP/SAVPF"
+    if !srtp && words[2] != "UDP/DTLS/SCTP" && words[2] != "DTLS/SCTP" {
+        fail SdpError { reason: "Unknown protocol in m= line: ${words[2]}" }
+    }
+    let kind: SdpKind = match words[0] {
+        "audio" => .Audio
+        "video" => .Video
+        "application" => .Application
+        _ => .Other
+    }
+    let line = SdpLine { kind, media: words[0].to_owned(), disabled: words[1] == "0", mid: "" }
+    if srtp {
+        // A rejected line may name any formats, or none: then this is no list of payload types.
+        for i in 3..words.len() {
+            let .Some(pt) = number_up_to(words[i], 127) else {
+                line.pts.clear()
+                break
+            }
+            line.pts.push(pt.to_u8())
+        }
+    }
+    SdpDraft {
+        line: move line, srtp, mids: 0, setups: 0, directions: 0, maps: [0; 128], uses: [.Unknown; 128], places: [0; 128],
+        formats: [], feedback: [],
+    }
+}
+
+/// Takes over `a=name:value` with the value at `text[from..to]`.
+priv fn SdpDraft.read_attribute(mut d: SdpDraft, text: str, name: str, from: u64, to: u64) {
+    let value: view str = text[from..to]
+    match name {
+        "mid" => {
+            d.mids += 1
+            d.line.mid = value.to_owned()
+        }
+        "sendrecv" => { d.set_direction(.SendRecv) }
+        "sendonly" => { d.set_direction(.SendOnly) }
+        "recvonly" => { d.set_direction(.RecvOnly) }
+        "inactive" => { d.set_direction(.Inactive) }
+        "ice-ufrag" => { if d.line.ufrag.len() == 0 { d.line.ufrag = value.to_owned() } }
+        "ice-pwd" => { if d.line.pwd.len() == 0 { d.line.pwd = value.to_owned() } }
+        "fingerprint" => { prefer_fingerprint(mut d.line.fingerprint, value) }
+        "candidate" => { d.line.candidates.push("candidate:$value") }
+        "setup" => {
+            let setup = parse_setup(value)
+            if setup is .Some(_) {
+                d.setups += 1
+                d.line.setup = setup
+            }
+        }
+        "msid" => {
+            let space = next_mark(value, 0, ' ')
+            if space > 0 && space + 1 < value.len() && d.line.msid is .None {
+                d.line.msid = .Some(SdpMsid { stream: name_or_none(value[0..space]), track: name_or_none(value[space + 1..value.len()]) })
+            }
+        }
+        "extmap" => { read_extension(mut d.line.extensions, value) }
+        "rtpmap" => { d.read_codec(value) }
+        "fmtp" | "rtcp-fb" => {
+            let space = next_mark(value, 0, ' ')
+            if space < value.len() && number_up_to(value[0..space], 127) is .Some(pt) {
+                let note = SdpNote { pt: pt.to_u8(), from: from + space + 1, to }
+                if name == "fmtp" { d.formats.push(note) } else { d.feedback.push(note) }
+            }
+        }
+        "rid" => {
+            let words = std.text.words_views(value)
+            if words.len() >= 2 && (words[1] == "send" || words[1] == "recv") && is_rid(words[0]) { d.line.rids.push(words[0].to_owned()) }
+        }
+        "simulcast" => { if parse_simulcast(value) is .Some(x) { d.line.simulcast = .Some(move x) } }
+        "ssrc" => { read_ssrc(mut d.line.ssrcs, value) }
+        "ssrc-group" => {
+            let words = std.text.words_views(value)
+            if words.len() != 3 || !words[0].eq_ignore_ascii_case("FID") { return }
+            let .Some(main) = number_up_to(words[1], 0xffff_ffff) else { return }
+            let .Some(repair) = number_up_to(words[2], 0xffff_ffff) else { return }
+            if ssrc_place(mut d.line.ssrcs, main.to_u32()) is .None { return }
+            let .Some(i) = ssrc_place(mut d.line.ssrcs, repair.to_u32()) else { return }
+            d.line.ssrcs[i].repairs = .Some(main.to_u32())
+        }
+        "sctp-port" => { if number_up_to(value, 65_535) is .Some(port) { d.line.sctp_port = .Some(port.to_u16()) } }
+        "max-message-size" => { d.line.max_message_size = number_up_to(value, 18_446_744_073_709_551_615) }
+        _ => {}
+    }
+}
+
+priv fn SdpDraft.set_direction(mut d: SdpDraft, direction: SdpDirection) {
+    d.directions += 1
+    d.line.direction = direction
+}
+
+priv fn name_or_none(s: view str) -> str { if s == "-" { "" } else { s.to_owned() } }
+
+/// Letters, digits, `-` and `_` (RFC 8851).
+priv fn is_rid(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if !std.text.is_ascii_alnum(b[i]) && b[i] != '-' && b[i] != '_' { return false }
+    }
+    b.len() > 0
+}
+
+/// `<number>[/<direction>] <URI> …`. The first number for an extension counts.
+priv fn read_extension(mut ids: RtpExtIds, value: str) {
+    let space = next_mark(value, 0, ' ')
+    if space == value.len() { return }
+    let slash = next_mark(value[0..space], 0, '/')
+    let .Some(id) = number_up_to(value[0..slash], 16) else { return }
+    let n = id.to_u8()
+    let uri: view str = value[space + 1..next_mark(value, space + 1, ' ')]
+    if uri == EXT_AUDIO_LEVEL && ids.audio_level == 0 { ids.audio_level = n }
+    if uri == EXT_TRANSPORT_CC && ids.transport_cc == 0 { ids.transport_cc = n }
+    if uri == EXT_MID && ids.mid == 0 { ids.mid = n }
+    if uri == EXT_RID && ids.rid == 0 { ids.rid = n }
+    if uri == EXT_REPAIRED_RID && ids.repaired_rid == 0 { ids.repaired_rid = n }
+}
+
+/// `<payload type> <codec>/<clock rate>[/<channels>]`
+priv fn SdpDraft.read_codec(mut d: SdpDraft, value: str) {
+    let space = next_mark(value, 0, ' ')
+    if space == value.len() { return }
+    let .Some(number) = number_up_to(value[0..space], 127) else { return }
+    let slash = next_mark(value, space + 1, '/')
+    if slash == value.len() { return }
+    let second = next_mark(value, slash + 1, '/')
+    let .Some(clock) = number_up_to(value[slash + 1..second], 0xffff_ffff) else { return }
+    let channels: Option<u8> = .None
+    if second < value.len() {
+        let .Some(n) = number_up_to(value[second + 1..value.len()], 255) else { return }
+        channels = .Some(n.to_u8())
+    }
+    if clock == 0 { return }
+    if d.maps[number] < 255 { d.maps[number] += 1 }
+    if d.maps[number] > 1 { return }
+    let name: view str = value[space + 1..slash]
+    let codec: SdpCodec = if name.eq_ignore_ascii_case("opus") { .Opus }
+        else if name.eq_ignore_ascii_case("h264") { .H264 }
+        else if name.eq_ignore_ascii_case("vp8") { .Vp8 }
+        else {
+            if name.eq_ignore_ascii_case("rtx") { d.uses[number] = .Rtx } else if name.eq_ignore_ascii_case("red") { d.uses[number] = .Red }
+            return
+        }
+    d.uses[number] = .Codec
+    d.places[number] = d.line.payloads.len().to_u8()
+    d.line.payloads.push(SdpPayload { pt: number.to_u8(), codec, clock: clock.to_u32(), channels })
+}
+
+/// `send|recv <layers> [recv|send <layers>]`: layers are separated by `;`, alternatives for one by
+/// `,` of which the first counts. A `~` marks a layer that starts paused.
+priv fn parse_simulcast(value: str) -> Option<SdpSimulcast> {
+    let words = std.text.words_views(value)
+    if words.len() != 2 && words.len() != 4 { return .None }
+    let s = SdpSimulcast { send: [], recv: [] }
+    if words.len() == 4 && words[0] == words[2] { return .None }
+    let i: u64 = 0
+    while i < words.len() {
+        let layers = parse_layers(words[i + 1])
+        if layers.len() == 0 { return .None }
+        match words[i] {
+            "send" => { s.send = move layers }
+            "recv" => { s.recv = move layers }
+            _ => return .None
+        }
+        i += 2
+    }
+    .Some(s)
+}
+
+/// Empty if anything in it is no name of a layer.
+priv fn parse_layers(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at <= list.len() {
+        let end = next_mark(list, at, ';')
+        let group: view str = list[at..end]
+        let first: view str = group[(if group.starts_with("~") { 1 } else { 0 })..next_mark(group, 0, ',')]
+        if !is_rid(first) { return [] }
+        out.push(first.to_owned())
+        at = end + 1
+    }
+    out
+}
+
+/// `<ssrc> <attribute>:<value>`
+priv fn read_ssrc(mut ssrcs: Vec<SdpSsrc>, value: str) {
+    let space = next_mark(value, 0, ' ')
+    let colon = next_mark(value, space, ':')
+    if colon == value.len() { return }
+    let .Some(ssrc) = number_up_to(value[0..space], 0xffff_ffff) else { return }
+    let .Some(i) = ssrc_place(mut ssrcs, ssrc.to_u32()) else { return }
+    let name: view str = value[space + 1..colon]
+    let what: view str = value[colon + 1..value.len()]
+    if name.eq_ignore_ascii_case("cname") {
+        ssrcs[i].cname = what.to_owned()
+    } else if name.eq_ignore_ascii_case("msid") {
+        let words = std.text.words_views(what)
+        if words.len() > 0 { ssrcs[i].stream = name_or_none(words[0]) }
+        if words.len() > 1 { ssrcs[i].track = name_or_none(words[1]) }
+    }
+}
+
+/// Finds an SSRC in the list or adds it. `None` if there are too many.
+priv fn ssrc_place(mut ssrcs: Vec<SdpSsrc>, ssrc: u32) -> Option<u64> {
+    for i in 0..ssrcs.len() {
+        if ssrcs[i].ssrc == ssrc { return .Some(i) }
+    }
+    if ssrcs.len() == SDP_MAX_SSRCS { return .None }
+    ssrcs.push(SdpSsrc { ssrc })
+    .Some(ssrcs.len() - 1)
+}
+
+/// Checks a line, and gives each codec its parameters, feedback and helpers.
+priv fn finish_line(move d: SdpDraft, text: str) -> SdpLine fails { SdpError } {
+    if d.mids == 0 { fail SdpError { reason: "Media is missing a=mid: ${d.line.media}" } }
+    if d.mids > 1 { fail SdpError { reason: "Media has more than one a=mid: ${d.line.media}" } }
+    let mid: view str = d.line.mid
+    if d.setups > 1 { fail SdpError { reason: "Expected 0 or 1 a=setup: line for mid: $mid" } }
+    if d.srtp {
+        if d.directions != 1 { fail SdpError { reason: "Expected exactly one of a=sendrecv, a=sendonly, a=recvonly, a=inactive for mid: $mid" } }
+        if d.line.pts.len() == 0 && !d.line.disabled { fail SdpError { reason: "Expected at least one PT for mid: $mid" } }
+    }
+    for i in 0..d.line.pts.len() {
+        let pt = d.line.pts[i]
+        let maps = d.maps[pt.to_u64()]
+        // PCMU, PCMA, G722 and comfort noise have fixed numbers.
+        if maps == 0 && pt != 0 && pt != 8 && pt != 9 && pt != 13 { fail SdpError { reason: "Missing a=rtpmap:$pt for mid: $mid" } }
+        if maps > 1 { fail SdpError { reason: "More than one a=rtpmap:$pt for mid: $mid" } }
+    }
+
+    let repaired: [u8; 128] = [255; 128]
+    for i in 0..d.formats.len() {
+        let note = d.formats[i]
+        let n = note.pt.to_u64()
+        let value: view str = text[note.from..note.to]
+        let format = SdpFormat {}
+        if d.uses[n] == .Codec { format = d.line.payloads[d.places[n].to_u64()].format }
+        let apt = read_format(mut format, value)
+        if apt is .Some(pt) {
+            if repaired[n] != 255 && repaired[n] != pt { fail SdpError { reason: "PT $n has conflicting apt values ${repaired[n]} and $pt for mid: $mid" } }
+            repaired[n] = pt
+        }
+        match d.uses[n] {
+            .Codec => { d.line.payloads[d.places[n].to_u64()].format = format }
+            .Rtx => {
+                if apt is .Some(pt) && d.uses[pt.to_u64()] == .Codec { d.line.payloads[d.places[pt.to_u64()].to_u64()].rtx = .Some(note.pt) }
+            }
+            .Red => {
+                // What each packet carries, newest first: `111/111`.
+                let slash = next_mark(value, 0, '/')
+                if slash < value.len() && number_up_to(value[0..slash], 127) is .Some(pt) && d.uses[pt] == .Codec {
+                    let place = d.places[pt].to_u64()
+                    if d.line.payloads[place].codec == .Opus { d.line.payloads[place].red = .Some(note.pt) }
+                }
+            }
+            .Unknown => {}
+        }
+    }
+    for i in 0..d.feedback.len() {
+        let note = d.feedback[i]
+        if d.uses[note.pt.to_u64()] != .Codec { continue }
+        let place = d.places[note.pt.to_u64()].to_u64()
+        match text[note.from..note.to] {
+            "transport-cc" => { d.line.payloads[place].transport_cc = true }
+            "goog-remb" => { d.line.payloads[place].remb = true }
+            "ccm fir" => { d.line.payloads[place].fir = true }
+            "nack" => { d.line.payloads[place].nack = true }
+            "nack pli" => { d.line.payloads[place].pli = true }
+            _ => {}
+        }
+    }
+    move d.line
+}
+
+/// Reads `name=value;name=value` into `f`. Returns the payload type in `apt`.
+priv fn read_format(mut f: SdpFormat, value: str) -> Option<u8> {
+    let apt: Option<u8> = .None
+    let at: u64 = 0
+    while at < value.len() {
+        let end = next_mark(value, at, ';')
+        let pair: view str = value[at..end]
+        at = end + 1
+        let equals = next_mark(pair, 0, '=')
+        if equals == pair.len() { continue }
+        let given = pair[0..equals].trim_view().to_owned()
+        let v: view str = pair[equals + 1..pair.len()].trim_view()
+        match std.text.ascii_lower_str(given) {
+            "minptime" => { if number_up_to(v, 255) is .Some(n) { f.minptime = .Some(n.to_u8()) } }
+            "stereo" => { f.stereo = .Some(v == "1") }
+            "sprop-stereo" => { f.sprop_stereo = .Some(v == "1") }
+            "useinbandfec" => { f.inband_fec = .Some(v == "1") }
+            "usedtx" => { f.dtx = .Some(v == "1") }
+            "level-asymmetry-allowed" => { f.level_asymmetry_allowed = .Some(v == "1") }
+            "packetization-mode" => { if number_up_to(v, 255) is .Some(n) { f.packetization_mode = .Some(n.to_u8()) } }
+            "profile-level-id" => { if parse_hex_u32(v) is .Some(n) { f.profile_level_id = .Some(n) } }
+            "apt" => { if number_up_to(v, 127) is .Some(n) { apt = .Some(n.to_u8()) } }
+            _ => {}
+        }
+    }
+    apt
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 8 { return .None }
+    let n: u32 = 0
+    for i in 0..b.len() {
+        let .Some(digit) = hex_digit(b[i]) else { return .None }
+        n = n << 4 | digit.to_u32()
+    }
+    .Some(n)
+}
+
+/// What must hold between the lines.
+priv fn Sdp.check_lines(s: Sdp) fails { SdpError } {
+    let bundled: Set<str> = Set.new()
+    for i in 0..s.bundle.len() { let _ = bundled.insert_str_view(s.bundle[i]) }
+    let seen: Set<str> = Set.new()
+    let next: u64 = 0
+    for i in 0..s.lines.len() {
+        let mid: view str = s.lines[i].mid
+        if !seen.insert_str_view(mid) { fail SdpError { reason: "Mid $mid is used by more than one m-line" } }
+        // Port 0 means rejected, unless the line is in the bundle.
+        if s.lines[i].disabled && !bundled.contains(mid) { continue }
+        if next < s.bundle.len() && s.bundle[next] != mid { fail SdpError { reason: "Mid order not matching a=group $mid != ${s.bundle[next]}" } }
+        next += 1
+    }
+    if next != s.bundle.len() { fail SdpError { reason: "a=group mid count doesn't match m-line count ${s.bundle.len()} != $next" } }
+}
+
+/// Credentials, fingerprint and role from the first line of the bundle, or else from the session.
+/// Empty where a description lacks them. Without a bundle any line that has them will do.
+pub fn Sdp.transport(s: Sdp) -> SdpTransport {
+    let t = SdpTransport { ufrag: "", pwd: "", fingerprint: .None, setup: .None }
+    for i in 0..s.lines.len() {
+        if s.bundle.len() > 0 && s.lines[i].mid != s.bundle[0] { continue }
+        let ufrag: view str = if s.lines[i].ufrag.len() > 0 { s.lines[i].ufrag } else { s.ufrag }
+        let pwd: view str = if s.lines[i].pwd.len() > 0 { s.lines[i].pwd } else { s.pwd }
+        // Both from one line: another one's may be from before a restart.
+        if t.ufrag.len() == 0 && ufrag.len() > 0 && pwd.len() > 0 {
+            t.ufrag = ufrag.to_owned()
+            t.pwd = pwd.to_owned()
+        }
+        if t.fingerprint is .None { t.fingerprint = s.lines[i].fingerprint.clone() }
+        if t.setup is .None { t.setup = s.lines[i].setup }
+    }
+    if t.ufrag.len() == 0 && s.ufrag.len() > 0 && s.pwd.len() > 0 {
+        t.ufrag = s.ufrag.clone()
+        t.pwd = s.pwd.clone()
+    }
+    if t.fingerprint is .None { t.fingerprint = s.fingerprint.clone() }
+    if t.setup is .None { t.setup = s.setup }
+    t
+}
+
+/// The candidates of all lines, each once.
+pub fn Sdp.all_candidates(s: Sdp) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for c in s.candidates { if seen.insert(c.clone()) { out.push(c.clone()) } }
+    for line in s.lines {
+        for c in line.candidates { if seen.insert(c.clone()) { out.push(c.clone()) } }
+    }
+    out
+}
+
+/// Writes a description. Credentials, fingerprint and role of the session go into every line.
+/// `candidates` are finished lines (`a=candidate:…` with line ends) for the first line. Of an
+/// `SdpLine` it ignores `setup`, `ufrag`, `pwd`, `fingerprint`, `candidates`, `rids` and `pts`:
+/// these follow from the rest.
+pub fn write_sdp(s: Sdp, candidates: str) -> str {
+    let out = "v=0\r\no=str0m-0.26.0 ${s.id} 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE"
+    let streams: Vec<str> = []
+    for line in s.lines {
+        if line.disabled { continue }
+        out.push(" ${line.mid}")
+        if line.msid is .Some(m) && !streams.contains(m.stream) { streams.push(m.stream.clone()) }
+    }
+    out.push("\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS ")
+    for i in 0..streams.len() {
+        if i > 0 { out.push(" ") }
+        out.push(streams[i])
+    }
+    out.push("\r\n")
+    if s.ice_lite { out.push("a=ice-lite\r\n") }
+
+    let transport = "a=ice-ufrag:${s.ufrag}\r\na=ice-pwd:${s.pwd}\r\na=ice-options:trickle\r\n"
+    if s.fingerprint is .Some(f) {
+        transport.push("a=fingerprint:${f.hash} ")
+        for i in 0..f.bytes.len() {
+            if i > 0 { transport.push(":") }
+            transport.push_hex_u64_upper(f.bytes[i].to_u64(), 2)
+        }
+        transport.push("\r\n")
+    }
+    if s.setup is .Some(x) { transport.push("a=setup:${x.text()}\r\n") }
+
+    for i in 0..s.lines.len() {
+        write_line(mut out, s.lines[i], if i == 0 { candidates } else { "" }, transport)
+    }
+    out
+}
+
+priv fn SdpSetup.text(x: SdpSetup) -> str { match x { .ActPass => "actpass", .Active => "active", .Passive => "passive" } }
+
+priv fn write_line(mut out: str, line: SdpLine, candidates: str, transport: str) {
+    let port: u64 = if line.disabled { 0 } else { 9 }
+    let media: view str = match line.kind { .Audio => "audio", .Video => "video", .Application => "application", .Other => line.media }
+    if line.kind == .Application {
+        out.push("m=application $port UDP/DTLS/SCTP webrtc-datachannel")
+    } else {
+        out.push("m=$media $port UDP/TLS/RTP/SAVPF")
+        for p in line.payloads {
+            // Browsers use redundancy only if it comes before the codec itself.
+            if p.red is .Some(red) { out.push(" $red") }
+            out.push(" ${p.pt}")
+            if p.rtx is .Some(rtx) { out.push(" $rtx") }
+        }
+        if line.payloads.len() == 0 { out.push(" 0") }
+    }
+    out.push("\r\nc=IN IP4 0.0.0.0\r\n")
+    out.push(candidates)
+    out.push(transport)
+    out.push("a=mid:${line.mid}\r\n")
+    if line.kind == .Application {
+        out.push("a=sctp-port:${line.sctp_port ?? 5_000}\r\n")
+        if line.max_message_size is .Some(n) { out.push("a=max-message-size:$n\r\n") }
+        return
+    }
+
+    for id in 1..17u8 {
+        let uri = if line.extensions.audio_level == id && line.kind == .Audio { EXT_AUDIO_LEVEL }
+            else if line.extensions.transport_cc == id { EXT_TRANSPORT_CC }
+            else if line.extensions.mid == id { EXT_MID }
+            else if line.extensions.rid == id { EXT_RID }
+            else if line.extensions.repaired_rid == id { EXT_REPAIRED_RID }
+            else { continue }
+        out.push("a=extmap:$id $uri\r\n")
+    }
+    out.push(match line.direction {
+        .SendRecv => "a=sendrecv\r\n"
+        .SendOnly => "a=sendonly\r\n"
+        .RecvOnly => "a=recvonly\r\n"
+        .Inactive => "a=inactive\r\n"
+    })
+    if line.msid is .Some(m) && !line.disabled { out.push("a=msid:${name_or_dash(m.stream)} ${m.track}\r\n") }
+    out.push("a=rtcp-mux\r\n")
+    for p in line.payloads { write_payload(mut out, p) }
+    if line.simulcast is .Some(x) {
+        for rid in x.recv { out.push("a=rid:$rid recv\r\n") }
+        for rid in x.send { out.push("a=rid:$rid send\r\n") }
+        out.push("a=simulcast:")
+        write_layers(mut out, "send", x.send)
+        if x.send.len() > 0 && x.recv.len() > 0 { out.push(" ") }
+        write_layers(mut out, "recv", x.recv)
+        out.push("\r\n")
+    }
+    if line.disabled { return }
+    for x in line.ssrcs {
+        out.push("a=ssrc:${x.ssrc} cname:${x.cname}\r\na=ssrc:${x.ssrc} msid:${name_or_dash(x.stream)} ${x.track}\r\n")
+    }
+    for x in line.ssrcs {
+        if x.repairs is .Some(main) { out.push("a=ssrc-group:FID $main ${x.ssrc}\r\n") }
+    }
+}
+
+priv fn name_or_dash(s: str) -> str { if s.len() == 0 { "-" } else { s.clone() } }
+
+priv fn write_layers(mut out: str, direction: str, layers: Vec<str>) {
+    for i in 0..layers.len() {
+        out.push(if i == 0 { "$direction " } else { ";" })
+        out.push(layers[i])
+    }
+}
+
+priv fn write_payload(mut out: str, p: SdpPayload) {
+    let name = match p.codec { .Opus => "opus", .H264 => "H264", .Vp8 => "VP8" }
+    let channels = if p.channels is .Some(n) { "/$n" } else { "" }
+    let pt = p.pt
+    out.push("a=rtpmap:$pt $name/${p.clock}$channels\r\n")
+    if p.transport_cc { out.push("a=rtcp-fb:$pt transport-cc\r\n") }
+    if p.remb { out.push("a=rtcp-fb:$pt goog-remb\r\n") }
+    if p.fir { out.push("a=rtcp-fb:$pt ccm fir\r\n") }
+    if p.nack { out.push("a=rtcp-fb:$pt nack\r\n") }
+    if p.pli { out.push("a=rtcp-fb:$pt nack pli\r\n") }
+    let f = p.format
+    let values: str = ""
+    if f.minptime is .Some(n) { values.push(";minptime=$n") }
+    push_flag(mut values, "stereo", f.stereo)
+    push_flag(mut values, "sprop-stereo", f.sprop_stereo)
+    push_flag(mut values, "useinbandfec", f.inband_fec)
+    push_flag(mut values, "usedtx", f.dtx)
+    push_flag(mut values, "level-asymmetry-allowed", f.level_asymmetry_allowed)
+    if f.packetization_mode is .Some(n) { values.push(";packetization-mode=$n") }
+    if f.profile_level_id is .Some(n) {
+        values.push(";profile-level-id=")
+        values.push_hex_u64(n.to_u64(), 6)
+    }
+    if values.len() > 0 { out.push("a=fmtp:$pt ${values[1..values.len()]}\r\n") }
+    if p.rtx is .Some(rtx) { out.push("a=rtpmap:$rtx rtx/${p.clock}\r\na=fmtp:$rtx apt=$pt\r\n") }
+    if p.red is .Some(red) { out.push("a=rtpmap:$red red/${p.clock}$channels\r\na=fmtp:$red $pt/$pt\r\n") }
+}
+
+priv fn push_flag(mut out: str, name: str, value: Option<bool>) {
+    if value is .Some(on) { out.push(if on { ";$name=1" } else { ";$name=0" }) }
+}
+
+/// The same direction as the other side sees it.
+pub fn SdpDirection.invert(d: SdpDirection) -> SdpDirection {
+    match d { .SendOnly => .RecvOnly, .RecvOnly => .SendOnly, .SendRecv => .SendRecv, .Inactive => .Inactive }
+}

@@ -1,0 +1,233 @@
+/// Chat, questions and polls for one room.
+namespace mk.core
+
+const CHAT_HISTORY: u64 = 200
+const MAX_CHAT_CHARS: u64 = 4_000
+const MAX_QUESTIONS: u64 = 1_000
+const MAX_QUESTION_CHARS: u64 = 1_000
+const MAX_POLLS: u64 = 100
+
+/// Allows short bursts, then a steady rate. Stops one person flooding a room.
+@derive(Copy)
+pub struct RateLimit { priv tokens: f32, priv burst: f32, priv per_second: f32, priv last: u64 }
+
+pub fn RateLimit.new(burst: f32, per_second: f32) -> RateLimit {
+    RateLimit { tokens: burst, burst, per_second, last: mk.now_us() }
+}
+
+pub fn RateLimit.allow(mut r: RateLimit, now: u64) -> bool {
+    let gone = if now > r.last { now - r.last } else { 0 }
+    r.tokens = std.num.min(r.tokens + gone.to_f32() / 1e6 * r.per_second, r.burst)
+    r.last = now
+    if r.tokens < 1.0 { return false }
+    r.tokens -= 1.0
+    true
+}
+
+pub struct Social {
+    /// Oldest first.
+    priv chat: Vec<mk.proto.ChatMessage>
+    /// Identities are chosen by outsiders, so maps of them are hashed with this.
+    priv hash_key: std.crypto.SipKey
+    priv last_chat: std.SecureMap<str, u64>
+    priv questions: Vec<StoredQuestion>
+    priv polls: Vec<StoredPoll>
+}
+
+priv struct StoredQuestion {
+    question: mk.proto.Question
+    anonymous: bool
+    voters: std.SecureMap<str, ()>
+}
+
+priv struct StoredPoll {
+    poll: mk.proto.Poll
+    live_results: bool
+    votes: std.SecureMap<str, Vec<u32>>
+}
+
+pub fn Social.new() -> Social needs { mk.native.Crypto } {
+    let random: [u8; 16] = [0; 16]
+    mk.native.Crypto.random(mut random)
+    let hash_key = std.crypto.SipKey.from_bytes(random)
+    Social { chat: [], hash_key, last_chat: std.SecureMap.with_key(hash_key), questions: [], polls: [] }
+}
+
+/// The text without space around it, if there is any and it isn't too long.
+priv fn clean(text: str, max: u64, what: str) -> str fails { mk.proto.Refusal } {
+    let text = text.trim()
+    if text.is_empty() { fail mk.proto.Refusal { reason: "$what is empty" } }
+    // Only longer text in bytes can be longer in characters.
+    if text.len() > max {
+        let chars: u64 = 0
+        for _ in text.chars() { chars += 1 }
+        if chars > max { fail mk.proto.Refusal { reason: "$what is longer than $max characters" } }
+    }
+    text
+}
+
+pub fn Social.add_chat(
+    mut s: Social, from: str, from_name: str, text: str, to: Option<str>, slow_mode: u32, now: u64
+) -> mk.proto.ChatMessage needs { mk.native.Crypto, std.sys.Clock } fails { mk.proto.Refusal } {
+    let text = clean(text, MAX_CHAT_CHARS, "message")?
+    if slow_mode > 0 && s.last_chat.get_cloned(from) is .Some(last) && now < last + slow_mode.to_u64() * 1_000_000 {
+        fail mk.proto.Refusal { reason: "slow mode is on: one message every $slow_mode seconds" }
+    }
+    s.last_chat.insert(from.clone(), now)
+    let m = mk.proto.ChatMessage {
+        id: mk.proto.new_id("MS"),
+        from: from.clone(),
+        from_name: from_name.clone(),
+        text: move text,
+        sent_at: mk.proto.now_ms(),
+        to: to.clone(),
+    }
+    if s.chat.len() == CHAT_HISTORY { let _ = s.chat.try_remove(0) }
+    s.chat.push(m.clone())
+    m
+}
+
+pub fn Social.delete_chat(mut s: Social, id: str) fails { mk.proto.Refusal } {
+    let .Some(at) = s.chat.find_index({ m => m.id == id }) else {
+        fail mk.proto.Refusal { reason: "message not found" }
+    }
+    let _ = s.chat.try_remove(at)
+}
+
+/// What `identity` may see, private messages included.
+pub fn Social.chat_for(s: Social, identity: str) -> Vec<mk.proto.ChatMessage> {
+    s.chat.filter { m => m.from == identity || !(m.to is .Some(to)) || to == identity }
+}
+
+pub fn Social.ask(mut s: Social, from: str, from_name: str, text: str, anonymous: bool) -> str
+    needs { mk.native.Crypto, std.sys.Clock } fails { mk.proto.Refusal } {
+    let text = clean(text, MAX_QUESTION_CHARS, "question")?
+    if s.questions.len() >= MAX_QUESTIONS { fail mk.proto.Refusal { reason: "too many questions" } }
+    let id = mk.proto.new_id("QU")
+    s.questions.push(StoredQuestion {
+        question: mk.proto.Question {
+            id: id.clone(),
+            text: move text,
+            from: .Some(from.clone()),
+            from_name: .Some(from_name.clone()),
+            asked_at: mk.proto.now_ms(),
+            upvotes: 0,
+            answered: false,
+            answer: .None,
+        },
+        anonymous,
+        voters: std.SecureMap.with_key(s.hash_key),
+    })
+    id
+}
+
+priv fn Social.find_question(s: Social, id: str) -> u64 fails { mk.proto.Refusal } {
+    let .Some(at) = s.questions.find_index({ q => q.question.id == id }) else {
+        fail mk.proto.Refusal { reason: "question not found" }
+    }
+    at
+}
+
+pub fn Social.upvote(mut s: Social, who: str, id: str, up: bool) fails { mk.proto.Refusal } {
+    let at = s.find_question(id)?
+    if up { s.questions[at].voters.insert(who.clone(), ()) } else { let _ = s.questions[at].voters.remove(who) }
+    s.questions[at].question.upvotes = s.questions[at].voters.len().to_u32()
+}
+
+pub fn Social.answer(mut s: Social, id: str, answer: Option<str>) fails { mk.proto.Refusal } {
+    let text: Option<str> = if answer is .Some(a) { .Some(clean(a, MAX_CHAT_CHARS, "answer")?) } else { .None }
+    let at = s.find_question(id)?
+    s.questions[at].question.answered = true
+    s.questions[at].question.answer = move text
+}
+
+pub fn Social.dismiss(mut s: Social, id: str) fails { mk.proto.Refusal } {
+    let at = s.find_question(id)?
+    let _ = s.questions.try_remove(at)
+}
+
+/// Moderators see who asked an anonymous question. Nobody else does.
+pub fn Social.question(s: Social, id: str, moderator: bool) -> Option<mk.proto.Question> {
+    let .Some(at) = s.questions.find_index({ q => q.question.id == id }) else { return .None }
+    .Some(s.questions[at].seen_by(moderator))
+}
+
+pub fn Social.questions(s: Social, moderator: bool) -> Vec<mk.proto.Question> {
+    [q.seen_by(moderator) for q in s.questions]
+}
+
+pub fn Social.create_poll(mut s: Social, question: str, options: Vec<str>, multiple: bool, live_results: bool) -> str
+    needs { mk.native.Crypto } fails { mk.proto.Refusal } {
+    if s.polls.len() >= MAX_POLLS { fail mk.proto.Refusal { reason: "too many polls" } }
+    if options.len() < 2 || options.len() > 20 { fail mk.proto.Refusal { reason: "a poll needs 2 to 20 options" } }
+    let cleaned: Vec<str> = []
+    for o in options { cleaned.push(clean(o, 200, "option")?) }
+    let id = mk.proto.new_id("PO")
+    s.polls.push(StoredPoll {
+        poll: mk.proto.Poll {
+            id: id.clone(),
+            question: clean(question, 500, "question")?,
+            options: move cleaned,
+            multiple,
+            open: true,
+            results: .Some(Vec.filled(options.len(), 0)),
+            voters: 0,
+        },
+        live_results,
+        votes: std.SecureMap.with_key(s.hash_key),
+    })
+    id
+}
+
+priv fn Social.find_poll(s: Social, id: str) -> u64 fails { mk.proto.Refusal } {
+    let .Some(at) = s.polls.find_index({ p => p.poll.id == id }) else {
+        fail mk.proto.Refusal { reason: "poll not found" }
+    }
+    at
+}
+
+/// Voting again replaces the earlier vote.
+pub fn Social.vote(mut s: Social, who: str, id: str, choices: [u32]) fails { mk.proto.Refusal } {
+    let at = s.find_poll(id)?
+    if !s.polls[at].poll.open { fail mk.proto.Refusal { reason: "this poll is closed" } }
+    let options = s.polls[at].poll.options.len()
+    let wanted = choices.to_vec()
+    wanted.sort_unstable()
+    wanted.dedup()
+    if wanted.any({ c => c.to_u64() >= options }) { fail mk.proto.Refusal { reason: "no such option" } }
+    if wanted.len() > 1 && !s.polls[at].poll.multiple {
+        fail mk.proto.Refusal { reason: "only one choice is allowed" }
+    }
+    if wanted.is_empty() { let _ = s.polls[at].votes.remove(who) } else { s.polls[at].votes.insert(who.clone(), move wanted) }
+    let totals: Vec<u32> = Vec.filled(options, 0)
+    s.polls[at].votes.for_each { _, voted => for c in voted { totals[c.to_u64()] += 1 } }
+    s.polls[at].poll.results = .Some(move totals)
+    s.polls[at].poll.voters = s.polls[at].votes.len().to_u32()
+}
+
+pub fn Social.close_poll(mut s: Social, id: str) fails { mk.proto.Refusal } {
+    let at = s.find_poll(id)?
+    s.polls[at].poll.open = false
+}
+
+pub fn Social.poll(s: Social, id: str, moderator: bool) -> Option<mk.proto.Poll> {
+    let .Some(at) = s.polls.find_index({ p => p.poll.id == id }) else { return .None }
+    .Some(s.polls[at].seen_by(moderator))
+}
+
+pub fn Social.polls(s: Social, moderator: bool) -> Vec<mk.proto.Poll> { [p.seen_by(moderator) for p in s.polls] }
+
+priv fn StoredQuestion.seen_by(q: StoredQuestion, moderator: bool) -> mk.proto.Question {
+    let seen = q.question.clone()
+    if q.anonymous && !moderator {
+        seen.from = .None
+        seen.from_name = .None
+    }
+    seen
+}
+
+priv fn StoredPoll.seen_by(p: StoredPoll, moderator: bool) -> mk.proto.Poll {
+    let seen = p.poll.clone()
+    if seen.open && !p.live_results && !moderator { seen.results = .None }
+    seen
+}

@@ -1,0 +1,318 @@
+namespace mk.rtc
+
+priv const MS: u64 = 1_000
+
+priv fn wanted(mut r: NackRegister, now: u64, rtt: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    r.collect(now, rtt, mut out)
+    out
+}
+
+priv fn arrived(seqs: [u64]) -> NackRegister {
+    let r = NackRegister.new(.None)
+    for s in seqs { let _ = r.update(s) }
+    r
+}
+
+test "pending requests end with repair or the last try" {
+    let r = arrived([10])
+    assert !r.pending()
+    let _ = r.update(12)
+    assert r.pending()
+    let _ = r.update(11)
+    assert !r.pending()
+    let _ = r.update(14)
+    let now: u64 = 0
+    for _ in 0..5 {
+        assert r.pending()
+        assert wanted(mut r, now, .None) == [13]
+        now += 105 * MS
+    }
+    assert !r.pending()
+    assert wanted(mut r, now, .None).is_empty()
+}
+
+priv fn check_retries(rtt: Option<u64>, interval: u64) {
+    let r = arrived([10, 13])
+    for attempt in 0..5 {
+        let due = 1_000_000 + interval * attempt
+        if attempt > 0 { assert wanted(mut r, due - 1, rtt).is_empty() }
+        assert r.pending()
+        assert wanted(mut r, due, rtt) == [11, 12]
+        assert wanted(mut r, due, rtt).is_empty()
+    }
+    assert !r.pending()
+    assert wanted(mut r, 1_000_000 + interval * 10, rtt).is_empty()
+}
+
+test "requests are repeated after a round trip, five times at most" {
+    check_retries(.None, 105 * MS)
+    check_retries(.Some(0), 5 * MS)
+    check_retries(.Some(20 * MS), 25 * MS)
+    check_retries(.Some(250 * MS), 255 * MS)
+}
+
+test "new losses and retries have their own deadlines" {
+    let r = arrived([10, 12])
+    assert wanted(mut r, 0, .None) == [11]
+    let _ = r.update(14)
+    assert wanted(mut r, 30 * MS, .None) == [13]
+    let _ = r.update(16)
+    // 11 is due again and 15 is new, but 13 isn't due yet.
+    assert wanted(mut r, 105 * MS, .None) == [11, 15]
+    assert wanted(mut r, 135 * MS, .None) == [13]
+    assert wanted(mut r, 210 * MS, .None) == [11, 15]
+}
+
+test "a retry waits for the latest round trip time" {
+    let r = arrived([10, 12])
+    assert wanted(mut r, 0, .None).len() == 1
+    assert wanted(mut r, 50 * MS, .Some(20 * MS)).len() == 1
+    assert wanted(mut r, 254 * MS, .Some(200 * MS)).is_empty()
+    assert wanted(mut r, 255 * MS, .Some(200 * MS)).len() == 1
+}
+
+test "repair clears only the packet that came" {
+    let r = arrived([10, 14])
+    assert wanted(mut r, 0, .None) == [11, 12, 13]
+    let _ = r.update(12)
+    assert wanted(mut r, 105 * MS, .None) == [11, 13]
+}
+
+test "a reused slot starts afresh" {
+    let r = arrived([10, 12])
+    assert wanted(mut r, 0, .None).len() == 1
+    for s in 13..112 { let _ = r.update(s) }
+    let _ = r.update(113)
+    assert wanted(mut r, 0, .None) == [112]
+}
+
+test "requests cross the wrap of the sequence number" {
+    let r = arrived([65_534, 65_538])
+    assert wanted(mut r, 0, .None) == [65_535, 65_536, 65_537]
+    let _ = r.update(65_536)
+    assert wanted(mut r, 104 * MS, .None).is_empty()
+    assert wanted(mut r, 105 * MS, .None) == [65_535, 65_537]
+}
+
+priv fn check_update(mut r: NackRegister, seq: u64, accepted: bool, start: u64, end: u64) {
+    assert r.accepts(seq) == accepted
+    assert r.update(seq) == accepted
+    assert r.start == start
+    assert r.end == end
+    // Nothing is left behind outside of the window.
+    for i in 0..101 {
+        let inside = false
+        for s in start..end + 1 { if s % 101 == i { inside = true } }
+        assert inside || (!r.slots[i].received && r.slots[i].tries == 0)
+    }
+}
+
+test "the window slides" {
+    let r = NackRegister.new(.None)
+    check_update(mut r, 10, true, 10, 10)
+    check_update(mut r, 9, false, 10, 10)
+    check_update(mut r, 10, false, 10, 10)
+    check_update(mut r, 110, true, 11, 110)
+    check_update(mut r, 111, true, 11, 111)
+    check_update(mut r, 112, true, 12, 112)
+    check_update(mut r, 13, true, 12, 112)
+    assert !r.accepts(13)
+    check_update(mut r, 113, true, 14, 113)
+    assert !r.accepts(113)
+    check_update(mut r, 14, true, 15, 113)
+}
+
+test "gaps are reported with their neighbours" {
+    assert wanted(mut arrived([110, 111]), 0, .None).is_empty()
+    assert wanted(mut arrived([110, 112]), 0, .None) == [111]
+    assert wanted(mut arrived([110, 113]), 0, .None) == [111, 112]
+    assert wanted(mut arrived([100, 101, 103, 105, 106, 107, 108, 109, 110]), 0, .None) == [102, 104]
+    let r = arrived([0, 0xffff_ffff_ff00])
+    assert wanted(mut r, 0, .None).len() == 100
+}
+
+test "gaps far apart" {
+    let r = arrived([100, 101])
+    for s in 103..124 { let _ = r.update(s) }
+    let _ = r.update(125)
+    assert wanted(mut r, 0, .None) == [102, 124]
+    let r = arrived([100, 101])
+    for s in 103..130 { if s != 118 { let _ = r.update(s) } }
+    assert wanted(mut r, 0, .None) == [102, 118]
+}
+
+test "a repaired stream asks for nothing" {
+    let r = NackRegister.new(.None)
+    for s in 100..116 { if s != 107 { let _ = r.update(s) } }
+    assert r.start == 107
+    let _ = r.update(107)
+    assert wanted(mut r, 0, .None).is_empty()
+    assert r.start == 115
+    for s in 116..3_106 { let _ = r.update(s) }
+    assert r.start == 3_105
+    for s in 3_106..3_116 { if s != 3_107 { let _ = r.update(s) } }
+    assert r.start == 3_107
+}
+
+test "gaps after a jump and out of order" {
+    let r = NackRegister.new(.None)
+    for s in 0..2_999 { let _ = r.update(s) }
+    for s in [3_003u64, 3_004, 3_000, 3_001] { let _ = r.update(s) }
+    assert wanted(mut r, 0, .None) == [2_999, 3_002]
+}
+
+test "jitter of an even stream is nothing" {
+    let r = RxRegister.new(.None)
+    for i in [4u64, 5] { let _ = r.update(i, i * 10_000, 1_234 + i.to_u32() * 900, 90_000, false) }
+    assert r.update(6, 55_000, 1_234 + 3 * 900, 48_000, true)
+    assert r.count == 3
+    assert r.clock == 90_000
+    let _ = r.update(7, 60_000, 1_234 + 6 * 900, 90_000, false)
+    let _ = r.update(8, 70_000, 1_234 + 7 * 900, 90_000, false)
+    assert r.jitter == 0.0
+}
+
+test "jitter converges on the deviation" {
+    let r = RxRegister.new(.None)
+    for i in 4u64..1_000 {
+        let at = if i % 2 == 0 { i * 10_000 - 10 } else { i * 10_000 + 10 }
+        let _ = r.update(i, at, 1_234 + i.to_u32() * 900, 90_000, false)
+    }
+    assert r.jitter > 19.99 && r.jitter < 20.01
+    let .Some(report) = r.report() else { fail std.NotFound {} }
+    assert report.jitter == 2
+}
+
+priv fn jitter_of(steps: [(u64, u32)], clock: u32) -> u32 {
+    let r = RxRegister.new(.None)
+    for i in 0..steps.len() { let _ = r.update(i, steps[i].0, steps[i].1, clock, false) }
+    let .Some(report) = r.report() else { return 0xffff_ffff }
+    report.jitter
+}
+
+test "jitter as libwebrtc computes it" {
+    assert jitter_of([(0, 0), (120_000, 960)], 48_000) == 300
+    assert jitter_of([(0, 1), (50_000, 161), (100_000, 321)], 8_000) == 29
+    // The same across the wrap of the timestamp.
+    assert jitter_of([(0, 0xffff_ffb0), (50_000, 80), (100_000, 240)], 8_000) == 29
+}
+
+test "losses in a report" {
+    let r = RxRegister.new(.None)
+    for s in [10u64, 11, 12, 13, 19] { let _ = r.update(s, 0, 0, 90_000, false) }
+    let .Some(report) = r.report() else { fail std.NotFound {} }
+    assert report.fraction_lost == 128
+    assert report.lost == 5
+    assert report.max_seq == 19
+    assert report.jitter == 0
+}
+
+test "losses are counted since the last report" {
+    let r = RxRegister.new(.None)
+    for s in 1..121 { if s != 118 && s != 119 { let _ = r.update(s, 0, 0, 90_000, false) } }
+    let .Some(first) = r.report() else { fail std.NotFound {} }
+    assert first.fraction_lost == 4 && first.lost == 2
+    // Two more than expected arrive: the ones that were late.
+    for s in 118..241 { let _ = r.update(s, 0, 0, 90_000, false) }
+    let .Some(second) = r.report() else { fail std.NotFound {} }
+    assert second.fraction_lost == 0 && second.lost == 0
+    let _ = r.update(1_300, 0, 0, 90_000, false)
+    let .Some(third) = r.report() else { fail std.NotFound {} }
+    assert third.fraction_lost == 255
+}
+
+test "more received than expected is a negative loss" {
+    let r = RxRegister.new(.None)
+    for s in [10u64, 12, 11] { let _ = r.update(s, 0, 0, 90_000, false) }
+    r.first = .Some(12)
+    let .Some(report) = r.report() else { fail std.NotFound {} }
+    assert report.lost == 0xff_fffe
+}
+
+test "a payload is found inside its buffer" {
+    let pool = Pool.new()
+    let data = std.bytes.Bytes.zeroed(8)
+    data.set(6, 7)
+    let x = pool.add(data, 5, 2)
+    assert pool.bytes(x) == [0u8, 7]
+    pool.release(x)
+    assert pool.live() == 0
+}
+
+test "bytes are forgotten after a second" {
+    let h = ByteHistory.new()
+    h.push(500_000, 22)
+    h.push(1_500_000, 33)
+    assert h.sum(1_500_000) == 55
+    assert h.sum(1_500_001) == 33
+    assert h.sum(9_000_000) == 0
+}
+
+priv fn packet(mut pool: Pool, seq: u64, len: u64) -> Write {
+    Write { pt: 96, seq, timestamp: 0, captured: 0, marker: false, nackable: true, payload: pool.add(std.bytes.Bytes.zeroed(len), 0, len) }
+}
+
+test "the cache finds, replaces and forgets packets" {
+    let pool = Pool.new()
+    let c = RtxCache.new(10, 3_000_000)
+    assert c.get(1) is .None
+    c.push(packet(mut pool, 1, 30), 0, mut pool)
+    c.resent(1, 5)
+    let .Some(x) = c.get(1) else { fail std.NotFound {} }
+    assert x.resent_at == .Some(5)
+    // The same slot after the sequence number has wrapped.
+    c.push(packet(mut pool, 65_541, 8), 0, mut pool)
+    assert c.get(1) is .None
+    let .Some(x) = c.get(65_541) else { fail std.NotFound {} }
+    assert x.resent_at is .None
+    assert c.last_seq() == .Some(65_541)
+    assert pool.live() == 1
+    c.clear(mut pool)
+    assert c.get(65_541) is .None
+    assert pool.live() == 0
+}
+
+test "the cache grows to its limit" {
+    let pool = Pool.new()
+    let c = RtxCache.new(1_024, 3_000_000)
+    for s in 1..3_001 { c.push(packet(mut pool, s, 8), s, mut pool) }
+    assert pool.live() == 1_024
+    for s in 1_977..3_001 { assert c.get(s) is .Some(_) }
+    assert c.get(1_976) is .None
+    // What comes before the oldest one held isn't taken.
+    let c2 = RtxCache.new(10, 3_000_000)
+    c2.push(packet(mut pool, 6, 8), 0, mut pool)
+    c2.push(packet(mut pool, 5, 8), 0, mut pool)
+    assert c2.get(5) is .None
+    c.clear(mut pool)
+    c2.clear(mut pool)
+    assert pool.live() == 0
+}
+
+test "the cache forgets by age, gaps included" {
+    let pool = Pool.new()
+    let c = RtxCache.new(400, 1_000_000)
+    for s in 1..201 { if s % 3 != 0 { c.push(packet(mut pool, s, 8), s * 10_000, mut pool) } }
+    assert c.get(98) is .None
+    assert c.get(100) is .Some(_)
+    assert c.get(200) is .Some(_)
+    c.clear(mut pool)
+    assert pool.live() == 0
+}
+
+test "padding takes the largest packet that is small enough" {
+    let pool = Pool.new()
+    let c = RtxCache.new(100, 3_000_000)
+    assert c.below(1_000) is .None
+    c.push(packet(mut pool, 1, 8), 0, mut pool)
+    c.push(packet(mut pool, 2, 400), 0, mut pool)
+    c.push(packet(mut pool, 3, 1_990), 0, mut pool)
+    assert c.below(24) is .None
+    assert c.below(25) is .Some(w) && w.seq == 1
+    assert c.below(400) is .Some(w) && w.seq == 1
+    assert c.below(1_100) is .Some(w) && w.seq == 2
+    assert c.below(100_000) is .Some(w) && w.seq == 3
+    c.clear(mut pool)
+    assert pool.live() == 0
+}

@@ -1,0 +1,318 @@
+/// Settings from environment variables.
+namespace mk.server
+
+const MIN_SECRET: u64 = 32
+/// How long TURN credentials work. A client keeps a relay open past this, but can't start one.
+pub const TURN_LIFETIME_SECS: u64 = 12 * 3_600
+
+/// What is wrong with the settings.
+pub struct ConfigError { pub message: str }
+
+/// Settings for recording. Checked like the Rust server does, but nothing here records yet.
+pub struct RecorderConfig {
+    pub storage: mk.proto.StorageTarget
+    pub local_root: str
+    pub asset_dir: Option<str>
+    pub font_dir: Option<str>
+    pub encoder_threads: u64
+    pub hls_base: str
+    /// Another server makes the videos.
+    pub composed_elsewhere: bool
+}
+
+pub struct Config {
+    pub role: mk.proto.ServerRole
+    pub bind: std.sys.SocketAddr
+    /// At least one. Webhooks are signed with the first.
+    pub keys: Vec<mk.proto.ApiKey>
+    /// Media ports. `.None` turns one off.
+    pub udp_bind: Option<std.sys.SocketAddr>
+    pub tcp_bind: Option<std.sys.SocketAddr>
+    /// Ask this STUN server for our public UDP address, and send connectivity checks ourselves.
+    pub stun_server: Option<str>
+    /// `host:port` of a TCP proxy in front of the media port. Looked up again every minute.
+    pub tcp_advertise_host: Option<str>
+    pub udp_advertise_hosts: Vec<str>
+    /// Media worker threads. 0 picks one per CPU, up to 8.
+    pub workers: u64
+    pub auto_create: bool
+    pub static_ice_servers: Vec<mk.proto.IceServer>
+    pub turn_urls: Vec<str>
+    pub turn_secret: Option<str>
+    pub webhook_urls: Vec<str>
+    pub metrics_token: Option<str>
+    /// `.None` turns recording and HLS off.
+    pub recorder: Option<RecorderConfig>
+    /// How many videos to make at a time.
+    pub compose_limit: u64
+    /// Where servers share the queue of videos to make.
+    pub redis_url: Option<str>
+    /// Things to log at the start.
+    pub warnings: Vec<str>
+}
+
+/// What the command line asks for.
+pub enum Command {
+    Serve { dev: bool }
+    Help
+    Render { from: str, to: str, options: str }
+}
+
+pub const HELP: str = """
+    MeetKit server. Settings come from environment variables; see docs/configuration.md.
+
+      meetkit-server         start, needs MEETKIT_KEYS
+      meetkit-server --dev   start for local development with the key `devkey` and secret `secret`
+
+    """
+
+/// `args` without the program's name.
+pub fn Command.parse(args: Vec<str>) -> Command {
+    if args.len() > 0 && args[0] == "render" && (args.len() == 3 || args.len() == 4) {
+        let options = if args.len() == 4 { args[3].clone() } else { "{}" }
+        return .Render { from: args[1].clone(), to: args[2].clone(), options }
+    }
+    if args.any({ a => a != "--dev" }) { return .Help }
+    .Serve(args.len() > 0)
+}
+
+priv fn refuse(message: str) -> ConfigError { ConfigError { message: message.clone() } }
+
+priv fn is_off(v: str) -> bool { v == "off" || v == "0" || v == "false" || v == "no" }
+
+/// One variable, unless it is missing or blank.
+priv fn setting(vars: [(str, str)], name: str) -> Option<str> {
+    for (n, v) in vars {
+        if n == name {
+            let trimmed = v.trim()
+            return if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+    }
+    .None
+}
+
+priv fn setting_list(vars: [(str, str)], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in (setting(vars, name) ?? "").split(",") {
+        let one = part.trim()
+        if !one.is_empty() { out.push(one) }
+    }
+    out
+}
+
+priv fn switched_on(vars: [(str, str)], name: str) -> bool { !(setting(vars, name) is .Some(v) && is_off(v)) }
+
+priv fn number(vars: [(str, str)], name: str, default: u64) -> u64 fails { ConfigError } {
+    let .Some(v) = setting(vars, name) else { return default }
+    std.num.parse_u64(v) catch { _ => fail refuse("$name: ${mk.proto.quoted(v)} is not a number") }
+}
+
+/// `.None` when it is turned off.
+priv fn port_of(vars: [(str, str)], name: str, default: u16) -> Option<u16> fails { ConfigError } {
+    if !switched_on(vars, name) { return .None }
+    let n = number(vars, name, default.to_u64())?
+    if n > 65_535 { fail refuse("$name: $n is not a port") }
+    .Some(n.to_u16())
+}
+
+priv fn required(vars: [(str, str)], name: str) -> str fails { ConfigError } {
+    let .Some(v) = setting(vars, name) else { fail refuse("MEETKIT_S3_BUCKET also needs $name") }
+    v
+}
+
+priv fn recorder_config(vars: [(str, str)], composed_elsewhere: bool) -> RecorderConfig fails { ConfigError } {
+    let storage: mk.proto.StorageTarget = if setting(vars, "MEETKIT_S3_BUCKET") is .Some(bucket) {
+        .S3 {
+            endpoint: required(vars, "MEETKIT_S3_ENDPOINT")?,
+            bucket: bucket.clone(),
+            r#region: setting(vars, "MEETKIT_S3_REGION") ?? "auto",
+            access_key: required(vars, "MEETKIT_S3_ACCESS_KEY")?,
+            secret_key: required(vars, "MEETKIT_S3_SECRET_KEY")?,
+            path_style: switched_on(vars, "MEETKIT_S3_PATH_STYLE"),
+        }
+    } else { .Local }
+    let hls_base = setting(vars, "MEETKIT_HLS_URL") ?? "/hls"
+    let end = hls_base.len()
+    while end > 0 && hls_base.byte(end - 1) == '/' { end -= 1 }
+    RecorderConfig {
+        storage: move storage,
+        local_root: setting(vars, "MEETKIT_RECORDING_DIR") ?? "recordings",
+        asset_dir: setting(vars, "MEETKIT_ASSET_DIR"),
+        font_dir: setting(vars, "MEETKIT_FONT_DIR"),
+        encoder_threads: std.num.clamp(number(vars, "MEETKIT_ENCODER_THREADS", 1)?, 1, 16),
+        hls_base: hls_base[..end].clone(),
+        composed_elsewhere,
+    }
+}
+
+priv fn with_port(ip: Option<str>, port: Option<u16>) -> Option<str> {
+    let .Some(ip) = ip else { return .None }
+    let .Some(port) = port else { return .None }
+    .Some(if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" })
+}
+
+/// Reads the settings. `vars` are names and values, `dev` allows starting without any.
+pub fn Config.from_vars(vars: [(str, str)], dev: bool) -> Config fails { ConfigError } {
+    let warnings: Vec<str> = []
+    let keys: Vec<mk.proto.ApiKey> = []
+    for pair in setting_list(vars, "MEETKIT_KEYS") {
+        let halves = pair.split_once(":") catch { _ => fail refuse("MEETKIT_KEYS must be key:secret") }
+        if halves.after.len() < MIN_SECRET {
+            let key = mk.proto.quoted(halves.before)
+            fail refuse("the secret for $key in MEETKIT_KEYS needs at least $MIN_SECRET characters")
+        }
+        keys.push(mk.proto.ApiKey { key: halves.before.clone(), secret: halves.after.clone() })
+    }
+    if keys.is_empty() {
+        if !dev { fail refuse("set MEETKIT_KEYS to key:secret, or use --dev on your own machine") }
+        keys.push(mk.proto.ApiKey { key: "devkey", secret: "secret" })
+    }
+    if dev { warnings.push("development mode: anyone who knows the default secret can join") }
+
+    let named_role = setting(vars, "MEETKIT_ROLE") ?? "all"
+    let role: mk.proto.ServerRole = match named_role {
+        "all" => .All,
+        "rtc" => .Rtc,
+        "recorder" => .Recorder,
+        _ => fail refuse("MEETKIT_ROLE is all, rtc or recorder, not ${mk.proto.quoted(named_role)}"),
+    }
+
+    let named_ip = setting(vars, "MEETKIT_BIND_IP") ?? "0.0.0.0"
+    let ip = std.sys.IpAddr.parse_bytes(named_ip) catch {
+        _ => fail refuse("MEETKIT_BIND_IP: ${mk.proto.quoted(named_ip)} is not an IP address")
+    }
+    // Railway tells us which port its proxy forwards to.
+    let railway_tcp: Option<u16> = if setting(vars, "RAILWAY_TCP_APPLICATION_PORT") is .Some(p) {
+        let n = std.num.parse_u64(p) ?? 65_536
+        if n <= 65_535 { .Some(n.to_u16()) } else { .None }
+    } else { .None }
+    let on_railway = (setting(vars, "RAILWAY_ENVIRONMENT_NAME").is_some() || railway_tcp.is_some()) && role != .Recorder
+    let .Some(http) = port_of(vars, "PORT", 7880)? else { fail refuse("PORT can't be off") }
+    let tcp = port_of(vars, "MEETKIT_TCP_PORT", railway_tcp ?? 7881)?
+    let udp = port_of(vars, "MEETKIT_UDP_PORT", 7882)?
+    if role == .Recorder {
+        tcp = .None
+        udp = .None
+    }
+
+    let public_ip = setting(vars, "MEETKIT_PUBLIC_IP")
+    let udp_advertise_hosts = setting_list(vars, "MEETKIT_UDP_ADVERTISE")
+    if udp_advertise_hosts.is_empty() && with_port(public_ip, udp) is .Some(host) { udp_advertise_hosts.push(host) }
+    let tcp_advertise_host = setting(vars, "MEETKIT_TCP_ADVERTISE")
+    if tcp_advertise_host.is_none()
+        && setting(vars, "RAILWAY_TCP_PROXY_DOMAIN") is .Some(domain)
+        && setting(vars, "RAILWAY_TCP_PROXY_PORT") is .Some(port) {
+        tcp_advertise_host = .Some("$domain:$port")
+    }
+    if tcp_advertise_host.is_none() { tcp_advertise_host = with_port(public_ip, tcp) }
+    if role == .Recorder {
+        udp_advertise_hosts.clear()
+        tcp_advertise_host = .None
+    }
+    if on_railway && tcp_advertise_host.is_none() {
+        warnings.push("no TCP proxy found: add one to this service or browsers can't connect")
+    }
+
+    // Railway has no incoming UDP, so ask a STUN server which address our packets leave from and
+    // contact browsers first.
+    let stun_server = setting(vars, "MEETKIT_STUN_SERVER")
+    if stun_server is .Some(v) {
+        if is_off(v) { stun_server = .None }
+    } else if on_railway { stun_server = .Some("stun.cloudflare.com:3478") }
+
+    let static_ice_servers: Vec<mk.proto.IceServer> = if setting(vars, "MEETKIT_ICE_SERVERS") is .Some(json) {
+        std.json.decode<Vec<mk.proto.IceServer>>(json) catch {
+            _ => fail refuse("MEETKIT_ICE_SERVERS must be a JSON list like [{\"urls\":[\"stun:example.com\"]}]")
+        }
+    } else { [] }
+    let turn_urls = setting_list(vars, "MEETKIT_TURN_URLS")
+    let turn_secret = setting(vars, "MEETKIT_TURN_SECRET")
+    if turn_urls.is_empty() != turn_secret.is_none() {
+        fail refuse("set both MEETKIT_TURN_URLS and MEETKIT_TURN_SECRET, or neither")
+    }
+
+    let recorder: Option<RecorderConfig> = if switched_on(vars, "MEETKIT_RECORDING") {
+        .Some(recorder_config(vars, role == .Rtc)?)
+    } else { .None }
+    if setting(vars, "MEETKIT_MAX_RECORDINGS").is_some() {
+        fail refuse("MEETKIT_MAX_RECORDINGS is gone, because recording takes next to no CPU now. Set MEETKIT_COMPOSE_LIMIT to how many videos to make at a time after the calls")
+    }
+    let compose_limit = number(vars, "MEETKIT_COMPOSE_LIMIT", 1)?
+    if compose_limit < 1 || compose_limit > 1_000 {
+        fail refuse("MEETKIT_COMPOSE_LIMIT must be from 1 to 1000. To make no videos here, set MEETKIT_ROLE=rtc")
+    }
+    let redis_url = setting(vars, "MEETKIT_REDIS_URL")
+    if role == .Recorder && recorder.is_none() {
+        fail refuse("MEETKIT_ROLE=recorder makes no sense with MEETKIT_RECORDING=off")
+    }
+    if role != .All && recorder.is_some() && redis_url.is_none() {
+        fail refuse("MEETKIT_ROLE=$named_role needs MEETKIT_REDIS_URL, where servers share the videos to make")
+    }
+    if role == .Recorder { fail refuse("MEETKIT_ROLE=recorder isn't available in this server, which can't make videos yet") }
+    if setting(vars, "MEETKIT_RECORDING").is_some() && recorder.is_some() {
+        warnings.push("this server can't record yet, so recordings will be refused")
+    }
+
+    Config {
+        role,
+        bind: std.sys.SocketAddr.from_ip(ip, http),
+        keys: move keys,
+        udp_bind: udp.map { move p => std.sys.SocketAddr.from_ip(ip, p) },
+        tcp_bind: tcp.map { move p => std.sys.SocketAddr.from_ip(ip, p) },
+        stun_server: move stun_server,
+        tcp_advertise_host: move tcp_advertise_host,
+        udp_advertise_hosts: move udp_advertise_hosts,
+        workers: number(vars, "MEETKIT_WORKERS", 0)?,
+        auto_create: switched_on(vars, "MEETKIT_AUTO_CREATE"),
+        static_ice_servers: move static_ice_servers,
+        turn_urls: move turn_urls,
+        turn_secret: move turn_secret,
+        webhook_urls: setting_list(vars, "MEETKIT_WEBHOOK_URLS"),
+        metrics_token: setting(vars, "MEETKIT_METRICS_TOKEN"),
+        recorder: move recorder,
+        compose_limit,
+        redis_url: move redis_url,
+        warnings: move warnings,
+    }
+}
+
+const VARIABLES: [str; 38] = [
+    "PORT", "MEETKIT_KEYS", "MEETKIT_ROLE", "MEETKIT_BIND_IP", "MEETKIT_TCP_PORT", "MEETKIT_UDP_PORT",
+    "MEETKIT_PUBLIC_IP", "MEETKIT_UDP_ADVERTISE", "MEETKIT_TCP_ADVERTISE", "MEETKIT_STUN_SERVER",
+    "MEETKIT_ICE_SERVERS", "MEETKIT_TURN_URLS", "MEETKIT_TURN_SECRET", "MEETKIT_RECORDING",
+    "MEETKIT_MAX_RECORDINGS", "MEETKIT_COMPOSE_LIMIT", "MEETKIT_REDIS_URL", "MEETKIT_WORKERS",
+    "MEETKIT_AUTO_CREATE", "MEETKIT_WEBHOOK_URLS", "MEETKIT_METRICS_TOKEN", "MEETKIT_S3_BUCKET",
+    "MEETKIT_S3_ENDPOINT", "MEETKIT_S3_REGION", "MEETKIT_S3_ACCESS_KEY", "MEETKIT_S3_SECRET_KEY",
+    "MEETKIT_S3_PATH_STYLE", "MEETKIT_RECORDING_DIR", "MEETKIT_ASSET_DIR", "MEETKIT_FONT_DIR",
+    "MEETKIT_ENCODER_THREADS", "MEETKIT_HLS_URL", "MEETKIT_LOG_FORMAT", "RAILWAY_TCP_APPLICATION_PORT",
+    "RAILWAY_ENVIRONMENT_NAME", "RAILWAY_TCP_PROXY_DOMAIN", "RAILWAY_TCP_PROXY_PORT", "RUST_LOG",
+]
+
+/// Reads the settings of this process.
+pub fn Config.from_env(dev: bool) -> Config needs { std.sys.Env } fails { ConfigError } {
+    let vars: Vec<(str, str)> = []
+    for name in VARIABLES {
+        if std.sys.Env.var(name) is .Some(v) { vars.push((name.clone(), v)) }
+    }
+    Config.from_vars(vars, dev)?
+}
+
+/// Looks up `host:port`. Sorted, without repeats, and never empty.
+pub fn resolve(host: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { ConfigError } {
+    let colon = host.len()
+    while colon > 0 && host.byte(colon - 1) != ':' { colon -= 1 }
+    let port = if colon == 0 { 65_536 } else { std.num.parse_u64(host[colon..]) ?? 65_536 }
+    if port > 65_535 { fail refuse("looking up $host: it must be host:port") }
+    let (from, to): (u64, u64) = (0, colon - 1)
+    if to - from >= 2 && host.byte(from) == '[' && host.byte(to - 1) == ']' {
+        from += 1
+        to -= 1
+    }
+    let name = host[from..to].clone()
+    let found = std.sys.Dns.resolve(name) catch { _ => fail refuse("looking up $host failed") }
+    let addrs = std.sys.SocketAddr.from_dns(found, port.to_u16()) catch { _ => fail refuse("looking up $host failed") }
+    addrs.sort()
+    addrs.dedup()
+    if addrs.is_empty() { fail refuse("$host has no address") }
+    addrs
+}

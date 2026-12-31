@@ -1,0 +1,570 @@
+/// Choosing layers, and media from end to end.
+namespace mk.core
+
+const SECOND: u64 = 1_000_000
+
+/// Three layers, of which the first `active` are running at `now`.
+fn some_layers(active: u64, now: u64) -> Vec<LayerState> {
+    let layers = Vec.filled(3, LayerState.new(0))
+    for i in 0..active { layers[i].last_packet = .Some(now) }
+    layers
+}
+
+test "the running layer nearest the goal is taken" {
+    let now = 10 * SECOND
+    let p = Pick.new()
+    assert p.aim(some_layers(3, now), now) == .None
+    p.goal = .Some(2)
+    assert p.aim(some_layers(3, now), now) == .Some(2)
+    assert p.aim(some_layers(2, now), now) == .Some(1) && p.target == .Some(1)
+    p.current = .Some(1)
+    assert p.aim(some_layers(2, now), now) == .None
+    // Nothing is running, so wait for the one we want.
+    assert p.aim(some_layers(0, now), now) == .None && p.target == .Some(2)
+    // Better a larger one than none.
+    p.goal = .Some(0)
+    let layers = some_layers(3, now)
+    layers[0].last_packet = .None
+    assert p.aim(layers, now) == .None && p.target == .Some(1)
+    p.current = .None
+    assert p.aim(layers, now) == .Some(1)
+    // Without a goal nothing is sent.
+    p.goal = .None
+    assert p.aim(layers, now) == .None && p.target == .None && p.current == .None
+}
+
+test "a layer has stopped when it is silent or the others go on without it" {
+    let now = 10 * SECOND
+    let l = LayerState.new(now)
+    assert !l.is_active(now) && l.is_usable(now)
+    assert !l.is_usable(now + 3 * SECOND)
+    l.last_packet = .Some(now)
+    assert l.is_active(now + SECOND - 1) && !l.is_active(now + SECOND)
+    l.skipped = 4
+    l.skipped_since = now
+    assert l.is_active(now + 299_999) && !l.is_active(now + 300_000)
+    l.skipped = 3
+    assert l.is_active(now + 300_000)
+    // One we never asked for may well start when asked.
+    l.wanted_since = .None
+    assert l.is_usable(now + 60 * SECOND)
+}
+
+test "a bad estimate alone doesn't take video away" {
+    let now = 100 * SECOND
+    let s = Subscriber.none()
+    s.estimate = 50_000
+    assert s.video_budget(40_000, 700_000, now) == 700_000
+    s.note_network(0.03, 0, now)
+    assert s.video_budget(40_000, 700_000, now) == 180_000
+    assert s.video_budget(40_000, 700_000, now + 5 * SECOND) == 700_000
+    s.note_network(0.0, 301_000, now)
+    assert s.video_budget(40_000, 700_000, now) == 10_000
+    assert s.video_budget(60_000, 700_000, now) == 0
+    assert s.video_budget(40_000, 0, now + 20 * SECOND) == 180_000
+}
+
+test "looking for bandwidth rests longer each time it does harm" {
+    let now = 100 * SECOND
+    let s = Subscriber.none()
+    // Nobody is looking.
+    s.note_network(0.5, 0, now)
+    assert !s.is_resting(now)
+    s.bwe = (1, 1)
+    s.note_network(0.5, 0, now)
+    assert s.is_resting(now + 4 * SECOND) && !s.is_resting(now + 5 * SECOND)
+    // Already resting.
+    s.note_network(0.5, 0, now + SECOND)
+    assert !s.is_resting(now + 5 * SECOND)
+    let lengths: Vec<u64> = []
+    for _ in 0..5 {
+        now = if s.rest is .Some((end, _)) { end } else { now }
+        s.note_network(0.0, 81_000, now)
+        if s.rest is .Some((_, hold)) { lengths.push(hold / SECOND) }
+    }
+    assert lengths == [10, 20, 40, 60, 60]
+    // Long ago.
+    s.note_network(0.5, 0, now + 200 * SECOND)
+    assert s.rest is .Some((_, hold)) && hold == 5 * SECOND
+}
+
+/// A packet that reached a client.
+struct Arrived { line: u32, pt: u8, seq: u64, timestamp: u32, marker: bool, bytes: Vec<u8> }
+
+/// One end of a connection with the server. Ours speaks the same protocol from the other side.
+struct Leg {
+    conn: mk.rtc.Conn
+    ws: u64
+    sends: bool
+    addr: std.sys.SocketAddr
+    /// The connection at the server.
+    peer: u64
+    arrived: Vec<Arrived>
+    keyframes_asked: u64
+}
+
+/// A room, and clients that exchange media with it as if over TCP. The time is made up.
+struct Studio {
+    h: Hall
+    io: mk.rtc.Io
+    legs: Vec<Leg>
+    /// Messages of each WebSocket that were acted on.
+    seen: Vec<u64>
+}
+
+fn address(ip: str, port: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.parse_ip(ip, port.to_u16()) ?? std.sys.SocketAddr.unspecified(0) }
+fn server_addr() -> std.sys.SocketAddr { address("10.0.0.1", 7_000) }
+
+fn studio(config: str) -> Studio needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let h = hall(config)
+    h.w.cx.candidates = [mk.rtc.LocalCandidate { addr: server_addr(), tcp: true }]
+    Studio { h: move h, io: mk.rtc.Io.new(), legs: [], seen: [] }
+}
+
+fn Studio.join(mut s: Studio, identity: str, grants: str) -> u64 needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let ws = s.h.join(identity, grants)
+    s.seen.push(0)
+    s.answer_offers()
+    ws
+}
+
+/// A new client side. `sends` for one that sends media.
+fn Studio.leg(mut s: Studio, ws: u64, sends: bool) -> u64 needs { mk.native.Crypto } {
+    let addr = address("10.0.1.1", 8_000 + s.legs.len())
+    let options = mk.rtc.ConnOptions {
+        subscriber: sends, codecs: [.Vp8, .H264], lite: false, fingerprint: s.h.w.cx.config.fingerprint,
+        candidates: [mk.rtc.LocalCandidate { addr, tcp: true }], unix_offset_us: 1_700_000_000_000_000,
+    }
+    let conn = mk.rtc.Conn.new(s.h.w.cx.config.dtls, move options, s.h.w.cx.now)
+    s.legs.push(Leg { conn: move conn, ws, sends, addr, peer: 0, arrived: [], keyframes_asked: 0 })
+    s.legs.len() - 1
+}
+
+/// The connection that was made for the ICE username in an SDP of the server.
+fn Studio.peer_for(s: Studio, sdp: str) -> u64 {
+    for r in s.h.w.cx.routes { if sdp.contains("a=ice-ufrag:${r.ufrag}\r\n") { return r.peer } }
+    0
+}
+
+/// Accepts what the server offered since the last call, always with a new connection for a new one.
+fn Studio.answer_offers(mut s: Studio) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    for ws in 0..s.seen.len() {
+        while s.seen[ws] < s.h.heard[ws].len() {
+            let m = s.h.heard[ws][s.seen[ws]].clone()
+            s.seen[ws] += 1
+            if m is .SubscriberOffer { offer_id, sdp, .. } {
+                let peer = s.peer_for(sdp)
+                let known = s.legs.find_index({ l => l.peer == peer })
+                let at = known ?? s.leg(ws, false)
+                s.legs[at].peer = peer
+                let answer = s.legs[at].conn.accept_offer(sdp, s.h.w.cx.now) catch { mk.rtc.SdpError { reason } => broken(reason) }
+                assert s.h.ask(ws, "\"type\":\"answer\",\"offerId\":$offer_id,\"sdp\":${std.json.encode(answer)}}") == ""
+            }
+        }
+    }
+}
+
+/// Publishes a microphone, a camera or both, and returns the client's side.
+fn Studio.publish(mut s: Studio, ws: u64, mic: bool, camera: bool) -> u64 needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let at = s.leg(ws, true)
+    let tracks: Vec<str> = []
+    if mic { tracks.push(s.new_line(at, .Audio, "microphone")) }
+    if camera { tracks.push(s.new_line(at, .Video, "camera")) }
+    let .Some(offer) = s.legs[at].conn.offer(s.h.w.cx.now) else { return broken("no offer") }
+    let before = s.h.heard[ws].len()
+    assert s.h.ask(ws, "\"type\":\"publish\",\"sdp\":${std.json.encode(offer)},\"tracks\":[${std.text.join(tracks, ",")}]}") == ""
+    for i in before..s.h.heard[ws].len() {
+        let m = s.h.heard[ws][i].clone()
+        if m is .PublisherAnswer { sdp, tracks } {
+            assert tracks.len() > 0 && tracks[0].sid.starts_with("TR_")
+            s.legs[at].peer = s.peer_for(sdp)
+            s.legs[at].conn.accept_answer(sdp, s.h.w.cx.now) catch { mk.rtc.SdpError { reason } => broken<()>(reason) }
+        }
+    }
+    at
+}
+
+fn Studio.new_line(mut s: Studio, at: u64, kind: mk.proto.TrackKind, source: str) -> str needs { mk.native.Crypto } {
+    let line = s.legs[at].conn.add_line(kind, "stream", source)
+    "{\"mid\":\"${s.legs[at].conn.mid(line)}\",\"source\":\"$source\"}"
+}
+
+/// Lets time pass, a millisecond at a time.
+fn Studio.run(mut s: Studio, ms: u64) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    for _ in 0..ms {
+        for at in 0..s.legs.len() {
+            if s.legs[at].conn.next_timeout() <= s.h.w.cx.now { s.turn(at, .None) }
+        }
+        s.h.wait_a_little()
+        let packets = std.mem.take(mut s.h.packets)
+        for p in move packets { s.turn(p.0 - 1, .Some(p.1.clone())) }
+        s.answer_offers()
+    }
+}
+
+fn Hall.wait_a_little(mut h: Hall) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    h.w.cx.now += 1_000
+    h.w.on_time()
+    let _ = h.w.finish()
+    h.deliver()
+}
+
+/// Hands a client a packet, lets it do what is due, and carries what it sends to the server.
+fn Studio.turn(mut s: Studio, at: u64, move data: Option<std.bytes.Bytes>) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let (now, addr) = (s.h.w.cx.now, s.legs[at].addr)
+    let events: Vec<mk.rtc.Event> = []
+    if move data is .Some(d) { s.legs[at].conn.receive(mut s.io, mut events, move d, server_addr(), addr, true, now) }
+    s.legs[at].conn.poll(mut s.io, mut events, now)
+    for e in events {
+        if e is .Rtp { packet } {
+            let bytes = s.io.pool.bytes(packet.payload).to_vec()
+            s.io.pool.release(packet.payload)
+            s.legs[at].arrived.push(Arrived {
+                line: packet.line, pt: packet.pt, seq: packet.seq, timestamp: packet.timestamp, marker: packet.marker, bytes: move bytes,
+            })
+        }
+        if e is .KeyframeRequest { .. } { s.legs[at].keyframes_asked += 1 }
+    }
+    let sends = s.io.out.sends.clone()
+    let all = s.io.out.bytes.clone()
+    s.io.out.clear()
+    for p in sends {
+        assert p.tcp
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(all.view_range(p.start.to_u64(), (p.start + p.len).to_u64()))
+        s.h.w.on_message(.Packet(Packet {
+            peer: s.legs[at].peer, tcp: at + 1, source: addr, destination: server_addr(), at: now, data: move copy,
+        }))
+    }
+    let _ = s.h.w.finish()
+    s.h.deliver()
+}
+
+/// Sends one packet from a client's line.
+fn Studio.send(mut s: Studio, at: u64, line: u32, w: mk.rtc.Write) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    s.legs[at].conn.write(mut s.io, line, w, s.h.w.cx.now)
+    s.turn(at, .None)
+}
+
+/// A VP8 frame in one packet, with a picture id of 15 bits.
+fn Studio.send_frame(mut s: Studio, at: u64, line: u32, n: u64, keyframe: bool) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes([0x90, 0x80, 0x80 | (n >> 8 & 0x7f).to_u8(), (n & 0xff).to_u8(), if keyframe { 0 } else { 1 }])
+    for _ in 0..500 { data.push_byte((n & 0xff).to_u8()) }
+    let payload = s.io.pool.add(move data, 0, 505)
+    s.send(at, line, mk.rtc.Write {
+        pt: s.legs[at].conn.pt_video(.Vp8) ?? 0, seq: 100 + n, timestamp: (n * 3_000).to_u32(), captured: s.h.w.cx.now,
+        marker: true, nackable: true, payload,
+    })
+}
+
+/// 20 ms of speech at `level`.
+fn Studio.send_sound(mut s: Studio, at: u64, line: u32, n: u64, level: i8) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let data = std.bytes.Bytes.new()
+    for _ in 0..80 { data.push_byte((n & 0xff).to_u8()) }
+    let payload = s.io.pool.add(move data, 0, 80)
+    s.send(at, line, mk.rtc.Write {
+        pt: s.legs[at].conn.pt_opus() ?? 0, seq: 1_000 + n, timestamp: (n * 960).to_u32(), captured: s.h.w.cx.now,
+        marker: false, nackable: false, audio_level: .Some(level), voice_activity: .Some(level > -60), payload,
+    })
+}
+
+/// The client's side for receiving.
+fn Studio.viewer(s: Studio, ws: u64) -> u64 { s.legs.find_index({ l => l.ws == ws && !l.sends }) ?? std.u64.MAX }
+
+/// Buffers in use on the server and on the clients.
+fn Studio.live(s: Studio) -> (u64, u64) { (s.h.w.cx.io.pool.live(), s.io.pool.live()) }
+
+/// Ends the room and closes the clients. Nothing may be left.
+fn Studio.finish(mut s: Studio) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    assert s.h.api("{\"type\":\"end\"}") == ""
+    for l in mut s.legs { l.conn.close(mut s.io) }
+    s.io.out.clear()
+    assert s.live() == (0, 0)
+    assert s.h.w.cx.peer_rooms.len() == 0 && s.h.w.cx.tracks == 0
+    let (open, closed) = (s.h.w.cx.routes.len(), s.h.w.cx.closed_ufrags.len())
+    assert open == closed
+}
+
+fn Leg.count(l: Leg, line: u32) -> u64 {
+    let n: u64 = 0
+    for a in l.arrived { if a.line == line { n += 1 } }
+    n
+}
+
+/// The line of a viewer on which a track of `identity` arrives.
+fn Studio.line_for(s: Studio, ws: u64, identity: str, kind: mk.proto.TrackKind) -> u32 {
+    let found: u32 = 999
+    for m in s.h.heard[ws] {
+        if m is .Slots { slots } {
+            found = 999
+            for x in slots {
+                if x.identity == .Some(identity.clone()) && x.kind == kind { found = s.legs[s.viewer(ws)].conn.line_of(x.mid) ?? 999 }
+            }
+        }
+    }
+    found
+}
+
+test "two people see and hear each other" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let s = studio("{}")
+        let ann = s.join("ann", "{}")
+        let bob = s.join("bob", "{}")
+        let camera = s.publish(ann, true, true)
+        s.run(400)
+        assert s.legs[camera].conn.is_connected()
+        let screen = s.viewer(bob)
+        assert s.legs[screen].conn.is_connected()
+
+        // Nothing is shown before a keyframe, and one is asked for.
+        for n in 0..10 {
+            s.send_frame(camera, 1, n, false)
+            s.run(33)
+        }
+        let video = s.line_for(bob, "ann", .Video)
+        let audio = s.line_for(bob, "ann", .Audio)
+        assert video < 20 && audio < 20
+        assert s.legs[screen].count(video) == 0
+        assert s.legs[camera].keyframes_asked >= 1
+        for n in 10..60 {
+            s.send_frame(camera, 1, n, n == 10)
+            s.send_sound(camera, 0, 2 * n, -20)
+            s.run(17)
+            s.send_sound(camera, 0, 2 * n + 1, -20)
+            s.run(16)
+        }
+        assert s.legs[screen].count(video) == 50
+        assert s.legs[screen].count(audio) == 100
+        let expected: u64 = 10
+        let last: Option<(u64, u64)> = .None
+        for a in s.legs[screen].arrived {
+            if a.line != video { continue }
+            assert a.bytes.len() == 505 && a.bytes[504] == expected.to_u8() && a.marker
+            if last is .Some((seq, ts)) { assert a.seq == seq + 1 && a.timestamp.to_u64() == ts + 3_000 }
+            last = .Some((a.seq, a.timestamp.to_u64()))
+            expected += 1
+        }
+        assert s.h.count(bob, { m => m is .ActiveSpeakers { speakers } && speakers.len() == 1 && speakers[0].identity == "ann" }) > 0
+        s.finish()
+    }
+}
+
+/// Everyone in `legs` speaks for a while, the first the loudest. `n` counts packets.
+fn Studio.talk(mut s: Studio, legs: Vec<u64>, ms: u64, mut n: u64) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    for _ in 0..ms / 20 {
+        for i in 0..legs.len() { s.send_sound(legs[i], 0, n, -20 - i.to_i8() * 5) }
+        n += 1
+        s.run(20)
+    }
+}
+
+/// Who can be heard by a viewer, in alphabetical order.
+fn Studio.audible(s: Studio, ws: u64) -> str {
+    let names: Vec<str> = []
+    for m in s.h.heard[ws] {
+        if m is .Slots { slots } { names = [x.identity.clone() ?? "" for x in slots if x.kind == .Audio && x.identity.is_some()] }
+    }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+test "only the loudest are forwarded, and slots move" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let s = studio("{}")
+        let legs: Vec<u64> = []
+        for i in 1..6 {
+            let ws = s.join("t$i", "{}")
+            legs.push(s.publish(ws, true, false))
+        }
+        let bob = s.join("bob", "{}")
+        s.run(400)
+        let n: u64 = 0
+        s.talk(legs, 1_500, mut n)
+        assert s.audible(bob) == "t1 t2 t3"
+        let ear = s.viewer(bob)
+        s.legs[ear].arrived.clear()
+        s.talk(legs, 1_000, mut n)
+        for who in ["t1", "t2", "t3"] {
+            let line = s.line_for(bob, who, .Audio)
+            assert s.legs[ear].count(line) == 50
+        }
+        assert s.legs[ear].arrived.len() == 150
+
+        // When one of them mutes, someone else takes the place.
+        assert s.h.api("{\"type\":\"mute\",\"identity\":\"t1\"}") == ""
+        s.talk(legs, 1_500, mut n)
+        assert s.audible(bob) == "t2 t3 t4"
+        s.legs[ear].arrived.clear()
+        s.talk(legs, 1_000, mut n)
+        assert s.legs[ear].arrived.len() == 150
+        // All of that without a single renegotiation.
+        assert s.h.count(bob, { m => m is .SubscriberOffer { .. } }) == 1
+        s.finish()
+    }
+}
+
+/// Hands the room packets of three layers as if they had come from `leg`, for some frames.
+fn Studio.shoot(mut s: Studio, leg: u64, layers: [u8], frames: u64, mut n: u64) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let pt = s.legs[leg].conn.pt_video(.Vp8) ?? 0
+    let peer = s.legs[leg].peer
+    for _ in 0..frames {
+        for l in layers {
+            let size: u64 = [200u64, 700, 1_100][l.to_u64()]
+            let data = std.bytes.Bytes.new()
+            // Every frame is a keyframe, which is what a request gets in the end.
+            data.push_bytes([0x90, 0x80, 0x80 | (n >> 8 & 0x7f).to_u8(), (n & 0xff).to_u8(), 0, l])
+            while data.len() < size { data.push_byte(0) }
+            let packet = mk.rtc.RtpPacket {
+                ssrc: 100 + l.to_u32(), line: 0, pt, marker: true, timestamp: (n * 3_000).to_u32(), seq: 50 + n,
+                audio_level: .None, voice_activity: .None, received_at: s.h.w.cx.now,
+                payload: s.h.w.cx.io.pool.add(move data, 0, size),
+            }
+            s.h.w.rooms.items[0].on_events(mut s.h.w.cx, peer, [mk.rtc.Event.Rtp { packet }], s.h.w.cx.now)
+        }
+        n += 1
+        s.run(33)
+    }
+}
+
+/// The layers that arrived, without repetitions.
+fn Leg.layers(l: Leg) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for a in l.arrived {
+        let layer = a.bytes[5]
+        if out.is_empty() || out[out.len() - 1] != layer { out.push(layer) }
+    }
+    out
+}
+
+/// What a sender was last told to send.
+fn Studio.wanted(s: Studio, ws: u64) -> str {
+    let rids = "?"
+    for m in s.h.heard[ws] { if m is .WantedLayers { rids: some, .. } { rids = std.text.join(some, "") } }
+    rids
+}
+
+fn Studio.demand(mut s: Studio, ws: u64, sid: str, width: u64, height: u64) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    assert s.h.ask(ws, "\"type\":\"subscriptions\",\"tracks\":[{\"sid\":\"$sid\",\"subscribed\":true,\"width\":$width,\"height\":$height}]}") == ""
+}
+
+test "the size follows the viewer, and unused layers stop" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let s = studio("{}")
+        let ann = s.join("ann", "{}")
+        let bob = s.join("bob", "{}")
+        let camera = s.publish(ann, false, true)
+        s.run(400)
+        // As if the camera had come with three layers.
+        let sid = s.h.w.rooms.items[0].tracks.items[0].sid.clone()
+        let key = s.h.w.rooms.items[0].tracks.items[0].key
+        s.h.w.rooms.items[0].tracks.items[0].sizes = [
+            mk.proto.Layer { rid: "q", width: 320, height: 180, max_bitrate: 150_000 },
+            mk.proto.Layer { rid: "h", width: 640, height: 360, max_bitrate: 500_000 },
+            mk.proto.Layer { rid: "f", width: 1280, height: 720, max_bitrate: 1_000_000 },
+        ]
+        s.h.w.rooms.items[0].tracks.items[0].layers = Vec.filled(3, LayerState.new(s.h.w.cx.now))
+        s.h.w.rooms.items[0].tracks.items[0].wanted = 7
+        let at = s.h.w.rooms.items[0].peers.at(s.legs[camera].peer) ?? std.u64.MAX
+        for l in 0..3 {
+            s.h.w.rooms.items[0].tracks.items[0].layers[l].ssrc = .Some(100 + l.to_u32())
+            s.h.w.rooms.items[0].peers.items[at].sources.push(Source { ssrc: 100 + l.to_u32(), track: key, layer: l.to_u8() })
+        }
+        let eye = s.viewer(bob)
+        let n: u64 = 0
+        s.shoot(camera, [0, 1, 2], 60, mut n)
+        let seen = s.legs[eye].layers()
+        assert seen[seen.len() - 1] == 1
+        s.demand(bob, sid, 160, 90)
+        s.shoot(camera, [0, 1, 2], 20, mut n)
+        seen = s.legs[eye].layers()
+        assert seen[seen.len() - 1] == 0
+        // Sequence numbers go on across every change.
+        let last: Option<u64> = .None
+        for a in s.legs[eye].arrived {
+            if last is .Some(seq) { assert a.seq == seq + 1 }
+            last = .Some(a.seq)
+        }
+        s.shoot(camera, [0, 1, 2], 120, mut n)
+        assert s.wanted(ann) == "q"
+
+        // Asking for a paused layer brings it back.
+        s.demand(bob, sid, 640, 360)
+        s.shoot(camera, [0], 15, mut n)
+        assert s.wanted(ann) == "qh"
+        s.shoot(camera, [0, 1], 30, mut n)
+        seen = s.legs[eye].layers()
+        assert seen[seen.len() - 1] == 1
+
+        // A size that the sender drops is replaced quickly.
+        s.shoot(camera, [0], 20, mut n)
+        seen = s.legs[eye].layers()
+        assert seen[seen.len() - 1] == 0
+
+        // Off screen nothing is sent, and the sender may stop altogether.
+        s.demand(bob, sid, 0, 0)
+        s.shoot(camera, [0], 2, mut n)
+        s.legs[eye].arrived.clear()
+        s.shoot(camera, [0], 120, mut n)
+        assert s.legs[eye].arrived.is_empty() && s.wanted(ann) == ""
+        s.finish()
+    }
+}
+
+test "passing a packet on takes no memory" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, mk.native.Crypto } {
+        let s = studio("{}")
+        let ann = s.join("ann", "{}")
+        let mic = s.publish(ann, true, false)
+        for i in 0..20 { let _ = s.join("v$i", "{}") }
+        s.run(400)
+        let n: u64 = 0
+        s.talk([mic], 1_000, mut n)
+        let ears = s.viewer(1)
+        assert s.legs[ears].arrived.len() > 40
+        let allocations: u64 = 0
+        for _ in 0..100 {
+            let data = std.bytes.Bytes.zeroed(80)
+            let now = s.h.w.cx.now
+            let ssrc = s.h.w.rooms.items[0].peers.items[s.h.w.rooms.items[0].peers.at(s.legs[mic].peer) ?? 0].sources[0].ssrc
+            let packet = mk.rtc.RtpPacket {
+                ssrc, line: 0, pt: s.legs[mic].conn.pt_opus() ?? 0, marker: false, timestamp: (n * 960).to_u32(), seq: 1_000 + n,
+                audio_level: .Some(-20), voice_activity: .Some(true), received_at: now, payload: s.h.w.cx.io.pool.add(move data, 0, 80),
+            }
+            let events: Vec<mk.rtc.Event> = [mk.rtc.Event.Rtp { packet }]
+            let before = std.perf.heap_allocs()
+            s.h.w.rooms.items[0].on_events(mut s.h.w.cx, s.legs[mic].peer, events, now)
+            allocations += std.perf.heap_allocs() - before
+            let sent = s.h.w.cx.out.len()
+            s.h.w.rooms.items[0].flush(mut s.h.w.cx)
+            assert s.h.w.cx.out.len() == sent + 20
+            n += 1
+            s.run(20)
+        }
+        assert allocations == 0
+        s.finish()
+    }
+}
+
+/// Sends packets the way a worker does and returns how often that took memory.
+fn send_many(to: std.sys.SocketAddr) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.bind_udp(address("127.0.0.1", 0))?
+    let data: [u8; 1_200] = [7; 1_200]
+    let lost: u64 = 0
+    let before = std.perf.heap_allocs()
+    for _ in 0..100 { if (try std.sys.Net.send_to(socket, to, data)).is_err() { lost += 1 } }
+    let after = std.perf.heap_allocs()
+    std.sys.Net.close_quiet(move socket)
+    after - before + lost
+}
+
+test "sending from a worker thread takes no memory" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let bad: u64 = 99
+        scope {
+            let worker = fork { (try send_many(address("127.0.0.1", 9_999))).ok() ?? 99 }
+            bad = worker.join_ok()
+        }
+        assert bad == 0
+    }
+}

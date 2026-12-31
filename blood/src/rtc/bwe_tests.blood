@@ -1,0 +1,99 @@
+namespace mk.rtc
+
+priv const ET0: u64 = 200_000_000
+
+priv fn reported(seq: u64, sent_at: u64, arrived_at: Option<u64>, heard_at: u64, size: u32) -> SentPacket {
+    SentPacket { seq: seq, cluster: .None, sent_at: sent_at, size: size, reported: true, heard_at: heard_at, arrived_at: arrived_at }
+}
+
+test "alr probes wait for the first report about a packet" {
+    let b = Bwe.new(300_000.0)
+    b.set_bitrate(0.0, 3_000_000.0)
+    assert b.handle(true, ET0).is_some()
+    assert b.handle(true, ET0).is_some()
+    let none: Vec<SentPacket> = Vec.new()
+    for second in 1..8u64 {
+        let now = ET0 + second * 1_000_000
+        b.update(none, now)
+        assert b.handle(true, now).is_none()
+    }
+    assert b.alr.since.is_some() && b.started_at.is_none()
+    let now = ET0 + 8_000_000
+    b.update([reported(1, now - 20_000, .Some(now - 10_000), now, 240)], now)
+    let .Some(plan) = b.handle(true, now) else { fail std.NotFound {} }
+    assert plan.kind.is_alr()
+}
+
+test "the minimum is at most what is wanted" {
+    let b = Bwe.new(300_000.0)
+    b.set_bitrate(2_000_000.0, 1_000_000.0)
+    assert b.minimum == 1_000_000.0 && b.desired == 1_000_000.0
+    b.set_bitrate(0.0, 1_000_000.0)
+    assert b.minimum == 0.0 && b.desired == 1_000_000.0
+}
+
+test "the estimate from delay limits, but does not erase, what loss allows" {
+    let b = Bwe.new(100_000.0)
+    for batch in 0..4u64 {
+        let now = ET0 + (batch + 1) * 260_000 + 20_000
+        let records: Vec<SentPacket> = Vec.new()
+        for i in 0..26u64 {
+            let sent = ET0 + (batch * 26 + i) * 10_000
+            records.push(reported(batch * 26 + i, sent, if i % 2 == 0 { .Some(sent + 10_000) } else { .None }, now, 1_200))
+        }
+        b.update(records, now)
+    }
+    let .Some(acked) = b.acked.estimate else { fail std.NotFound {} }
+    let delay = b.delay.estimate()
+    assert b.loss.count > 0
+    assert delay < acked && b.estimate() == delay
+    assert b.loss.guess.rate >= acked && b.loss.estimate >= acked
+}
+
+test "blank padding comes in blocks of 16 bytes" {
+    assert blank_padding(1, 1) == (16, 16)
+    assert blank_padding(1, 100) == (112, 100)
+    assert blank_padding(PROBE_QUEUE, 100) == (112, 112)
+    assert blank_padding(PROBE_QUEUE, 900) == (240, 240)
+}
+
+test "estimates are told when probing becomes possible, and when it ends" {
+    let e = Egress.new(1_500_000)
+    let _ = e.next(ET0, .None, false)
+    assert e.take_estimate(.None).is_none()
+    let _ = e.next(ET0 + 1, .Some(0), true)
+    assert e.take_estimate(.Some(0)) == .Some(1_500_000)
+    assert e.take_estimate(.Some(0)).is_none()
+    assert e.take_estimate(.None) == .Some(1_500_000)
+    assert e.take_estimate(.None).is_none()
+}
+
+test "audio leaves at once, and nothing leaves before there are keys" {
+    let e = Egress.new(1_500_000)
+    let audio = e.add_queue(true)
+    e.enqueued(audio, 100, ET0)
+    assert e.next(ET0, .None, false).is_none()
+    let .Some(turn) = e.next(ET0 + 1, .None, true) else { fail std.NotFound {} }
+    assert turn.queue == audio && turn.twcc == 0 && turn.padding == 0
+    e.dequeued(audio, 100, ET0, NEVER)
+    e.sent(audio, 100, .Media, true, ET0 + 1)
+    assert e.next(ET0 + 2, .None, true).is_none()
+    e.enqueued(audio, 100, ET0 + 3)
+    let .Some(second) = e.next(ET0 + 3, .None, true) else { fail std.NotFound {} }
+    assert second.twcc == 1
+}
+
+test "a packet queued while sending is ahead of the clock does not wait" {
+    let e = Egress.new(1_500_000)
+    let audio = e.add_queue(true)
+    let now = ET0
+    for _ in 0..5 { e.enqueued(audio, 100, ET0) }
+    while e.next(now, .None, true) is .Some(turn) {
+        e.dequeued(turn.queue, 100, ET0, if now < ET0 + 4 { ET0 } else { NEVER })
+        e.sent(turn.queue, 100, .Media, true, now)
+        now += 1
+    }
+    assert now == ET0 + 5
+    e.enqueued(audio, 100, ET0 + 1)
+    assert e.next(ET0 + 1, .None, true).is_some()
+}

@@ -1,0 +1,182 @@
+/// Everything that decides when a connection sends its next packet: bandwidth estimation, pacing
+/// and probing, wired together the way str0m's session does it.
+///
+/// How a connection uses it:
+/// - `add_queue` once per send m-line, `set_padding_source` once its RTX and transport-cc are known.
+/// - `enqueued` when a packet or a retransmission is queued, `dequeued` when it leaves the queue,
+///   sent or not.
+/// - In every `poll`, repeat `next(now, ..)` until it returns `None`. For each `Turn`, send ONE
+///   packet of that queue and report it with `sent`, then add 1 us to `now`. Estimation runs inside
+///   `next`, once per packet like in str0m; the estimate depends on that, so don't call it less.
+/// - After the loop, `take_estimate` until `None`, and wake up again at `next_timeout`.
+/// - `feedback` for every transport-cc report, `set_bitrate` when the wishes change.
+///
+/// Sizes are bytes of RTP payload without the header and before encryption. For `sent` that
+/// includes the two bytes of original sequence number in a retransmission.
+namespace mk.rtc
+
+/// The queue of packets that belong to no m-line: empty probe packets with SSRC 0, sent on the
+/// `probe_line` given to `next` when no video line can carry padding. It always exists; its packets
+/// use `Turn.padding` like those of other queues.
+pub const PROBE_QUEUE: u32 = 0
+
+/// "No time": later than everything.
+pub const NEVER: u64 = std.u64.MAX
+
+/// Permission to send one packet now.
+@derive(Copy)
+pub struct Turn {
+    pub queue: u32
+    /// Transport-wide sequence number for the packet, if its m-line has that header extension.
+    pub twcc: u16
+    /// Bytes of padding wanted on this queue. Only used when nothing else is queued there: then,
+    /// if this is over 50 and the queue has a cache of sent packets, send one again whose payload
+    /// is smaller than twice this and than 1200 bytes (charged: that payload). Otherwise send an
+    /// empty packet of `blank_padding` bytes.
+    pub padding: u32
+}
+
+@derive(Copy)
+pub enum SentKind {
+    /// Sent for the first time.
+    Media
+    /// Sent again because the receiver asked.
+    Resend
+    /// Blank, or sent again only to fill up. `charged` is taken off the padding wanted.
+    Padding { charged: u32 }
+}
+
+/// Size of an empty packet towards `wanted` bytes of padding, and what to charge for it.
+pub fn blank_padding(queue: u32, wanted: u32) -> (u32, u32) {
+    let size = std.num.clamp(wanted, 16, MAX_BLANK_PADDING.to_u32())
+    let full = (size + 15) / 16 * 16
+    (full, if queue == PROBE_QUEUE { full } else { size })
+}
+
+/// How many sent packets are remembered for reports.
+priv const SENT_KEEP: u64 = 1_000
+
+pub struct Egress {
+    priv bwe: Bwe
+    priv pacer: Pacer
+    priv log: SentLog
+    /// Packets a report told something new about, reused.
+    priv news: Vec<SentPacket>
+    /// Next transport-wide sequence number.
+    priv twcc: u64 = 0
+    /// The probe the current turn counts for.
+    priv cluster: Option<u32> = .None
+    /// The line `PROBE_QUEUE` sends on, during a probe.
+    priv probe_line: Option<u32> = .None
+    /// The last estimate reported, and whether probing was possible then.
+    priv told: Option<(f64, bool)> = .None
+    priv now: u64 = 0
+}
+
+pub fn Egress.new(initial_bitrate: u64) -> Egress {
+    let initial = initial_bitrate.to_f64()
+    Egress { bwe: Bwe.new(initial), pacer: Pacer.new(initial * 2.0), log: SentLog.new(SENT_KEEP), news: Vec.new() }
+}
+
+/// A new queue. `unpaced` ones (audio) send at once.
+pub fn Egress.add_queue(mut e: Egress, unpaced: bool) -> u32 { e.pacer.add_queue(unpaced) }
+
+/// Whether padding may be sent on a queue: its line is sending, negotiated transport-cc, and has RTX.
+pub fn Egress.set_padding_source(mut e: Egress, queue: u32, on: bool) { e.pacer.set_padding_source(queue, on) }
+
+pub fn Egress.enqueued(mut e: Egress, queue: u32, bytes: u64, now: u64) { e.pacer.enqueued(queue, bytes, now) }
+
+/// A packet enqueued at `queued_at` left the queue. `bytes` as given then. `oldest` is when the
+/// oldest one still there was enqueued, `NEVER` if none is.
+pub fn Egress.dequeued(mut e: Egress, queue: u32, bytes: u64, queued_at: u64, oldest: u64) { e.pacer.dequeued(queue, bytes, queued_at, oldest) }
+
+/// Forgets the padding wanted on a queue, when none can be made.
+pub fn Egress.drop_padding(mut e: Egress, queue: u32) { e.pacer.set_padding(queue, 0) }
+
+/// Does what is due and says which queue may send one packet now. `probe_line` is the first line
+/// that is sending and has transport-cc (header extension and feedback), `None` before SRTP keys
+/// exist. `ready` is whether they do: before that there are no turns. A `now` before
+/// that of the last call counts as that one: the microseconds added per packet can be ahead of
+/// the clock, and what is queued meanwhile must not wait.
+pub fn Egress.next(mut e: Egress, now: u64, probe_line: Option<u32>, ready: bool) -> Option<Turn> {
+    let now = std.num.max(now, e.now)
+    e.now = now
+    if e.bwe.handle(probe_line.is_some(), now) is .Some(plan) && e.bwe.start_probe(plan, now) { e.pacer.start_probe(plan) }
+    if e.pacer.take_completed() is .Some(cluster) {
+        e.bwe.end_probe(cluster, now)
+        e.set_probe_line(.None)
+    }
+    if !ready { return .None }
+    e.set_probe_line(if e.pacer.active_probe().is_some() { probe_line } else { .None })
+    e.pacer.handle(now)
+    let .Some((queue, cluster)) = e.pacer.take() else { return .None }
+    e.cluster = cluster
+    .Some(Turn { queue: queue, twcc: e.twcc.to_u16(), padding: e.pacer.padding_of(queue).to_u32() })
+}
+
+/// Padding wanted for another line is dropped.
+priv fn Egress.set_probe_line(mut e: Egress, line: Option<u32>) {
+    if line == e.probe_line { return }
+    e.probe_line = line
+    e.pacer.set_probe_queue(false)
+    e.pacer.set_probe_queue(line.is_some())
+}
+
+/// Reports the packet sent for the last `Turn`, with the same `now`. `with_twcc` is whether it
+/// carried `Turn.twcc`.
+pub fn Egress.sent(mut e: Egress, queue: u32, bytes: u64, kind: SentKind, with_twcc: bool, now: u64) {
+    let now = std.num.max(now, e.now)
+    e.pacer.sent(queue, bytes, kind, now)
+    if with_twcc {
+        e.log.add(e.twcc, e.cluster, bytes, now)
+        e.twcc += 1
+    }
+    match kind {
+        .Padding { .. } => { }
+        _ => { e.bwe.media_sent(bytes, now) }
+    }
+}
+
+/// The transport-cc report `f` in the datagram `data`. `has_media` is whether any line is sending with transport-cc.
+pub fn Egress.feedback(mut e: Egress, f: TwccFeedback, data: [u8], has_media: bool, now: u64) {
+    if e.log.apply(f, data, now, mut e.news) { e.bwe.update(e.news, now) }
+    e.configure(has_media)
+}
+
+/// What is needed to keep sending what is sent now, and what would be wanted.
+pub fn Egress.set_bitrate(mut e: Egress, minimum: u64, desired: u64, has_media: bool) {
+    e.bwe.set_bitrate(minimum.to_f64(), desired.to_f64())
+    e.configure(has_media)
+}
+
+priv fn Egress.configure(mut e: Egress, has_media: bool) { e.pacer.configure(e.bwe.estimate(), e.bwe.is_overusing(), has_media, e.bwe.minimum) }
+
+/// A new estimate in bits per second to report, at the moments str0m reports one.
+/// `probe_line` as in `next`.
+pub fn Egress.take_estimate(mut e: Egress, probe_line: Option<u32>) -> Option<u64> {
+    let can_probe = probe_line.is_some()
+    // Also taken when not told, to not tell it later.
+    let averaged = e.bwe.take_estimate()
+    let could_probe = if e.told is .Some((_, could)) { could } else { false }
+    let estimate: Option<f64> = if can_probe && could_probe {
+        averaged
+    } else if can_probe {
+        .Some(e.bwe.estimate())
+    } else if could_probe && e.told is .Some((last, _)) {
+        .Some(last)
+    } else {
+        .None
+    }
+    let .Some(rate) = estimate else { return .None }
+    e.told = .Some((rate, can_probe))
+    .Some(rate.ceil().to_u64())
+}
+
+/// When to call `next` again. Times in the past mean at once.
+pub fn Egress.next_timeout(e: Egress) -> u64 { std.num.min(e.pacer.next_timeout(), e.bwe.next_timeout()) }
+
+/// Share of the packets sent in the last second that were reported lost.
+pub fn Egress.loss(e: Egress, now: u64) -> Option<f32> { e.log.loss(1_000_000, now) }
+
+/// From sending a packet to the report about it, for the last packet reported.
+pub fn Egress.rtt(e: Egress) -> Option<u64> { e.log.rtt() }

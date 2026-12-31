@@ -1,0 +1,144 @@
+/// Bandwidth estimation from transport-cc reports, a port of str0m's (which follows libwebrtc's
+/// "GoogCC"): delay and loss each give an estimate, probes look for more.
+namespace mk.rtc
+
+/// Loss does not count this long after the first report, unless there is some.
+priv const BWE_STARTUP: u64 = 2_000_000
+
+pub struct Bwe {
+    priv delay: DelayControl
+    priv loss: LossControl
+    priv acked: AckedRate = AckedRate {}
+    priv control: ProbeControl
+    priv results: ProbeEstimator
+    priv alr: AlrDetector = AlrDetector {}
+    priv capacity: LinkCapacity = LinkCapacity {}
+    priv smoother: EstimateSmoother
+    /// The first report about a packet.
+    priv started_at: Option<u64> = .None
+    /// The estimate the other parts know.
+    priv spread: Option<f64> = .None
+    pub minimum: f64 = 0.0
+    priv desired: f64 = 0.0
+    /// Reused for each report.
+    priv arrived: Vec<SentPacket>
+    priv probed: Vec<(ProbePlan, f64)>
+}
+
+pub fn Bwe.new(initial: f64) -> Bwe {
+    let b = Bwe {
+        delay: DelayControl.new(initial),
+        loss: LossControl.new(),
+        control: ProbeControl.new(),
+        results: ProbeEstimator.new(),
+        smoother: EstimateSmoother.new(),
+        arrived: Vec.new(),
+        probed: Vec.new(),
+    }
+    b.alr.set_estimate(initial)
+    b.loss.set_estimate(initial)
+    b
+}
+
+pub fn Bwe.set_bitrate(mut b: Bwe, minimum: f64, desired: f64) {
+    b.minimum = minimum.min(desired)
+    b.desired = desired
+}
+
+/// Media sent, also again, but no padding.
+pub fn Bwe.media_sent(mut b: Bwe, bytes: u64, now: u64) { b.alr.sent(bytes, now) }
+
+/// Takes in what a report told about packets.
+pub fn Bwe.update(mut b: Bwe, records: Vec<SentPacket>, now: u64) {
+    if records.len() == 0 { return }
+    let started = b.started_at ?? now
+    b.started_at = .Some(started)
+
+    let probe: Option<f64> = .None
+    b.results.update(records, mut b.probed)
+    for (plan, rate) in b.probed {
+        probe = .Some(rate)
+        if plan.kind.is_alr() { b.capacity.add(rate, now) }
+    }
+
+    b.arrived.clear()
+    for r in records {
+        if r.arrived_at.is_some() { b.arrived.push(r) }
+    }
+    b.arrived.sort_unstable_by({ x, y => arrival_order(x, y) })
+    for r in b.arrived {
+        if r.arrived_at is .Some(at) { b.acked.add(at, r.size.to_u64()) }
+    }
+    b.delay.update(b.arrived, b.acked.estimate, probe, now)
+    let delay = b.delay.estimate()
+
+    let lost = records.len() - b.arrived.len()
+    if less(now, started) <= BWE_STARTUP && lost.to_f64() / records.len().to_f64() <= 0.001 {
+        b.loss.set_estimate(delay)
+        return
+    }
+    if probe.is_some() { b.loss.set_estimate(delay) }
+    if b.acked.estimate is .Some(rate) { b.loss.set_acked(rate) }
+    b.loss.update(records, delay)
+    b.spread_estimate()
+}
+
+priv fn arrival_order(x: SentPacket, y: SentPacket) -> std.Ordering {
+    let (a, b) = (x.arrived_at ?? 0, y.arrived_at ?? 0)
+    if a != b { return a.cmp(b) }
+    if x.sent_at != y.sent_at { return x.sent_at.cmp(y.sent_at) }
+    x.seq.cmp(y.seq)
+}
+
+/// Lets time pass. `can_probe` is whether probes can be sent. Gives a probe to start.
+pub fn Bwe.handle(mut b: Bwe, can_probe: bool, now: u64) -> Option<ProbePlan> {
+    b.delay.handle(b.acked.estimate, now)
+    b.control.set_desired(b.desired)
+    if can_probe { b.alr.handle(now) }
+    if b.alr.since is .Some(at) && b.started_at.is_some() { b.control.alr_started(at) } else { b.control.alr_stopped(now) }
+    b.loss.set_alr(b.alr.since.is_some(), b.capacity.get(now))
+    b.results.handle(now)
+    b.spread_estimate()
+    if !can_probe { b.results.clear() }
+    b.control.enable(can_probe)
+    let plan = b.control.handle(now)
+    b.smoother.add(b.estimate(), now)
+    plan
+}
+
+priv fn Bwe.spread_estimate(mut b: Bwe) {
+    let estimate = b.estimate()
+    if b.spread is .Some(known) && known == estimate { return }
+    let cause: LimitCause = if b.delay.is_overusing() {
+        .DelayIncreased
+    } else {
+        match b.loss.state {
+            .Free => .Delay
+            .Increasing => .LossIncreasing
+            .Decreasing => .Loss
+        }
+    }
+    b.control.set_estimate(estimate, cause)
+    b.alr.set_estimate(estimate)
+    b.spread = .Some(estimate)
+}
+
+/// Bits per second the network can carry.
+pub fn Bwe.estimate(b: Bwe) -> f64 {
+    let delay = b.delay.estimate()
+    if b.loss.state != .Free && b.loss.get() is .Some(loss) { delay.min(loss) } else { delay }
+}
+
+pub fn Bwe.is_overusing(b: Bwe) -> bool { b.delay.is_overusing() }
+
+/// The averaged estimate, when it changed enough to tell.
+pub fn Bwe.take_estimate(mut b: Bwe) -> Option<f64> { b.smoother.take() }
+
+/// False when the probe can't be started.
+pub fn Bwe.start_probe(mut b: Bwe, plan: ProbePlan, now: u64) -> bool { b.results.start(plan, now) }
+
+pub fn Bwe.end_probe(mut b: Bwe, cluster: u32, now: u64) { b.results.end(cluster, now) }
+
+pub fn Bwe.next_timeout(b: Bwe) -> u64 {
+    std.num.min(std.num.min(b.delay.next_timeout(), b.control.next_timeout()), b.results.next_timeout())
+}

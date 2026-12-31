@@ -1,0 +1,169 @@
+namespace mk.server
+
+/// What was made of an answer, in a few words.
+priv fn brief(text: str) -> str {
+    let .Some(r) = read_reply(text) else { return "nothing" }
+    "${r.status}${if r.whole { " whole" } else { "" }}${if r.keep { " keep" } else { "" }}${r.location ?? ""}"
+}
+
+test "answers are read as far as they go" {
+    assert brief("HTTP/1.1 200 OK\r\ncontent-le") == "nothing"
+    assert brief("hello\r\n\r\n") == "nothing"
+    assert brief("HTTP/1.1 2\r\n\r\n") == "nothing"
+    assert brief("HTTP/1.1 aé0 OK\r\n\r\n") == "nothing"
+    assert brief("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") == "200 whole keep"
+    assert brief("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok") == "200 keep"
+    assert brief("HTTP/1.1 204 No Content\r\n\r\n") == "204 whole keep"
+    assert brief("HTTP/1.1 204 No Content\r\nConnection: Close\r\n\r\n") == "204 whole"
+    assert brief("HTTP/1.0 200 OK\r\ncontent-length: 0\r\n\r\n") == "200 whole"
+    // Without a length, only the end of the connection ends it.
+    assert brief("HTTP/1.1 200 OK\r\n\r\nabc") == "200 whole"
+    assert brief("HTTP/1.1 100 Continue\r\n\r\n") == "nothing"
+    assert brief("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 500 X\r\ncontent-length: 0\r\n\r\n") == "500 whole keep"
+    assert brief("HTTP/1.1 307 X\r\nlocation: /b\r\ncontent-length: 0\r\n\r\n") == "307 whole keep/b"
+}
+
+test "chunked bodies end with an empty chunk" {
+    let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+    for (body, whole) in [
+        ("2\r\nok\r\n0\r\n\r\n", true), ("a;x=y\r\n0123456789\r\n0\r\n\r\n", true), ("0\r\n\r\n", true),
+        ("", false), ("2\r\nok\r\n", false), ("2\r\nok\r\n0\r\n", false), ("ffffffff\r\nok", false), ("zz\r\n\r\n", false),
+    ] {
+        assert brief("$head$body") == (if whole { "200 whole keep" } else { "200 keep" })
+    }
+}
+
+priv fn event(id: str) -> mk.proto.WebhookEvent {
+    mk.proto.WebhookEvent {
+        id: id.clone(),
+        event: .RoomStarted,
+        created_at: 1,
+        room: mk.proto.RoomInfo {
+            sid: "RM_1", name: "r", kind: .Meeting, stage: .Live, metadata: .None, created_at: 1, max_participants: 0,
+            participant_count: 0, attendee_count: 0, locked: false, waiting_room: false, chat_enabled: true,
+            chat_slow_mode: 0, recording: false, spotlight: .None, hls_url: .None,
+        },
+        participant: .None, track: .None, recording: .None,
+    }
+}
+
+test "requests are signed over their body" {
+    let out = std.bytes.Bytes.new()
+    let key = mk.proto.ApiKey { key: "k", secret: "s" }
+    let body = std.json.encode(event("EV_1"))
+    write_request(mut out, std.url.parse("http://example.com:81/a b?x=1#y")?, body, key, true, 1_000)
+    let text = out.to_str()?
+    let (head, sent) = (text.split("\r\n\r\n")[0].split("\r\n"), text.split("\r\n\r\n")[1].clone())
+    assert sent == body
+    assert head[0] == "POST /a%20b?x=1 HTTP/1.1"
+    assert head[2] == "content-type: application/webhook+json"
+    assert head[4] == "host: example.com:81"
+    assert head[5] == "content-length: ${body.len()}"
+    let token = head[1].split(": ")[1].clone()
+    let claims = mk.proto.verify_token(token, 1_000, [key])?
+    assert claims.exp == 1_300
+    assert claims.sha256 == .Some(std.enc.base64_str(std.crypto.sha256(body), .Standard))
+}
+
+priv fn test_wires(mut poll: std.sys.Poller) -> mk.core.Wires fails { std.sys.IoError } {
+    mk.core.Wires {
+        shards: [],
+        front: std.sync.Channel.unbounded(),
+        front_waker: poll.waker(std.sys.WAKE_TOKEN)?,
+        hooks: std.sync.Channel.unbounded(),
+        routes: std.sync.Mutex.new(mk.core.Routes.new()),
+        candidates: std.sync.Mutex.new([]),
+        counters: mk.core.Counters {
+            bytes_in: std.sync.Atomic.new(0), bytes_out: std.sync.Atomic.new(0), dropped: std.sync.Atomic.new(0),
+            participants: std.sync.Atomic.new(0), tracks: std.sync.Atomic.new(0),
+        },
+        stopping: std.sync.Atomic.new(false),
+    }
+}
+
+priv fn release_wires(move x: mk.core.Wires) {
+    let mk.core.Wires { shards, front, front_waker, hooks, routes, candidates, .. } = move x
+    shards.drain_with { move i =>
+        let mk.core.Inbox { chan, .. } = move i
+        chan.release()
+    }
+    front.release()
+    front_waker.release()
+    hooks.release()
+    let _ = routes.into_inner()
+    let _ = candidates.into_inner()
+}
+
+/// Answers requests on one connection after the other. Returns the ids of the events, with a `|`
+/// where a new connection began.
+priv fn receive(listener: std.os.Fd, answers: Vec<str>) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen = ""
+    let next: u64 = 0
+    while next < answers.len() {
+        let c = std.sys.Net.accept(listener)?
+        seen.push("|")
+        let served = try serve_one(c, answers, mut next, mut seen)
+        std.sys.Net.close(move c)?
+        let _ = served?
+    }
+    seen
+}
+
+/// An empty answer means hanging up.
+priv fn serve_one(c: std.os.Fd, answers: Vec<str>, mut next: u64, mut seen: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while next < answers.len() {
+        if std.sys.Net.recv_upto(c, mut input, 65_536)? == 0 { return }
+        let text = std.text.from_utf8_lossy(input.view_of())
+        if !text.ends_with("}}") { continue }
+        seen.push(text.split("\"id\":\"")[1].split("\"")[0])
+        input.clear()
+        next += 1
+        if answers[next - 1].is_empty() { return }
+        std.sys.Net.send(c, answers[next - 1])?
+    }
+}
+
+test "events arrive in order, are retried, and don't wait for other addresses" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks,
+        mk.native.Crypto, mk.native.Client
+    } {
+        let any = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+        let good = std.sys.Net.listen(any, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move good)
+        let silent = std.sys.Net.listen(any, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move silent)
+        let c = Config.from_vars([("MEETKIT_WEBHOOK_URLS", "http://localhost:${std.sys.Net.local_port(good)?}/hook")], true)?
+        let slow = "http://127.0.0.1:${std.sys.Net.local_port(silent)?}/"
+        let poll = std.sys.Poll.open()?
+        let x = test_wires(mut poll)?
+        defer release_wires(move x)
+        let ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+        let answers: Vec<str> = [
+            ok.clone(), "", "HTTP/1.1 500 No\r\ncontent-length: 0\r\n\r\n", ok.clone(),
+            "HTTP/1.1 307 Moved\r\nlocation: /new\r\ncontent-length: 0\r\n\r\n", ok.clone(), ok.clone(), ok,
+        ]
+        let began = mk.now_us()
+        let seen = scope {
+            let server = fork { receive(good, answers)? }
+            let hooks = fork { run_hooks(x, c) }
+            let _ = x.hooks.try_send(mk.core.Hook { event: event("s"), url: .Some(slow) })
+            for id in ["1", "2", "3", "4", "5"] {
+                let _ = x.hooks.try_send(mk.core.Hook { event: event(id), url: .None })
+            }
+            let seen = server.join()
+            x.hooks.close()
+            hooks.join()
+            seen
+        }
+        let took = mk.now_us() - began
+        // 2 finds the connection closed, which is mended at once, then fails and comes again a second
+        // later. 3 is redirected.
+        std.test.assert_eq_str("ids", seen.ok() ?? "", "|12|2|23|3|45")
+        let log = "WARN webhook failed: status 500 (event 2)\nWARN webhooks left undelivered at the end: 1\n"
+        std.test.assert_eq_str("log", std.sys.Stdio.Capture.stderr_text()?, log)
+        assert took > 1_000_000 && took < 9_000_000
+        std.sys.Poll.close(mut poll)?
+    }
+}

@@ -1,0 +1,33 @@
+/// What a token says.
+namespace mk.proto
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Grants {
+    @std.Json(omit_empty: true) pub room: Option<str> = .None
+    pub room_join: bool = false
+    pub room_create: bool = false
+    pub room_list: bool = false
+    pub room_admin: bool = false
+    pub room_record: bool = false
+    @std.Json(omit_empty: true) pub role: Option<Role> = .None
+    @std.Json(omit_empty: true) pub can_publish: Option<bool> = .None
+    @std.Json(omit_empty: true) pub can_publish_sources: Option<Vec<TrackSource>> = .None
+    @std.Json(omit_empty: true) pub can_subscribe: Option<bool> = .None
+    @std.Json(omit_empty: true) pub can_publish_data: Option<bool> = .None
+    @std.Json(omit_empty: true) pub can_update_metadata: Option<bool> = .None
+    pub hidden: bool = false
+    pub skip_waiting_room: bool = false
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Claims {
+    pub iss: str = ""
+    pub sub: str = ""
+    pub exp: u64 = 0
+    @std.Json(omit_empty: true) pub nbf: Option<u64> = .None
+    @std.Json(omit_empty: true) pub name: Option<str> = .None
+    @std.Json(omit_empty: true) pub metadata: Option<str> = .None
+    pub attributes: Map<str, str> = Map.new()
+    pub grants: Grants = Grants {}
+    @std.Json(omit_empty: true) pub sha256: Option<str> = .None
+}

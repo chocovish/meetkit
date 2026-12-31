@@ -1,0 +1,260 @@
+/// What moderators and the HTTP API do to a room.
+namespace mk.core
+
+fn Room.waiting_list(r: Room) -> Vec<mk.proto.WaitingParticipant> {
+    [mk.proto.WaitingParticipant {
+        identity: w.claims.sub.clone(), name: w.claims.name.clone() ?? w.claims.sub.clone(), since: w.since,
+    } for w in r.waiting]
+}
+
+fn Room.waiting_changed(r: Room, mut cx: Ctx) {
+    r.tell_if(mut cx, .WaitingRoom(r.waiting_list()), { p => p.permissions.can_moderate })
+}
+
+fn Room.place_in_line(r: Room, identity: str) -> Option<u64> { r.waiting.find_index({ w => w.claims.sub == identity }) }
+
+priv fn Room.take_waiting(mut r: Room, identity: str) -> Waiting fails { mk.proto.Refusal } {
+    let at = r.place_in_line(identity) ?? std.u64.MAX
+    r.waiting.remove(at) catch { NotFound {} => refuse("nobody with that identity is waiting")? }
+}
+
+priv fn Room.admit_all(mut r: Room, mut cx: Ctx) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let everyone = std.mem.take(mut r.waiting)
+    for w in move everyone { r.admit(mut cx, move w) }
+    r.waiting_changed(mut cx)
+}
+
+/// Someone `by_role` may act on. A co-host can't act against the host.
+priv fn Room.find(r: Room, by: Option<u32>, by_role: mk.proto.Role, identity: str) -> u32 fails { mk.proto.Refusal } {
+    let .Some(key) = r.by_identity.get_cloned(identity) else { return refuse("no such participant")? }
+    if r.people.items[r.person(key)].role > by_role && by != .Some(key) {
+        refuse<()>("you may not do that to someone with a higher role")?
+    }
+    key
+}
+
+/// For the HTTP API, which may do anything. Returns the id of anything the action made.
+pub fn Room.moderate_from_api(mut r: Room, mut cx: Ctx, action: mk.proto.ModerationAction) -> Option<str> needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } fails { mk.proto.Refusal } {
+    let result = try r.moderate(mut cx, .None, action)
+    r.close_if_ending(mut cx)
+    match result {
+        .Ok(created) => created.clone(),
+        .Err(refusal) => refuse(refusal.reason)?,
+    }
+}
+
+/// `by` is `.None` for the HTTP API.
+fn Room.moderate(
+    mut r: Room, mut cx: Ctx, by: Option<u32>, action: mk.proto.ModerationAction,
+) -> Option<str> needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } fails { mk.proto.Refusal } {
+    let by_role: mk.proto.Role = .Host
+    let by_name: Option<str> = .None
+    if by is .Some(k) {
+        let p: view Participant = r.people.items[r.person(k)]
+        by_role = p.role
+        by_name = .Some(p.name.clone())
+        let ok = if is_about_recording(action) { p.permissions.can_record } else { p.permissions.can_moderate }
+        if !ok { refuse<()>("you may not do that")? }
+    }
+
+    match action {
+        .Mute { identity, sid, source } => {
+            let key = r.find(by, by_role, identity)?
+            let matching: Vec<u32> = []
+            for k in r.people.items[r.person(key)].tracks {
+                let .Some(i) = r.tracks.at(k.to_u64()) else { continue }
+                let t: view Track = r.tracks.items[i]
+                let named = !(sid is .Some(s)) || s == t.sid
+                if named && (source.is_none() || source == .Some(t.source)) && !t.muted { matching.push(k) }
+            }
+            for k in matching { r.force_mute(mut cx, k, by_name) }
+        },
+        .MuteAll => {
+            let targets: Vec<u32> = []
+            for t in r.tracks.items {
+                if t.source != .Microphone || t.muted || by == .Some(t.owner) { continue }
+                if !r.people.items[r.person(t.owner)].permissions.can_moderate { targets.push(t.key) }
+            }
+            for k in targets { r.force_mute(mut cx, k, by_name) }
+        },
+        .RequestUnmute { identity, source } => {
+            let key = r.find(by, by_role, identity)?
+            if !r.people.items[r.person(key)].permissions.can_publish_sources.contains(source) {
+                refuse<()>("that participant may not publish this")?
+            }
+            r.tell(mut cx, key, .UnmuteRequested { source, by: by_name.clone() })
+        },
+        .Remove { identity, reason, ban } => r.remove(mut cx, by, by_role, identity, reason, ban)?,
+        .SetRole { identity, role } => {
+            let key = r.find(by, by_role, identity)?
+            if role > by_role { refuse<()>("you can't give someone a higher role than your own")? }
+            let i = r.person(key)
+            r.people.items[i].role = role
+            r.people.items[i].grants.role = .Some(role)
+            // The new role decides, whatever the original token said.
+            r.people.items[i].grants.can_publish = .None
+            r.people.items[i].grants.can_publish_sources = .None
+            r.people.items[i].grants.room_admin = role.can_moderate()
+            if role.is_stage() { r.people.items[i].hand_raised_at = .None }
+            r.permissions_changed(mut cx, key)
+        },
+        .SetPermissions { identity, can_publish_sources } => {
+            let key = r.find(by, by_role, identity)?
+            let i = r.person(key)
+            r.people.items[i].grants.can_publish = .Some(!can_publish_sources.is_empty())
+            r.people.items[i].grants.can_publish_sources = .Some(can_publish_sources.clone())
+            r.permissions_changed(mut cx, key)
+        },
+        .Admit(identity) => {
+            let w = r.take_waiting(identity)?
+            r.admit(mut cx, move w)
+            r.waiting_changed(mut cx)
+        },
+        .AdmitAll => r.admit_all(mut cx),
+        .Deny(identity) => {
+            let w = r.take_waiting(identity)?
+            cx.goodbye(w.signal, .Denied, .None)
+            r.waiting_changed(mut cx)
+        },
+        .SetLocked(locked) => {
+            r.config.locked = locked
+            r.room_updated(mut cx)
+        },
+        .SetWaitingRoom(enabled) => {
+            r.config.waiting_room = enabled
+            if !enabled { r.admit_all(mut cx) }
+            r.room_updated(mut cx)
+        },
+        .Spotlight(identity) => {
+            if identity is .Some(who) && !r.by_identity.contains(who) { refuse<()>("no such participant")? }
+            r.set_spotlight(mut cx, identity.clone())
+        },
+        .LowerHand(identity) => {
+            let .Some(key) = r.by_identity.get_cloned(identity) else { return refuse("no such participant")? }
+            r.set_hand(mut cx, key, false)
+        },
+        .SetChat { enabled, slow_mode } => {
+            if enabled is .Some(on) { r.config.chat_enabled = on }
+            if slow_mode is .Some(s) { r.config.chat_slow_mode = std.num.min(s, 3_600) }
+            r.room_updated(mut cx)
+        },
+        .DeleteChat(message_id) => {
+            r.social.delete_chat(message_id)?
+            r.broadcast(mut cx, .ChatDeleted(message_id.clone()))
+        },
+        .SetMetadata(metadata) => {
+            check_metadata(.Some(metadata.clone()), Map.new())?
+            r.config.metadata = .Some(metadata.clone())
+            r.room_updated(mut cx)
+        },
+        .AnswerQuestion { question_id, answer } => {
+            r.social.answer(question_id, answer)?
+            r.question_changed(mut cx, question_id)
+        },
+        .DismissQuestion(question_id) => {
+            r.social.dismiss(question_id)?
+            r.broadcast(mut cx, .QuestionRemoved(question_id.clone()))
+        },
+        .CreatePoll { question, options, multiple, live_results } => {
+            let id = r.social.create_poll(question, options, multiple, live_results)?
+            r.poll_changed(mut cx, id)
+            return .Some(id)
+        },
+        .ClosePoll(poll_id) => {
+            r.social.close_poll(poll_id)?
+            r.poll_changed(mut cx, poll_id)
+        },
+        .GoLive => {
+            if r.config.kind != .Webinar { refuse<()>("only webinars go live")? }
+            if r.stage != .Live {
+                r.stage = .Live
+                r.room_updated(mut cx)
+                for i in 0..r.people.len() {
+                    let key = r.people.items[i].key
+                    r.sync_visibility_of(mut cx, key)
+                }
+                r.emit(mut cx, .WebinarLive, .None, .None)
+            }
+        },
+        .End => {
+            if by_role < mk.proto.Role.Host { refuse<()>("only the host can end the room")? }
+            if r.config.kind == .Webinar { r.emit(mut cx, .WebinarEnded, .None, .None) }
+            // Closed once this request has been acknowledged.
+            r.ending = true
+        },
+        .StartRecording(o) => {
+            // A participant's browser must not choose where files and events go, or what they overwrite.
+            let chosen = o.storage.is_some() || o.path.is_some() || o.raw_path.is_some() || o.webhook_url.is_some()
+            if by.is_some() && chosen { refuse<()>("only your backend can set the storage, paths and webhookUrl")? }
+            o.validate()?
+            no_recorder()?
+        },
+        .StopRecording(_) => no_recorder()?,
+        .PauseRecording { .. } => no_recorder()?,
+        .SetRecordingLayout { layout, .. } => {
+            let options = mk.proto.RecordingOptions { layout: layout.clone() }
+            options.validate()?
+            no_recorder()?
+        },
+    }
+    .None
+}
+
+priv fn is_about_recording(a: mk.proto.ModerationAction) -> bool {
+    match a {
+        .StartRecording(_) => true,
+        .StopRecording(_) => true,
+        .PauseRecording { .. } => true,
+        .SetRecordingLayout { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn no_recorder() fails { mk.proto.Refusal } { refuse<()>("recording is not enabled on this server")? }
+
+priv fn Room.remove(
+    mut r: Room, mut cx: Ctx, by: Option<u32>, by_role: mk.proto.Role, identity: str, reason: Option<str>, ban: bool,
+) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } fails { mk.proto.Refusal } {
+    let found = try r.find(by, by_role, identity)
+    if ban {
+        if by_role < mk.proto.Role.Host && found.is_err() { refuse<()>("no such participant")? }
+        r.banned.insert(identity.clone(), ())
+    }
+    let waiting = (try r.take_waiting(identity)).ok()
+    match found {
+        .Ok(key) => r.leave(mut cx, key, if ban { .Banned } else { .Removed }, reason.clone()),
+        .Err(refusal) => if waiting is .Some(w) {
+            cx.goodbye(w.signal, .Denied, reason.clone())
+            r.waiting_changed(mut cx)
+        } else if !ban {
+            refuse<()>(refusal.reason)?
+        },
+    }
+}
+
+fn Room.set_spotlight(mut r: Room, mut cx: Ctx, move identity: Option<str>) {
+    r.spotlight = move identity
+    r.room_updated(mut cx)
+    for p in r.people.items { let _ = r.media.refresh.insert(p.key) }
+}
+
+priv fn Room.permissions_changed(mut r: Room, mut cx: Ctx, key: u32) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let i = r.person(key)
+    r.people.items[i].permissions = permissions_for(r.people.items[i].role, r.people.items[i].grants)
+    let revoked: Vec<u32> = []
+    for k in r.people.items[i].tracks {
+        let .Some(t) = r.tracks.at(k.to_u64()) else { continue }
+        if !r.people.items[i].permissions.can_publish_sources.contains(r.tracks.items[t].source) { revoked.push(k) }
+    }
+    for k in revoked { r.unpublish(mut cx, k) }
+    r.participant_updated(mut cx, key)
+    r.sync_visibility_of(mut cx, key)
+    r.sync_visibility_for(mut cx, key)
+    r.count_changed = true
+    // Nobody can talk with others while being seconds behind.
+    if r.people.items[i].delivery == .Hls && r.people.items[i].permissions.can_publish {
+        r.people.items[i].delivery = .Webrtc
+        r.start_subscriber(mut cx, key)
+    }
+    if r.people.items[i].permissions.can_moderate { r.tell(mut cx, key, .WaitingRoom(r.waiting_list())) }
+}

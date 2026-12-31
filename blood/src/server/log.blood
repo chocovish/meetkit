@@ -1,0 +1,54 @@
+/// Log lines on standard output, in the same two formats as the Rust server.
+namespace mk.server
+
+@derive(Copy, Eq, Ord)
+pub enum Level { Error, Warn, Info }
+
+@derive(Copy)
+pub struct Log { pub json: bool, pub most: Option<Level> }
+
+/// `MEETKIT_LOG_FORMAT=json` and, of `RUST_LOG`, the level for everything.
+pub fn Log.from_env() -> Log needs { std.sys.Env } {
+    let most: Option<Level> = .Some(.Info)
+    if std.sys.Env.var("RUST_LOG") is .Some(filter) {
+        for part in filter.split(",") {
+            match std.text.lower(part.trim()) {
+                "off" => { most = .None }
+                "error" => { most = .Some(.Error) }
+                "warn" => { most = .Some(.Warn) }
+                _ => ()
+            }
+        }
+    }
+    Log { json: std.sys.Env.var("MEETKIT_LOG_FORMAT") == .Some("json"), most }
+}
+
+pub fn Log.info(l: Log, message: str, fields: [(str, str)]) needs { std.sys.Stdio, std.sys.Clock } { l.write(.Info, message, fields) }
+pub fn Log.warn(l: Log, message: str, fields: [(str, str)]) needs { std.sys.Stdio, std.sys.Clock } { l.write(.Warn, message, fields) }
+pub fn Log.error(l: Log, message: str, fields: [(str, str)]) needs { std.sys.Stdio, std.sys.Clock } { l.write(.Error, message, fields) }
+
+priv fn Log.write(l: Log, level: Level, message: str, fields: [(str, str)]) needs { std.sys.Stdio, std.sys.Clock } {
+    let .Some(most) = l.most else { return }
+    if level > most { return }
+    // One write per line, so that lines from several threads don't mix. There is nobody to tell
+    // when it fails.
+    let _ = try std.sys.Stdio.write_out(l.line(std.sys.Clock.wall(), level, message, fields))
+}
+
+pub fn Log.line(l: Log, at: std.time.Timestamp, level: Level, message: str, fields: [(str, str)]) -> str {
+    let name = match level { .Error => "ERROR", .Warn => "WARN", .Info => "INFO" }
+    // Six digits after the point are enough.
+    let nanos = std.time.format_civil(std.time.utc(at), "%FT%T.%N")
+    let time = "${nanos[..nanos.len() - 3]}Z"
+    let out = ""
+    if l.json {
+        out.push("{\"timestamp\":\"$time\",\"level\":\"$name\",\"fields\":{\"message\":${std.json.encode(message)}")
+        for f in fields { out.push(",${std.json.encode(f.0)}:${std.json.encode(f.1)}") }
+        out.push("},\"target\":\"meetkit_server\"}\n")
+    } else {
+        out.push("$time ${if name.len() < 5 { " " } else { "" }}$name meetkit_server: $message")
+        for f in fields { out.push(" ${f.0}=${f.1}") }
+        out.push("\n")
+    }
+    out
+}

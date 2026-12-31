@@ -1,0 +1,1094 @@
+/// Connections talking to each other through a network in memory that loses, delays and reorders.
+namespace mk.rtc
+
+/// One end: a connection, its buffers, and what it reported.
+priv struct End { c: Conn, io: Io, events: Vec<Event>, addr: std.sys.SocketAddr, polls: u64 = 0 }
+
+priv struct InFlight { at: u64, order: u64, to_b: bool, from: std.sys.SocketAddr, data: std.bytes.Bytes }
+
+/// Two ends and the packets between them.
+priv struct Net {
+    a: End
+    b: End
+    now: u64 = 10_000_000
+    flying: Vec<InFlight> = []
+    order: u64 = 0
+    seed: u64
+    /// Packets lost in both directions, of 1,000.
+    loss: u64 = 0
+    delay: u64 = 10_000
+    /// Up to this much more, by chance.
+    jitter: u64 = 0
+    /// Bits per second towards `b`, 0 for no limit.
+    rate: u64 = 0
+    busy_until: u64 = 0
+    /// The first handshake packets of each side to lose.
+    lost_handshakes: [u64; 2] = [0, 0]
+    /// Bytes of every packet are changed with this chance, of 1,000.
+    damage: u64 = 0
+    packets: u64 = 0
+    /// Media packets of `a`: SSRC, size with everything, and when.
+    sent: Vec<(u32, u64, u64)> = []
+}
+
+priv fn Net.dice(mut n: Net, sides: u64) -> u64 {
+    n.seed = n.seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (n.seed >> 33) % sides
+}
+
+priv fn end_at(ctx: mk.native.DtlsCtx, subscriber: bool, lite: bool, addr: std.sys.SocketAddr, now: u64) -> End needs { mk.native.Crypto } {
+    let own: [u8; 32] = [0; 32]
+    mk.native.Crypto.dtls_ctx_fingerprint(ctx, mut own)
+    let options = ConnOptions { subscriber, codecs: [.H264, .Vp8], lite, fingerprint: own, candidates: [LocalCandidate { addr }], unix_offset_us: 1_700_000_000_000_000 }
+    End { c: Conn.new(ctx, move options, now), io: Io.new(), events: [], addr }
+}
+
+/// `a` is the server; it only answers checks. `b` is the browser.
+priv fn net(server_sends: bool) -> Net needs { mk.native.Crypto } fails { std.NotFound } {
+    let .Some(ctx) = mk.native.Crypto.dtls_ctx_new() else { fail std.NotFound {} }
+    Net { a: end_at(ctx, server_sends, true, addr(1, 7_000), 10_000_000), b: end_at(ctx, !server_sends, false, addr(5, 50), 10_000_000), seed: 7 }
+}
+
+/// Puts what an end has to say on its way.
+priv fn Net.collect(mut n: Net, from_b: bool) {
+    let count = if from_b { n.b.io.out.sends.len() } else { n.a.io.out.sends.len() }
+    for i in 0..count {
+        let s = if from_b { n.b.io.out.sends[i] } else { n.a.io.out.sends[i] }
+        let lost = n.dice(1_000) < n.loss
+        let to = if from_b { n.a.addr } else { n.b.addr }
+        n.packets += 1
+        if !from_b {
+            let bytes = n.a.io.out.bytes.view_range(s.start.to_u64(), (s.start + s.len).to_u64())
+            if packet_kind(bytes) == .Rtp { n.sent.push((std.bytes.load_u32_be(bytes, 8), s.len.to_u64(), n.now)) }
+        }
+        if lost || s.to != to { continue }
+        let data = std.bytes.Bytes.new()
+        let range = (s.start.to_u64(), (s.start + s.len).to_u64())
+        data.push_bytes(if from_b { n.b.io.out.bytes.view_range(range.0, range.1) } else { n.a.io.out.bytes.view_range(range.0, range.1) })
+        let side: u64 = if from_b { 1 } else { 0 }
+        if n.lost_handshakes[side] > 0 && packet_kind(data.view_of()) == .Dtls {
+            n.lost_handshakes[side] -= 1
+            continue
+        }
+        if n.dice(1_000) < n.damage {
+            for _ in 0..1 + n.dice(4) {
+                let at = n.dice(data.len())
+                data.set(at, n.dice(256).to_u8())
+            }
+            if n.dice(3) == 0 { data.truncate(n.dice(data.len())) }
+        }
+        let at = n.now + n.delay
+        if n.jitter > 0 { at += n.dice(n.jitter) }
+        if n.rate > 0 && !from_b {
+            n.busy_until = std.num.max(n.busy_until, n.now) + data.len() * 8_000_000 / n.rate
+            // A queue of 300 ms.
+            if n.busy_until > n.now + 300 * MS {
+                n.busy_until -= data.len() * 8_000_000 / n.rate
+                continue
+            }
+            at = std.num.max(at, n.busy_until + n.delay)
+        }
+        n.order += 1
+        n.flying.push(InFlight { at, order: n.order, to_b: !from_b, from: if from_b { n.b.addr } else { n.a.addr }, data: move data })
+    }
+    if from_b { n.b.io.out.clear() } else { n.a.io.out.clear() }
+}
+
+priv fn End.step(mut e: End, now: u64) needs { mk.native.Crypto } {
+    if e.c.next_timeout() > now { return }
+    e.c.poll(mut e.io, mut e.events, now)
+    e.polls += 1
+}
+
+/// Does everything that is due now, and says when something is next.
+priv fn Net.turn(mut n: Net) -> u64 needs { mk.native.Crypto } {
+    let next = NEVER
+    loop {
+        // The earliest that has arrived.
+        let first: Option<u64> = .None
+        for i in 0..n.flying.len() {
+            if n.flying[i].at > n.now { continue }
+            if first is .Some(f) && (n.flying[f].at, n.flying[f].order) < (n.flying[i].at, n.flying[i].order) { continue }
+            first = .Some(i)
+        }
+        let .Some(i) = first else { break }
+        let .Some(p) = (try n.flying.swap_remove(i)).ok() else { break }
+        if p.to_b {
+            n.b.c.receive(mut n.b.io, mut n.b.events, move p.data, p.from, n.b.addr, false, n.now)
+        } else {
+            n.a.c.receive(mut n.a.io, mut n.a.events, move p.data, p.from, n.a.addr, false, n.now)
+        }
+    }
+    n.a.step(n.now)
+    n.b.step(n.now)
+    n.collect(false)
+    n.collect(true)
+    for p in n.flying { next = std.num.min(next, p.at) }
+    std.num.min(next, std.num.min(n.a.c.next_timeout(), n.b.c.next_timeout()))
+}
+
+priv fn Net.run(mut n: Net, duration: u64) needs { mk.native.Crypto } {
+    let until = n.now + duration
+    loop {
+        let next = n.turn()
+        if next >= until { break }
+        n.now = std.num.max(n.now + 100, next)
+    }
+    n.now = until
+}
+
+/// Offer and answer. `a` offers if `by_server`.
+priv fn Net.negotiate(mut n: Net, by_server: bool) needs { mk.native.Crypto } fails { SdpError, std.NotFound } {
+    if by_server {
+        let .Some(offer) = n.a.c.offer(n.now) else { fail std.NotFound {} }
+        let answer = n.b.c.accept_offer(offer, n.now)?
+        n.a.c.accept_answer(answer, n.now)?
+    } else {
+        let .Some(offer) = n.b.c.offer(n.now) else { fail std.NotFound {} }
+        let answer = n.a.c.accept_offer(offer, n.now)?
+        n.b.c.accept_answer(answer, n.now)?
+    }
+}
+
+priv fn Net.close(mut n: Net) needs { mk.native.Crypto } {
+    let _ = n.a.take_events()
+    let _ = n.b.take_events()
+    n.a.c.close(mut n.a.io)
+    n.b.c.close(mut n.b.io)
+}
+
+/// A packet for `line` whose payload says which one it is.
+priv fn End.write_test(mut e: End, line: u32, pt: u8, seq: u64, size: u64, now: u64) {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_be(seq)
+    data.push_byte(line.to_u8())
+    data.resize(size, seq.to_u8())
+    let payload = e.io.pool.add(move data, 0, size)
+    e.c.write(mut e.io, line, Write { pt, seq, timestamp: (seq * 3_000).to_u32(), captured: now, marker: seq % 3 == 0, nackable: true, payload }, now)
+}
+
+/// What arrived on a line, in order of arrival.
+priv fn End.received(e: End, line: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in e.events { if x is .Rtp(packet) && packet.line == line { out.push(packet.seq) } }
+    out
+}
+
+/// Takes the events, and gives back the packets in them.
+priv fn End.take_events(mut e: End) -> Vec<Event> {
+    let events = std.mem.replace(mut e.events, [])
+    for x in events { if x is .Rtp(packet) { e.io.pool.release(packet.payload) } }
+    events
+}
+
+priv fn End.count(e: End, wanted: str) -> u64 {
+    let count: u64 = 0
+    for x in e.events {
+        let name = match x {
+            .Connected => "connected"
+            .Path { up } => if up { "up" } else { "down" }
+            .Rtp { .. } => "rtp"
+            .SenderReport { .. } => "sr"
+            .KeyframeRequest { .. } => "keyframe"
+            .Estimate { .. } => "estimate"
+            .Stats { .. } => "stats"
+        }
+        if name == wanted { count += 1 }
+    }
+    count
+}
+
+test "a subscriber connects and gets media" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        assert n.a.c.add_line(.Audio, "s", "mic") == 0
+        assert n.a.c.add_line(.Video, "s", "cam") == 1
+        n.negotiate(true)?
+        n.run(500 * MS)
+        assert n.a.c.is_connected() && n.b.c.is_connected()
+        assert n.a.count("connected") == 1 && n.a.count("up") == 1 && n.b.count("connected") == 1
+        assert n.b.c.pt_opus() == .Some(111) && n.b.c.pt_video(.Vp8) == .Some(96)
+        for seq in 100..200u64 {
+            n.a.write_test(0, 111, seq, 80, n.now)
+            n.a.write_test(1, 96, seq, 1_100, n.now)
+            n.run(20 * MS)
+        }
+        n.run(100 * MS)
+        let expected: Vec<u64> = []
+        for seq in 100..200u64 { expected.push(seq) }
+        assert n.b.received(0) == expected
+        assert n.b.received(1) == expected
+        for e in n.b.events {
+            let .Rtp(p) = e else { continue }
+            let data = n.b.io.pool.bytes(p.payload)
+            assert data.len() == (if p.line == 0 { 80u64 } else { 1_100 })
+            assert std.bytes.load_u64_be(data, 0) == p.seq && data[8] == p.line.to_u8() && data[data.len() - 1] == p.seq.to_u8()
+            assert p.timestamp == (p.seq * 3_000).to_u32() && p.marker == (p.seq % 3 == 0) && p.pt == (if p.line == 0 { 111u8 } else { 96 })
+            assert n.b.c.stream(p.ssrc) is .Some(x) && x.line == p.line && x.rid == ""
+        }
+        // Sender reports tell the browser which capture time a timestamp has.
+        let last: Option<(u64, u32)> = .None
+        for e in n.b.events { if e is .SenderReport { line, ntp, rtp_time } && line == 1 { last = .Some((ntp, rtp_time)) } }
+        let .Some((ntp, rtp_time)) = last else { fail std.NotFound {} }
+        let captured = (ntp >> 32) - NTP_1970 - 1_700_000_000
+        assert captured >= 11 && captured <= 13
+        assert rtp_time > 300_000
+        // A keyframe is asked for.
+        for e in n.b.events { if e is .Rtp(p) && p.line == 1 { n.b.c.request_keyframe(p.ssrc) } }
+        n.run(50 * MS)
+        assert n.a.count("keyframe") == 1
+        for e in n.a.events { if e is .KeyframeRequest { line } { assert line == 1 } }
+        assert n.a.count("estimate") > 0
+        assert n.a.count("stats") >= 2
+        for e in n.a.events { if e is .Stats { egress_loss, rtt } && rtt is .Some(t) { assert t >= 20 * MS && t < 90 * MS && (egress_loss ?? 0.0) == 0.0 } }
+
+        // Closing tells the other side at once.
+        n.a.c.close(mut n.a.io)
+        n.collect(false)
+        n.run(50 * MS)
+        assert !n.b.c.is_alive()
+        n.close()
+        assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+    }
+}
+
+test "lost packets are sent again" {
+    provide { mk.native.Crypto } {
+        for (loss, jitter) in [(50u64, 0u64), (50, 30 * MS), (150, 15 * MS)] {
+            let n = net(true)?
+            let _ = n.a.c.add_line(.Video, "s", "cam")
+            n.negotiate(true)?
+            n.run(500 * MS)
+            assert n.b.c.is_connected()
+            n.a.write_test(0, 96, 65_000, 1_000, n.now)
+            n.run(100 * MS)
+            n.loss = loss
+            n.jitter = jitter
+            for seq in 65_001..66_001u64 {
+                n.a.write_test(0, 96, seq, 1_000, n.now)
+                n.run(10 * MS)
+            }
+            n.loss = 0
+            n.a.write_test(0, 96, 66_001, 1_000, n.now)
+            n.run(800 * MS)
+            let got = n.b.received(0)
+            // Each once, and nearly all of them, across the turn of the 16 bits.
+            got.sort_by { a, b => a.cmp(b) }
+            for i in 1..got.len() { assert got[i - 1] < got[i] }
+            assert got.len() >= 995 && got[0] == 65_000 && got[got.len() - 1] == 66_001
+            assert n.a.c.is_connected() && n.b.c.is_connected()
+            n.close()
+            assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+        }
+    }
+}
+
+test "a publisher sends, and lost sound comes again" {
+    provide { mk.native.Crypto } {
+        let n = net(false)?
+        let _ = n.b.c.add_line(.Audio, "s", "mic")
+        let _ = n.b.c.add_line(.Video, "s", "cam")
+        n.negotiate(false)?
+        n.run(500 * MS)
+        assert n.a.c.is_connected() && n.b.c.is_connected()
+        assert n.a.c.dtls_client == false && n.b.c.dtls_client
+        n.loss = 30
+        for seq in 1..500u64 {
+            n.b.write_test(0, 111, seq, 60, n.now)
+            n.b.write_test(1, 102, seq, 900, n.now)
+            n.run(20 * MS)
+        }
+        n.loss = 0
+        n.run(500 * MS)
+        assert n.a.c.video_codec_of(102) == .Some(.H264)
+        assert n.a.received(1).len() > 490
+        // We don't repeat sound without a payload type for it, unlike browsers.
+        assert n.a.received(0).len() > 460
+        assert n.a.count("sr") > 10
+        let lossy = false
+        for e in n.a.events { if e is .Stats { ingress_loss } && (ingress_loss ?? 0.0) > 0.0 { lossy = true } }
+        assert lossy
+        n.close()
+        assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+    }
+}
+
+/// A packet as a browser with layers would send it.
+priv struct Raw {
+    ssrc: u32
+    pt: u8 = 96
+    seq: u64
+    timestamp: u32 = 0
+    mid: str = ""
+    rid: str = ""
+    repaired: str = ""
+    twcc: u16 = 0
+    /// Of padding, after the payload.
+    padding: u8 = 0
+    payload: Vec<u8> = []
+}
+
+priv fn put_extension(mut out: std.bytes.Bytes, id: u8, value: str) {
+    if value.is_empty() { return }
+    out.push_byte(id * 16 + (value.len() - 1).to_u8())
+    out.push_bytes(value)
+}
+
+/// Sends a hand-made packet with the client's keys.
+priv fn End.send_raw(mut e: End, p: Raw) needs { mk.native.Crypto } {
+    let start = e.io.out.bytes.len()
+    e.io.out.bytes.push_byte(if p.padding > 0 { 0xb0 } else { 0x90 })
+    e.io.out.bytes.push_byte(p.pt)
+    e.io.out.bytes.push_u16_be(p.seq.to_u16())
+    e.io.out.bytes.push_u32_be(p.timestamp)
+    e.io.out.bytes.push_u32_be(p.ssrc)
+    let extensions = std.bytes.Bytes.new()
+    put_extension(mut extensions, 4, p.mid)
+    put_extension(mut extensions, 10, p.rid)
+    put_extension(mut extensions, 11, p.repaired)
+    extensions.push_byte(0x31)
+    extensions.push_u16_be(p.twcc)
+    while extensions.len() % 4 != 0 { extensions.push_byte(0) }
+    e.io.out.bytes.push_u16_be(0xbede)
+    e.io.out.bytes.push_u16_be((extensions.len() / 4).to_u16())
+    e.io.out.bytes.push_bytes(extensions.view_of())
+    let head = e.io.out.bytes.len() - start
+    e.io.out.bytes.push_bytes(p.payload)
+    if p.padding > 0 {
+        e.io.out.bytes.resize(e.io.out.bytes.len() + p.padding.to_u64() - 1, 0)
+        e.io.out.bytes.push_byte(p.padding)
+    }
+    if e.c.keys.is_empty() || e.c.ice.path is .None {
+        e.io.out.bytes.truncate(start)
+        return
+    }
+    e.c.keys[0].protect_rtp(mut e.io.out.bytes, start, head, p.seq)
+    if e.c.ice.path is .Some(path) { e.io.out.finish(start, path.to, path.tcp) }
+}
+
+/// Connects a client that sends video in three layers, `q`, `h` and `f`, on line 0.
+priv fn Net.connect_layers(mut n: Net) needs { mk.native.Crypto } fails { SdpError, std.NotFound } {
+    let _ = n.b.c.add_line(.Video, "s", "cam")
+    let .Some(offer) = n.b.c.offer(n.now) else { fail std.NotFound {} }
+    let text = ""
+    for line in offer.split("\r\n") {
+        if line.is_empty() || line.starts_with("a=ssrc") { continue }
+        text.push("$line\r\n")
+    }
+    text.push("a=rid:q send\r\na=rid:h send\r\na=rid:f send\r\na=simulcast:send q;h;f\r\n")
+    let answer = n.a.c.accept_offer(text, n.now)?
+    n.b.c.accept_answer(answer, n.now)?
+    n.run(500 * MS)
+}
+
+test "layers are told apart by their names" {
+    provide { mk.native.Crypto } {
+        let n = net(false)?
+        n.connect_layers()?
+        assert n.a.c.is_connected()
+        let mid = n.b.c.mid(0)
+        // Probes of a layer's repeats before the layer itself: not a stream, but reported.
+        n.b.send_raw(Raw { ssrc: 101, pt: 97, seq: 9_000, mid: mid.clone(), repaired: "q", padding: 200 })
+        n.run(80 * MS)
+        assert n.a.c.streams.is_empty() && n.a.c.twcc_in.loss() is .Some(_)
+
+        let names = ["q", "h", "f"]
+        for k in 0..3u32 {
+            let rid = names[k.to_u64()].clone()
+            n.b.send_raw(Raw { ssrc: 10 + k, seq: 65_535, mid: mid.clone(), rid: rid.clone(), payload: [k.to_u8(), 0] })
+            n.run(20 * MS)
+            // From here on without names. The one between is missing.
+            n.b.send_raw(Raw { ssrc: 10 + k, seq: 65_537, payload: [k.to_u8(), 2] })
+            n.run(20 * MS)
+            // The same again is nothing new.
+            n.b.send_raw(Raw { ssrc: 10 + k, seq: 65_537, payload: [k.to_u8(), 2] })
+            n.b.send_raw(Raw { ssrc: 100 + k, pt: 97, seq: 9_001, mid: mid.clone(), repaired: rid.clone(), payload: [0, 0, k.to_u8(), 1] })
+            n.run(20 * MS)
+            n.b.send_raw(Raw { ssrc: 100 + k, pt: 97, seq: 9_002, payload: [0, 0, k.to_u8(), 1] })
+            n.run(20 * MS)
+            assert n.a.c.stream(10 + k) is .Some(x) && x.line == 0 && x.rid == rid
+            assert n.a.c.stream(100 + k) is .None
+        }
+        let got: Vec<(u32, u64, u8)> = []
+        for e in n.a.events { if e is .Rtp(p) {
+            assert p.pt == 96
+            got.push((p.ssrc, p.seq, n.a.io.pool.bytes(p.payload)[1]))
+        } }
+        let expected: Vec<(u32, u64, u8)> = []
+        for k in 10..13u32 { for (seq, mark) in [(65_535u64, 0u8), (65_537, 2), (65_536, 1)] { expected.push((k, seq, mark)) } }
+        assert got == expected
+        let _ = n.a.take_events()
+
+        // Unknown names, lines, payload types and SSRCs lead nowhere.
+        n.b.send_raw(Raw { ssrc: 20, seq: 1, mid: mid.clone(), rid: "x", payload: [1] })
+        n.b.send_raw(Raw { ssrc: 21, seq: 1, mid: "zz", rid: "q", payload: [1] })
+        n.b.send_raw(Raw { ssrc: 22, seq: 1, mid: mid.clone(), payload: [1] })
+        n.b.send_raw(Raw { ssrc: 23, seq: 1, pt: 50, mid: mid.clone(), rid: "q", payload: [1] })
+        n.b.send_raw(Raw { ssrc: 24, seq: 1, payload: [1] })
+        n.run(100 * MS)
+        assert n.a.count("rtp") == 0 && n.a.c.streams.len() == 3
+
+        // The browser starts a layer over with a new SSRC.
+        n.b.send_raw(Raw { ssrc: 30, seq: 500, mid: mid.clone(), rid: "h", payload: [9, 9] })
+        n.run(50 * MS)
+        assert n.a.c.stream(30) is .Some(x) && x.rid == "h"
+        assert n.a.c.stream(11) is .None && n.a.c.streams.len() == 3
+        n.close()
+        assert n.a.io.pool.live() == 0
+    }
+}
+
+test "missing packets are asked for until they come" {
+    provide { mk.native.Crypto } {
+        let n = net(false)?
+        n.connect_layers()?
+        let mid = n.b.c.mid(0)
+        n.b.send_raw(Raw { ssrc: 10, seq: 100, mid: mid.clone(), rid: "q", payload: [0] })
+        n.run(50 * MS)
+        n.b.send_raw(Raw { ssrc: 10, seq: 104, mid: mid.clone(), rid: "q", payload: [0] })
+        n.packets = 0
+        n.run(40 * MS)
+        assert n.a.c.streams[0].reg.nack.pending()
+        n.run(2_000 * MS)
+        // Five times, then it gives up.
+        assert !n.a.c.streams[0].reg.nack.pending() && n.a.c.nack_due == NEVER
+        // A repeat still counts when it comes late.
+        n.b.send_raw(Raw { ssrc: 100, pt: 97, seq: 1, mid: mid.clone(), repaired: "q", payload: [0, 102, 7] })
+        n.run(50 * MS)
+        assert n.a.received(0) == [100, 104, 102]
+        n.close()
+        assert n.a.io.pool.live() == 0
+    }
+}
+
+test "the client restarts ICE, from another address" {
+    provide { mk.native.Crypto } {
+        let n = net(false)?
+        let _ = n.b.c.add_line(.Video, "s", "cam")
+        n.negotiate(false)?
+        n.run(500 * MS)
+        let before = n.a.c.local_ufrag()
+        n.b.write_test(0, 96, 1, 500, n.now)
+        n.run(50 * MS)
+        n.b.c.restart_ice()
+        let .Some(offer) = n.b.c.offer(n.now) else { fail std.NotFound {} }
+        assert offer.contains("a=ice-ufrag:${n.b.c.local_ufrag()}")
+        // Media goes on while the offer is on its way.
+        n.b.write_test(0, 96, 2, 500, n.now)
+        n.run(50 * MS)
+        let answer = n.a.c.accept_offer(offer, n.now)?
+        assert n.a.c.local_ufrag() != before
+        n.b.write_test(0, 96, 3, 500, n.now)
+        n.run(50 * MS)
+        n.b.addr = addr(6, 60)
+        n.b.c.accept_answer(answer, n.now)?
+        n.run(1_000 * MS)
+        assert n.a.c.is_connected() && n.b.c.is_connected()
+        assert n.a.c.ice.path is .Some(p) && p.to == addr(6, 60)
+        for seq in 4..10u64 {
+            n.b.write_test(0, 96, seq, 500, n.now)
+            n.run(20 * MS)
+        }
+        n.run(100 * MS)
+        assert n.a.received(0) == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        assert n.a.count("connected") == 1 && n.a.count("down") == 0
+        n.close()
+        assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+    }
+}
+
+test "the server restarts ICE while media flows" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Video, "s", "cam")
+        n.negotiate(true)?
+        n.run(500 * MS)
+        let before = n.a.c.local_ufrag()
+        n.a.c.restart_ice()
+        let .Some(offer) = n.a.c.offer(n.now) else { fail std.NotFound {} }
+        assert n.a.c.local_ufrag() != before && offer.contains("a=ice-ufrag:${n.a.c.local_ufrag()}")
+        assert n.a.c.offer(n.now) is .None
+        for seq in 1..10u64 {
+            n.a.write_test(0, 96, seq, 500, n.now)
+            n.run(20 * MS)
+        }
+        let answer = n.b.c.accept_offer(offer, n.now)?
+        n.run(30 * MS)
+        n.a.c.accept_answer(answer, n.now)?
+        for seq in 10..20u64 {
+            n.a.write_test(0, 96, seq, 500, n.now)
+            n.run(20 * MS)
+        }
+        n.run(1_000 * MS)
+        assert n.a.c.is_connected() && n.b.c.is_connected()
+        assert n.b.received(0).len() == 19
+        n.close()
+    }
+}
+
+test "lines come and go in a running session" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Audio, "s", "mic")
+        n.negotiate(true)?
+        n.run(500 * MS)
+        assert n.a.c.add_line(.Video, "s", "cam") == 1
+        // Not before the client has agreed.
+        n.a.write_test(1, 96, 1, 500, n.now)
+        assert n.a.io.pool.live() == 0
+        let .Some(offer) = n.a.c.offer(n.now) else { fail std.NotFound {} }
+        // One more, that has to wait for the next offer.
+        assert n.a.c.add_line(.Video, "s", "screen") == 2
+        n.a.c.accept_answer(n.b.c.accept_offer(offer, n.now)?, n.now)?
+        n.a.write_test(1, 96, 2, 500, n.now)
+        n.a.write_test(2, 96, 1, 500, n.now)
+        n.run(100 * MS)
+        assert n.b.received(1) == [2] && n.b.received(2).is_empty()
+        n.negotiate(true)?
+        n.a.write_test(2, 96, 5, 500, n.now)
+        n.run(100 * MS)
+        assert n.b.received(2) == [5]
+        assert n.a.c.offer(n.now) is .None
+        // Never sent where there is no line.
+        n.a.write_test(9, 96, 5, 500, n.now)
+        n.a.write_test(0, 40, 5, 500, n.now)
+        n.run(100 * MS)
+        n.close()
+        assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+    }
+}
+
+test "somebody with another certificate is cut off" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Audio, "s", "mic")
+        let .Some(offer) = n.a.c.offer(n.now) else { fail std.NotFound {} }
+        let answer = n.b.c.accept_offer(offer, n.now)?
+        let text = ""
+        for line in answer.split("\r\n") {
+            if line.is_empty() { continue }
+            if line.starts_with("a=fingerprint") { text.push("a=fingerprint:sha-256 00") } else { text.push(line) }
+            if line.starts_with("a=fingerprint") { for _ in 0..31 { text.push(":00") } }
+            text.push("\r\n")
+        }
+        n.a.c.accept_answer(text, n.now)?
+        n.run(1_000 * MS)
+        assert !n.a.c.is_alive() && !n.a.c.is_connected() && n.a.count("connected") == 0
+        assert n.a.c.next_timeout() == NEVER
+        n.close()
+    }
+}
+
+test "ICE gets through a bad network" {
+    provide { mk.native.Crypto } {
+        for seed in 1..20u64 {
+            let n = net(true)?
+            n.seed = seed
+            let _ = n.a.c.add_line(.Audio, "s", "mic")
+            let .Some(offer) = n.a.c.offer(n.now) else { fail std.NotFound {} }
+            let answer = n.b.c.accept_offer(offer, n.now)?
+            // The client checks before we have its answer.
+            n.run(300 * MS)
+            assert !n.a.c.is_connected()
+            n.a.c.accept_answer(answer, n.now)?
+            n.loss = 250
+            n.jitter = 40 * MS
+            n.run(10_000 * MS)
+            assert n.a.c.ice.is_connected() && n.b.c.ice.is_connected()
+            // Not without a check for 15 seconds.
+            n.loss = 1_000
+            n.run(16_000 * MS)
+            assert !n.a.c.is_connected() && n.a.count("down") == 1 && n.a.c.is_alive()
+            n.close()
+        }
+    }
+}
+
+/// OpenSSL looks at the real clock, so this takes as long as it says.
+test "lost handshake packets are sent again" {
+    provide { mk.native.Crypto, std.sys.Clock.Live } {
+        let n = net(true)?
+        n.lost_handshakes = [1, 1]
+        let _ = n.a.c.add_line(.Audio, "s", "mic")
+        n.negotiate(true)?
+        let begin = mk.now_us()
+        let start = n.now
+        while n.now - start < 8_000 * MS && !(n.a.c.is_connected() && n.b.c.is_connected()) {
+            let _ = n.turn()
+            std.sys.Clock.sleep(std.time.millis(2))
+            n.now = start + (mk.now_us() - begin)
+        }
+        assert n.a.c.is_connected() && n.b.c.is_connected()
+        assert n.now - start > 900 * MS && n.now - start < 4_500 * MS
+        assert n.a.polls < 200 && n.b.polls < 200
+        n.close()
+    }
+}
+
+test "both ends check, without ICE lite" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let .Some(ctx) = mk.native.Crypto.dtls_ctx_new() else { fail std.NotFound {} }
+        n.a = end_at(ctx, true, false, addr(1, 7_000), n.now)
+        let _ = n.a.c.add_line(.Audio, "s", "mic")
+        let .Some(offer) = n.a.c.offer(n.now) else { fail std.NotFound {} }
+        assert !offer.contains("a=ice-lite")
+        n.a.c.accept_answer(n.b.c.accept_offer(offer, n.now)?, n.now)?
+        n.run(1_000 * MS)
+        assert n.a.c.is_connected() && n.b.c.is_connected()
+        n.a.write_test(0, 111, 1, 100, n.now)
+        n.run(100 * MS)
+        assert n.b.received(0) == [1]
+        n.close()
+    }
+}
+
+test "bursts are spread out, and nothing polls in vain" {
+    provide { mk.native.Crypto } {
+        let quiet = net(true)?
+        let _ = quiet.a.c.add_line(.Audio, "s", "mic")
+        quiet.negotiate(true)?
+        quiet.run(3_000 * MS)
+        quiet.a.polls = 0
+        quiet.b.polls = 0
+        quiet.run(10_000 * MS)
+        // Only pacing and the estimate every 25 or 40 ms, reports, statistics and checks.
+        assert quiet.a.polls < 450 && quiet.b.polls < 450
+        quiet.close()
+
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Video, "s", "cam")
+        n.negotiate(true)?
+        n.run(3_000 * MS)
+        n.a.c.set_bitrate(0, 500_000)
+        n.run(3_000 * MS)
+        n.a.polls = 0
+        n.packets = 0
+        n.run(10_000 * MS)
+        // Padding of 50 kbit/s, in small packets.
+        assert n.packets > 1_000 && n.packets < 2_500
+        assert n.a.polls < n.packets + 400
+        let _ = n.b.take_events()
+        // A keyframe of 100 packets at once.
+        let begin = n.now
+        for seq in 1..101u64 { n.a.write_test(0, 96, seq, 1_000, n.now) }
+        n.a.polls = 0
+        n.run(1_500 * MS)
+        assert n.b.received(0).len() == 100
+        let last = begin
+        let first_gap: u64 = 0
+        let gap: u64 = 0
+        for e in n.b.events { if e is .Rtp(p) {
+            if first_gap == 0 { first_gap = p.received_at - begin } else { gap = std.num.max(gap, p.received_at - last) }
+            last = p.received_at
+        } }
+        assert first_gap <= 12 * MS
+        // A tenth faster than the estimate.
+        let estimate: u64 = 0
+        for e in n.a.events { if e is .Estimate { bitrate } { estimate = bitrate } }
+        let expected = 100 * 8 * 1_000_000_000 / (estimate * 11 / 10)
+        assert last - begin > expected * 8 / 10 && last - begin < expected * 12 / 10
+        assert gap < 45 * MS
+        assert n.a.polls < 400
+        n.close()
+    }
+}
+
+test "the estimate follows the network" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Video, "s", "cam")
+        n.negotiate(true)?
+        n.run(300 * MS)
+        n.a.c.set_bitrate(2_000_000, 3_000_000)
+        n.rate = 800_000
+        let seq: u64 = 1
+        for _ in 0..1_000 {
+            for _ in 0..2 {
+                n.a.write_test(0, 96, seq, 1_000, n.now)
+                seq += 1
+            }
+            n.run(8 * MS)
+        }
+        let slow: u64 = 0
+        for e in n.a.events { if e is .Estimate { bitrate } { slow = bitrate } }
+        assert slow > 200_000 && slow < 1_100_000
+        assert n.a.io.pool.live() < 1_400
+        let _ = n.a.take_events()
+        // With room again it grows by probing, though little is sent.
+        n.rate = 20_000_000
+        for _ in 0..2_000 {
+            n.a.write_test(0, 96, seq, 600, n.now)
+            seq += 1
+            n.run(10 * MS)
+        }
+        let fast: u64 = 0
+        for e in n.a.events { if e is .Estimate { bitrate } { fast = bitrate } }
+        assert fast > 2 * slow
+        n.close()
+        assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+    }
+}
+
+test "damaged packets change nothing" {
+    provide { mk.native.Crypto } {
+        for seed in 1..6u64 {
+            let n = net(true)?
+            n.seed = seed
+            let _ = n.a.c.add_line(.Video, "s", "cam")
+            n.negotiate(true)?
+            n.run(500 * MS)
+            n.damage = 300
+            for seq in 1..400u64 {
+                n.a.write_test(0, 96, seq, 700, n.now)
+                n.run(5 * MS)
+            }
+            n.damage = 0
+            n.run(1_000 * MS)
+            assert n.a.c.is_connected() && n.b.c.is_connected()
+            for e in n.b.events { if e is .Rtp(p) {
+                assert std.bytes.load_u64_be(n.b.io.pool.bytes(p.payload), 0) == p.seq
+            } }
+            assert n.b.received(0).len() > 380
+            n.close()
+            assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+        }
+    }
+}
+
+test "a client that is known but hostile does no harm" {
+    provide { mk.native.Crypto } {
+        for seed in 1..9u64 {
+            let sends = seed % 2 == 0
+            let n = net(sends)?
+            n.seed = seed
+            if sends {
+                let _ = n.a.c.add_line(.Video, "s", "cam")
+                n.negotiate(true)?
+                n.run(500 * MS)
+            } else {
+                n.connect_layers()?
+            }
+            assert n.a.c.is_connected()
+            let targets: Vec<u32> = [0, 1, 10, 11, n.a.c.default_ssrc]
+            for t in n.a.c.senders { targets.push(t.ssrc) }
+            for t in n.a.c.senders { targets.push(t.rtx) }
+            let mid = n.b.c.mid(0)
+            let names = ["", "q", "h", "f", "zz"]
+            let seq: u64 = 1
+            for round in 0..3_000u64 {
+                if sends && round % 4 == 0 {
+                    n.a.write_test(0, 96, seq, 300, n.now)
+                    seq += 1
+                }
+                if n.dice(2) == 0 {
+                    // Reports with sensible heads and random contents.
+                    let start = n.b.io.out.bytes.len()
+                    for _ in 0..1 + n.dice(3) {
+                        let kind = [200u8, 201, 202, 203, 204, 205, 206, 207][n.dice(8)]
+                        let words = n.dice(12) + 1
+                        let format = [1u8, 15, 4, 0, 31][n.dice(5)]
+                        n.b.io.out.bytes.push_byte(0x80 + format)
+                        n.b.io.out.bytes.push_byte(kind)
+                        n.b.io.out.bytes.push_u16_be((if n.dice(20) == 0 { n.dice(65_536) } else { words }).to_u16())
+                        for _ in 0..words {
+                            let word = if n.dice(2) == 0 { targets[n.dice(targets.len())] } else { n.dice(0x1_0000_0000).to_u32() }
+                            n.b.io.out.bytes.push_u32_be(if n.dice(6) == 0 { 0xffff_ffff } else { word })
+                        }
+                    }
+                    let _ = n.b.c.seal_rtcp(mut n.b.io, start)
+                } else {
+                    let size = n.dice(6)
+                    let payload: Vec<u8> = []
+                    for _ in 0..size { payload.push(n.dice(256).to_u8()) }
+                    let ssrc = if n.dice(3) == 0 { n.dice(600).to_u32() } else { targets[n.dice(targets.len())] }
+                    let number = if n.dice(10) == 0 { n.dice(0x1_0000_0000_0000) } else { round }
+                    n.b.send_raw(Raw {
+                        ssrc, pt: [96u8, 97, 102, 103, 111, 63, 1][n.dice(7)], seq: number, timestamp: n.dice(0x1_0000_0000).to_u32(),
+                        mid: if n.dice(4) == 0 { "" } else { mid.clone() }, rid: names[n.dice(5)].clone(), repaired: names[n.dice(5)].clone(),
+                        twcc: n.dice(65_536).to_u16(), padding: if n.dice(3) == 0 { n.dice(255).to_u8() } else { 0 }, payload: move payload,
+                    })
+                }
+                n.run(n.dice(4 * MS))
+                let _ = n.a.take_events()
+                let _ = n.b.take_events()
+            }
+            assert n.a.c.sources.len() <= MAX_SOURCES && n.a.c.streams.len() <= MAX_SOURCES && n.a.c.clocks.len() <= MAX_CLOCKS
+            n.close()
+            assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+        }
+    }
+}
+
+test "sending needs no memory once it runs" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Audio, "s", "mic")
+        let _ = n.a.c.add_line(.Video, "s", "cam")
+        n.negotiate(true)?
+        n.run(500 * MS)
+        n.a.c.set_bitrate(2_000_000, 2_000_000)
+        let used: u64 = 0
+        for seq in 1..4_000u64 {
+            let payloads: Vec<Payload> = []
+            for size in [80u64, 1_000] {
+                let data = std.bytes.Bytes.new()
+                data.resize(size, 1)
+                payloads.push(n.a.io.pool.add(move data, 0, size))
+            }
+            let now = n.now
+            let before = std.perf.heap_allocs()
+            for i in 0..2u64 {
+                n.a.c.write(mut n.a.io, i.to_u32(), Write {
+                    pt: if i == 0 { 111 } else { 96 }, seq, timestamp: (seq * 900).to_u32(), captured: now, marker: true, nackable: i == 1, payload: payloads[i],
+                }, now)
+            }
+            n.a.c.poll(mut n.a.io, mut n.a.events, now)
+            if seq > 3_000 { used += std.perf.heap_allocs() - before }
+            n.a.events.clear()
+            let _ = n.b.take_events()
+            n.run(10 * MS)
+        }
+        assert used == 0
+        n.close()
+        assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+    }
+}
+
+/// Asks for packets of line 0 again, as a browser would.
+priv fn Net.ask(mut n: Net, missing: [u64]) needs { mk.native.Crypto } {
+    let start = n.b.io.out.bytes.len()
+    write_nack(mut n.b.io.out.bytes, 1, n.a.c.senders[0].ssrc, missing)
+    let _ = n.b.c.seal_rtcp(mut n.b.io, start)
+}
+
+test "a repeat is the packet as it was sent" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Video, "s", "cam")
+        n.negotiate(true)?
+        n.run(500 * MS)
+        n.a.write_test(0, 96, 65_534, 100, n.now)
+        n.run(50 * MS)
+        // Lost on the way.
+        n.loss = 1_000
+        let data = std.bytes.Bytes.new()
+        data.push_bytes([1, 2, 3, 4, 5, 6, 7, 8])
+        let payload = n.a.io.pool.add(move data, 1, 6)
+        let patch = Vp8Patch { len: 2, offsets: [0, 3, 0, 0], bytes: [90, 91, 0, 0] }
+        n.a.c.write(mut n.a.io, 0, Write { pt: 96, seq: 65_536, timestamp: 777, captured: n.now, marker: true, nackable: true, payload, vp8: .Some(patch) }, n.now)
+        n.run(MS)
+        n.loss = 0
+        n.ask([65_536])
+        n.run(50 * MS)
+        let repeats: u64 = 0
+        for e in n.b.events { if e is .Rtp(p) && p.seq == 65_536 {
+            repeats += 1
+            assert p.timestamp == 777 && p.marker && p.pt == 96 && p.ssrc == n.a.c.senders[0].ssrc
+            assert std.bytes.eq(n.b.io.pool.bytes(p.payload), [90, 3, 4, 91, 6, 7])
+        } }
+        assert repeats == 1
+        // Unknown ones are ignored, before and after what we have.
+        n.ask([3, 60_000, 65_535, 65_537, 70_000])
+        n.run(50 * MS)
+        assert n.b.received(0) == [65_534, 65_536]
+        assert n.a.io.pool.live() == 2
+        n.close()
+        assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+    }
+}
+
+test "repeats are limited" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Video, "s", "cam")
+        n.negotiate(true)?
+        n.run(500 * MS)
+        // So little that padding is always blank, and not taken for repeats.
+        n.a.c.set_bitrate(0, 0)
+        let rtx = n.a.c.senders[0].rtx
+        let all: Vec<u64> = []
+        for seq in 1..101u64 {
+            n.a.write_test(0, 96, seq, 500, n.now)
+            n.run(5 * MS)
+            all.push(seq)
+        }
+        n.run(200 * MS)
+        let counted = n.sent.len()
+        // Twice at once is once.
+        n.ask([50, 51])
+        n.ask([50, 51])
+        n.run(MS)
+        n.ask([50, 51])
+        n.run(30 * MS)
+        let repeats: u64 = 0
+        for i in counted..n.sent.len() { if n.sent[i].0 == rtx && n.sent[i].1 > 500 { repeats += 1 } }
+        assert repeats == 2
+
+        // Asked for everything all the time, it still sends no more repeats than new packets.
+        n.sent.clear()
+        for seq in 101..901u64 {
+            n.a.write_test(0, 96, seq, 500, n.now)
+            all.push(seq)
+            if seq % 10 == 0 { n.ask(all[all.len() - 100..all.len()]) }
+            n.run(5 * MS)
+            assert n.a.c.senders[0].resends.len() <= 200
+        }
+        let again: u64 = 0
+        let fresh: u64 = 0
+        for x in n.sent { if x.0 == rtx { if x.1 > 500 { again += 1 } } else { fresh += 1 } }
+        assert fresh == 800
+        assert again > 300 && again < 900
+        // Once that has passed, requests are answered again.
+        for seq in 901..1_101u64 {
+            n.a.write_test(0, 96, seq, 500, n.now)
+            n.run(10 * MS)
+        }
+        n.sent.clear()
+        n.ask([1_000])
+        n.run(30 * MS)
+        let answered = false
+        for x in n.sent { if x.0 == rtx && x.1 > 500 { answered = true } }
+        assert answered
+        n.close()
+        assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+    }
+}
+
+test "padding is a blank packet, or an old one" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Video, "s", "cam")
+        n.negotiate(true)?
+        n.run(500 * MS)
+        let (main, rtx) = (n.a.c.senders[0].ssrc, n.a.c.senders[0].rtx)
+        // Probes at the start have nothing to repeat.
+        n.a.c.set_bitrate(0, 3_000_000)
+        n.run(1_000 * MS)
+        assert n.sent.len() > 20
+        for x in n.sent { assert x.0 == rtx && x.1 < 340 }
+        assert n.b.count("rtp") == 0 && n.b.io.pool.live() == 0
+        // The other side saw them, and says so.
+        assert n.a.c.egress.rtt() is .Some(_) && n.a.c.egress.loss(n.now) == .Some(0.0)
+
+        // Afterwards large ones are old packets, below 1,200 bytes and twice what is wanted.
+        n.sent.clear()
+        n.a.c.set_bitrate(1_200_000, 6_000_000)
+        for seq in 1..601u64 {
+            n.a.write_test(0, 96, seq, if seq % 2 == 0 { 700 } else { 1_250 }, n.now)
+            n.run(20 * MS)
+        }
+        let old: u64 = 0
+        let bytes: u64 = 0
+        for x in n.sent {
+            bytes += x.1
+            if x.0 == main { continue }
+            assert x.0 == rtx && x.1 < 1_250
+            if x.1 > 700 { old += 1 }
+        }
+        assert old > 50
+        // Filled up to what is in use, and probed above it.
+        assert bytes * 8 / 12 > 1_100_000
+        // They look like repeats and are not taken for new packets.
+        let expected: Vec<u64> = []
+        for seq in 1..601u64 { expected.push(seq) }
+        n.run(200 * MS)
+        assert n.b.received(0) == expected
+        n.close()
+        assert n.a.io.pool.live() == 0 && n.b.io.pool.live() == 0
+    }
+}
+
+test "without repeats to carry it, padding has SSRC 0" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Video, "s", "cam")
+        let .Some(offer) = n.a.c.offer(n.now) else { fail std.NotFound {} }
+        let answer = n.b.c.accept_offer(offer, n.now)?
+        // A client that doesn't know RTX.
+        let text = ""
+        for line in answer.split("\r\n") {
+            if line.is_empty() || line.contains("rtx/90000") || line.contains(" apt=") { continue }
+            text.push(std.text.replace(std.text.replace(std.text.replace(line, " 103", ""), " 105", ""), " 97", ""))
+            text.push("\r\n")
+        }
+        n.a.c.accept_answer(text, n.now)?
+        n.run(500 * MS)
+        assert n.a.c.is_connected()
+        n.a.c.set_bitrate(0, 3_000_000)
+        n.run(1_000 * MS)
+        assert n.sent.len() > 5
+        for x in n.sent { assert x.0 == 0 && x.1 >= 40 && x.1 < 340 }
+        assert n.b.count("rtp") == 0 && n.b.io.pool.live() == 0
+        // Reported like any other.
+        assert n.a.c.egress.loss(n.now) == .Some(0.0)
+        // Nothing is kept to be sent again.
+        n.a.write_test(0, 96, 1, 500, n.now)
+        n.run(100 * MS)
+        assert n.a.io.pool.live() == 0 && n.b.received(0) == [1]
+        n.close()
+    }
+}
+
+test "blank padding needs no memory" {
+    provide { mk.native.Crypto } {
+        let n = net(true)?
+        let _ = n.a.c.add_line(.Video, "s", "cam")
+        n.negotiate(true)?
+        n.a.c.set_bitrate(0, 0)
+        n.run(6_000 * MS)
+        n.sent.clear()
+        let used: u64 = 0
+        for _ in 0..2_000 {
+            n.now += 5 * MS
+            let before = std.perf.heap_allocs()
+            n.a.c.poll(mut n.a.io, mut n.a.events, n.now)
+            used += std.perf.heap_allocs() - before
+            n.a.events.clear()
+            n.collect(false)
+            n.flying.clear()
+        }
+        // A buffer may still grow once.
+        assert n.sent.len() >= 1_000 && used <= 1
+        n.close()
+    }
+}
+
+test "descriptions with lines changed at random do no harm" {
+    provide { mk.native.Crypto } {
+        let n = net(false)?
+        let taken: u64 = 0
+        let offers = [publisher_offer(), chrome_offer(), firefox_offer(), rust_offer()]
+        for round in 0..3_000u64 {
+            let text = ""
+            let lines = offers[round % 4].split("\r\n")
+            for _ in 0..n.dice(4) {
+                let at = n.dice(lines.len())
+                match n.dice(5) {
+                    0 => { lines[at] = "" }
+                    1 => { lines[at] = lines[n.dice(lines.len())].clone() }
+                    2 => { lines[at] = std.text.replace(lines[at], "1", "4294967295") }
+                    3 => { lines[at] = std.text.replace(lines[at], "0", "x") }
+                    _ => {
+                        let more = lines[n.dice(lines.len())].clone()
+                        lines[at].push(more)
+                    }
+                }
+            }
+            for l in lines { if !l.is_empty() { text.push("$l\r\n") } }
+            let end = end_at(n.a.c.ctx, round % 8 >= 4, true, addr(1, 1), n.now)
+            if round % 3 == 0 {
+                let _ = end.c.add_line(.Audio, "s", "a")
+                let _ = end.c.offer(n.now)
+                let _ = (try end.c.accept_answer(text, n.now)).ok()
+            }
+            // Twice, for what an agreement does to the next one.
+            if (try end.c.accept_offer(text, n.now)).ok() is .Some(_) { taken += 1 }
+            let _ = (try end.c.accept_offer(offers[round / 4 % 4], n.now)).ok()
+            end.c.poll(mut end.io, mut end.events, n.now)
+            end.c.close(mut end.io)
+        }
+        assert taken > 500 && taken < 2_900
+        n.close()
+    }
+}

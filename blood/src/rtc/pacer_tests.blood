@@ -1,0 +1,255 @@
+namespace mk.rtc
+
+@derive(Copy)
+priv struct RigPacket {
+    seq: u64
+    size: u64
+    at: u64
+}
+
+/// A pacer with one audio and one video queue and the packets in them.
+priv struct PacerRig {
+    p: Pacer
+    audio: u32
+    video: u32
+    queues: Vec<Vec<RigPacket>>
+}
+
+priv fn PacerRig.new(rate: f64) -> PacerRig {
+    let p = Pacer.new(rate)
+    let audio = p.add_queue(true)
+    let video = p.add_queue(false)
+    let queues: Vec<Vec<RigPacket>> = Vec.new()
+    for _ in 0..3 { queues.push(Vec.new()) }
+    PacerRig { p: p, audio: audio, video: video, queues: queues }
+}
+
+priv fn PacerRig.push(mut r: PacerRig, queue: u32, seq: u64, size: u64, now: u64) {
+    r.queues[queue.to_u64()].push(RigPacket { seq: seq, size: size, at: now })
+    r.p.enqueued(queue, size, now)
+}
+
+priv fn PacerRig.queue(mut r: PacerRig, queue: u32, seq: u64, size: u64, now: u64) {
+    r.push(queue, seq, size, now)
+    r.p.handle(now)
+}
+
+/// Sends the next packet, if the pacer lets one go: its queue, number and size.
+priv fn PacerRig.send(mut r: PacerRig, now: u64) -> Option<(u32, u64, u64)> {
+    let .Some((queue, _)) = r.p.take() else { return .None }
+    let i = queue.to_u64()
+    if r.queues[i].len() == 0 {
+        let size = std.num.min(r.p.padding_of(queue), 1_200)
+        r.p.sent(queue, size, .Padding { charged: size.to_u32() }, now)
+        return .Some((queue, 0, size))
+    }
+    let packet = r.queues[i][0]
+    r.queues[i].drop_front(1)
+    let oldest = if r.queues[i].len() > 0 { r.queues[i][0].at } else { NEVER }
+    r.p.dequeued(queue, packet.size, packet.at, oldest)
+    r.p.sent(queue, packet.size, .Media, now)
+    .Some((queue, packet.seq, packet.size))
+}
+
+priv fn PacerRig.expect(mut r: PacerRig, seq: u64, now: u64) -> bool {
+    let sent = r.send(now)
+    if r.p.next_timeout() > now + 1 { return false }
+    r.p.handle(now)
+    if sent is .Some((_, n, _)) { n == seq } else { false }
+}
+
+priv const PT0: u64 = 1_000_000_000
+priv fn ms(n: u64) -> u64 { PT0 + n * 1_000 }
+
+test "paces video, not audio, and drains old packets" {
+    let r = PacerRig.new(2_000.0)
+    r.p.handle(ms(1))
+    assert r.p.take().is_none()
+    r.queue(r.video, 1, 5, ms(21))
+    assert r.expect(1, ms(21))
+    r.queue(r.video, 2, 8, ms(27))
+    r.queue(r.video, 3, 25, ms(28))
+    assert r.expect(2, ms(28))
+    assert r.p.take().is_none()
+    r.p.handle(ms(41))
+    assert r.expect(3, ms(41))
+    r.queue(r.video, 4, 12, ms(45))
+    r.queue(r.video, 5, 25, ms(47))
+    assert r.p.take().is_none()
+    r.queue(r.audio, 6, 100, ms(52))
+    assert r.expect(6, ms(52))
+    r.p.handle(ms(2_053))
+    assert r.expect(4, ms(2_053))
+    assert r.expect(5, ms(2_053))
+}
+
+test "a long queue raises the rate" {
+    let r = PacerRig.new(2_000.0)
+    r.p.handle(ms(1))
+    r.queue(r.video, 1, 21, ms(21))
+    assert r.expect(1, ms(21))
+    r.p.handle(ms(41))
+    r.queue(r.video, 2, 8, ms(66))
+    assert r.p.take().is_none()
+    r.queue(r.video, 3, 5, ms(70))
+    assert r.expect(2, ms(70))
+    r.queue(r.video, 4, 1_200, ms(71))
+    assert r.expect(3, ms(71))
+    assert r.expect(4, ms(71))
+    r.p.handle(ms(81))
+    r.queue(r.video, 5, 40, ms(81))
+    assert r.p.take().is_none()
+}
+
+test "padding fills a gap once the debt is gone" {
+    let r = PacerRig.new(2_000.0)
+    r.p.set_padding_source(r.video, true)
+    r.p.set_rates(2_000.0, 3_000.0)
+    r.p.handle(ms(1))
+    r.p.set_padding(r.video, 0)
+    r.p.next_queue = .None
+    r.queue(r.video, 1, 21, ms(21))
+    assert r.expect(1, ms(21))
+    r.p.handle(ms(41))
+    r.queue(r.video, 2, 8, ms(70))
+    assert r.expect(2, ms(70))
+    r.p.handle(ms(155))
+    let .Some((queue, _, size)) = r.send(ms(165)) else { fail std.NotFound {} }
+    assert queue == r.video
+    assert size == 2
+    r.p.handle(ms(165))
+    r.queue(r.video, 3, 15, ms(165))
+    assert r.expect(3, ms(165))
+}
+
+/// Queues `count` packets at once: bytes sent before the pacer waits, and for how long it does.
+priv fn measure_burst(rate: f64, size: u64, count: u64) -> (u64, u64) {
+    let r = PacerRig.new(rate)
+    r.p.handle(PT0)
+    let at = ms(1)
+    for i in 0..count { r.queue(r.video, i, size, at) }
+    let burst: u64 = 0
+    while r.send(at) is .Some((_, _, n)) {
+        r.p.handle(at)
+        burst += n
+    }
+    (burst, r.p.next_timeout() - at)
+}
+
+test "a burst has a limit in time and in bytes" {
+    let (burst, wait) = measure_burst(50_000_000.0, 1_200, 500)
+    assert burst > 63_000 && burst <= 64_200
+    assert wait >= 10_000 && wait < 40_000
+    let (exact, _) = measure_burst(50_000_000.0, 1_000, 500)
+    assert exact == 63_000
+    assert measure_burst(10_000_000.0, 1_000, 500) == (50_000, 40_000)
+    assert measure_burst(1_000_000.0, 1_000, 50) == (5_000, 40_000)
+}
+
+test "a probe is sent without media or padding rate" {
+    let p = Pacer.new(300_000.0)
+    p.set_probe_queue(true)
+    p.handle(PT0)
+    p.start_probe(ProbePlan { cluster: 7, rate: 300_000.0, kind: .Initial })
+    p.handle(PT0)
+    let bytes = p.padding_of(PROBE_QUEUE)
+    assert bytes > 0
+    assert p.take() == .Some((PROBE_QUEUE, .Some(7)))
+    p.sent(PROBE_QUEUE, bytes, .Padding { charged: bytes.to_u32() }, PT0)
+    p.handle(PT0)
+    assert p.padding_of(PROBE_QUEUE) == 0
+    let at = p.next_timeout()
+    assert at > PT0 && at <= ms(10)
+    assert p.take().is_none()
+    p.handle(at)
+    assert p.padding_of(PROBE_QUEUE) > 0
+}
+
+test "probes end when no queue can carry them" {
+    let p = Pacer.new(300_000.0)
+    p.start_probe(ProbePlan { cluster: 1, rate: 300_000.0, kind: .Initial })
+    p.handle(PT0)
+    assert p.active_probe().is_none()
+}
+
+test "video lines take turns, media goes before padding" {
+    let p = Pacer.new(100_000_000.0)
+    let a = p.add_queue(false)
+    let b = p.add_queue(false)
+    p.set_padding_source(a, true)
+    let order: Vec<u32> = Vec.new()
+    for _ in 0..3 {
+        p.enqueued(a, 100, PT0)
+        p.enqueued(b, 100, PT0)
+    }
+    p.set_padding(a, 100)
+    let now = PT0
+    loop {
+        p.handle(now)
+        let .Some((queue, _)) = p.take() else { break }
+        order.push(queue)
+        if p.queues[queue.to_u64()].packets > 0 {
+            p.dequeued(queue, 100, PT0, PT0)
+            p.sent(queue, 100, .Media, now)
+        } else {
+            p.sent(queue, 100, .Padding { charged: 100 }, now)
+        }
+        now += 1
+        if order.len() == 7 { break }
+    }
+    assert order == [a, b, a, b, a, b, a]
+    assert p.packets == 0 && p.bytes == 0 && p.waited == 0 && p.busy.len() == 0
+    assert p.pad_packets == 0 && p.pad_bytes == 0 && p.pad_waited == 0
+}
+
+/// Ten seconds of 250 kbit/s video in 30 frames a second with a few big frames, padded to
+/// 2.5 Mbit/s.
+test "padding reaches the wanted rate beside media" {
+    let r = PacerRig.new(250_000.0)
+    r.p.set_padding_source(r.video, true)
+    r.p.set_rates(2_500_000.0, 2_500_000.0)
+    let dice = LinkDice { state: 34_791_910 }
+    let sent: u64 = 0
+    let now = PT0
+    let next_frame = PT0
+    let end = PT0 + 10_000_000
+    while now <= end {
+        if now >= next_frame {
+            next_frame += 33_000
+            let left: u64 = if roll(mut dice) % 100 >= 97 { 2_578 } else { 1_031 }
+            while left > 0 {
+                let size = std.num.min(left, 1_100)
+                r.push(r.video, 1, size, now)
+                left -= size
+            }
+        }
+        r.p.handle(now)
+        if r.send(now) is .Some((_, _, n)) {
+            sent += n
+            now += 1
+            continue
+        }
+        now = std.num.max(std.num.min(r.p.next_timeout(), next_frame), now + 1)
+    }
+    let rate = sent * 8 / 10
+    assert rate > 2_250_000 && rate < 2_750_000
+}
+
+test "rates follow the estimate" {
+    let p = Pacer.new(0.0)
+    p.configure(1_000_000.0, false, true, 0.0)
+    assert p.padding == 50_000.0 && p.pacing == 1_100_000.0
+    p.configure(1_000_000.0, false, false, 2_000_000.0)
+    assert p.padding == 0.0
+    p.configure(40_000_000.0, true, true, 2_000_000.0)
+    assert p.padding == 0.0
+    let cases: Vec<(f64, f64)> = [(450_000.0, 450_000.0), (700_000.0, 700_000.0), (1_000_000.0, 800_000.0), (300_000.0, 300_000.0)]
+    for (estimate, padding) in cases {
+        p.configure(estimate, false, true, 800_000.0)
+        assert p.padding == padding && p.pacing == estimate * 1.1
+    }
+    p.configure(20_000.0, false, true, 0.0)
+    assert p.padding == 20_000.0
+    p.configure(0.0, false, true, 0.0)
+    assert p.padding == 0.0
+}

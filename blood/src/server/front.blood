@@ -1,0 +1,923 @@
+/// The front thread. It serves HTTP, WebSockets and media over TCP, and owns the list of rooms.
+/// It never waits for anything but its poller.
+namespace mk.server
+
+priv const HTTP_TOKEN: u64 = 1
+priv const TCP_TOKEN: u64 = 2
+priv const SIGNAL_TOKEN: u64 = 3
+
+priv const SECOND: u64 = 1_000_000_000
+priv const JOIN_TIMEOUT: u64 = 10_000_000_000
+/// Clients ping every 15 seconds.
+priv const IDLE_TIMEOUT: u64 = 40_000_000_000
+/// For a request to arrive in full, and for an answer to be taken.
+priv const REQUEST_TIMEOUT: u64 = 30_000_000_000
+priv const TCP_IDENTIFY_TIMEOUT: u64 = 10_000_000_000
+priv const TCP_IDLE_TIMEOUT: u64 = 60_000_000_000
+/// For the other side to close after we did.
+priv const CLOSE_WAIT: u64 = 2_000_000_000
+priv const SWEEP: u64 = 500_000_000
+priv const SOON: u64 = 50_000_000
+
+/// Messages waiting for a slow client before it is disconnected.
+priv const WS_QUEUE: u64 = 512
+/// Outgoing packets waiting on one slow TCP connection. Beyond this it is better to drop media
+/// and let bandwidth estimation react than to play ever later.
+priv const TCP_QUEUE: u64 = 256
+/// Media connections that haven't said who they are. Caps what a scanner can hold open.
+priv const MAX_UNIDENTIFIED: u64 = 1_000
+priv const READ_CHUNK: u64 = 32_768
+/// What a client may send ahead of our answer before we stop reading.
+priv const MAX_AHEAD: u64 = 1_048_576
+
+@derive(Copy, Eq)
+priv enum Kind { Http, Ws, Media }
+
+/// Where a WebSocket stands. `shard` is the room's worker.
+@derive(Copy, Eq)
+priv enum Session {
+    /// Waiting for the first message.
+    New
+    Joining
+    In { room: u64, shard: u32, participant: u32, connection: u32 }
+    Over
+}
+
+/// Kept until the worker answers, because the room may turn out to be gone.
+priv struct Joining { room: str, claims: mk.proto.Claims, options: mk.core.JoinOptions, tries: u32 }
+
+priv struct Conn {
+    /// Also says which use of the slot it is. 0 when the slot is free.
+    id: u64
+    fd: i32
+    kind: Kind
+    input: Input
+    out: std.bytes.Bytes
+    /// How much of `out` has been sent.
+    sent: u64
+    /// Where each queued message ends in `out`, from `first` on.
+    ends: Vec<u64>
+    first: u64
+    dirty: bool
+    reads: bool
+    writes: bool
+    /// The other side has finished sending.
+    ended: bool
+    /// Close once everything is sent.
+    closing: bool
+    /// Everything is sent and our side is closed. Only waits for the other one.
+    lingering: bool
+    /// When to give up, 0 for never.
+    deadline: u64
+
+    parser: Parser
+    checked: Option<Checked>
+    /// A request waits for its answer.
+    busy: bool
+    served: bool
+    keep_alive: bool
+
+    decoder: Decoder
+    session: Session
+    joining: Option<Joining>
+
+    route: Option<mk.core.Route>
+    source: std.sys.SocketAddr
+    destination: std.sys.SocketAddr
+}
+
+priv fn Conn.new(id: u64, fd: i32, kind: Kind, deadline: u64) -> Conn {
+    let nowhere = std.sys.SocketAddr.unspecified(0)
+    Conn {
+        id, fd, kind, input: Input.new(), out: std.bytes.Bytes.new(), sent: 0, ends: [], first: 0, dirty: false,
+        reads: false, writes: false, ended: false, closing: false, lingering: false, deadline,
+        parser: Parser.new(), checked: .None, busy: false, served: false, keep_alive: true,
+        decoder: Decoder.new(), session: .New, joining: .None,
+        route: .None, source: nowhere, destination: nowhere,
+    }
+}
+
+priv fn Conn.waiting(c: Conn) -> u64 { c.ends.len() - c.first }
+priv fn Conn.unsent(c: Conn) -> u64 { c.out.len() - c.sent }
+priv fn Conn.end_message(mut c: Conn) { c.ends.push(c.out.len()) }
+priv fn Conn.next_request(mut c: Conn) -> Parsed { c.parser.next(mut c.input) }
+priv fn Conn.next_message(mut c: Conn) -> Received { c.decoder.next(mut c.input) }
+priv fn Conn.answer(mut c: Conn, r: Response, keep: bool, date: str) { r.write(c.parser.request, keep, date, mut c.out) }
+
+/// Sends what the socket takes. False when the connection is broken.
+priv fn Conn.send_out(mut c: Conn) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    while c.sent < c.out.len() {
+        match (try std.sys.Net.send_from(fd, c.out, c.sent)) {
+            .Ok(n) => { c.sent += n }
+            .Err(e) if e.kind is .WouldBlock => break
+            .Err(_) => return false
+        }
+    }
+    while c.first < c.ends.len() && c.ends[c.first] <= c.sent { c.first += 1 }
+    if c.sent == c.out.len() {
+        if c.out.cap() > 16_384 { c.out = std.bytes.Bytes.new() } else { c.out.clear() }
+        c.ends.clear()
+        c.sent = 0
+        c.first = 0
+    } else if c.sent > 65_536 && c.sent > c.out.len() / 2 {
+        c.out.consume(c.sent)
+        let rest: Vec<u64> = []
+        for i in c.first..c.ends.len() { rest.push(c.ends[i] - c.sent) }
+        c.ends = rest
+        c.sent = 0
+        c.first = 0
+    }
+    true
+}
+
+/// A room and its worker.
+@derive(Copy)
+priv struct RoomRef { number: u64, shard: u32 }
+
+/// What an answer from a worker is for.
+priv struct Pending { conn: u64, want: Want }
+
+priv enum Want {
+    Info
+    Participants { identity: Option<str> }
+    Moderated { ends: bool }
+    /// One part of the list with this number.
+    Part { list: u64 }
+}
+
+/// A list of rooms that is still missing `left` of them.
+priv struct Gathering { conn: u64, status: bool, left: u64, rooms: Vec<mk.proto.RoomInfo> }
+
+pub struct Front {
+    priv poller: std.sys.Poller
+    priv http_fd: i32
+    priv tcp_fd: i32
+    /// When to accept again after running out of descriptors, 0 when that isn't so.
+    priv accept_at: u64
+    priv conns: Vec<Conn>
+    priv free: Vec<u64>
+    priv uses: u64
+    priv unidentified: u64
+    /// Connections with something new to send, by slot.
+    priv dirty: Vec<u64>
+    priv rooms: std.SecureMap<str, RoomRef>
+    /// The worker of each room, by number.
+    priv shards: Map<u64, u32>
+    priv last_room: u64
+    priv last_req: u64
+    priv pending: Map<u64, Pending>
+    priv gathering: Map<u64, Gathering>
+    /// An empty buffer to read into, so that quiet connections need none.
+    priv spare: std.bytes.Bytes
+    priv date: str
+    priv date_second: u64
+    priv now: u64
+    priv sweep_at: u64
+    priv events: Vec<std.sys.PollEvent>
+    priv batches: Vec<Vec<mk.core.FrontMsg>>
+    priv auto_create: bool
+}
+
+/// Takes listeners that don't block and doesn't close them. `tcp_fd` is -1 for no media over TCP.
+pub fn Front.new(http_fd: i32, tcp_fd: i32, c: Config) -> Front needs { std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let rooms: std.SecureMap<str, RoomRef> = std.SecureMap.new()?
+    Front {
+        poller: std.sys.Poll.open()?, http_fd, tcp_fd, accept_at: 0, conns: [], free: [], uses: 0, unidentified: 0, dirty: [],
+        rooms: move rooms, shards: Map.new(), last_room: 0, last_req: 0, pending: Map.new(), gathering: Map.new(),
+        spare: std.bytes.Bytes.new(), date: "", date_second: 0, now: std.sys.Clock.now(), sweep_at: 0,
+        events: [], batches: [], auto_create: c.auto_create,
+    }
+}
+
+/// For `Wires.front_waker`.
+pub fn Front.waker(mut f: Front) -> std.sys.Waker fails { std.sys.IoError } { f.poller.waker(std.sys.WAKE_TOKEN)? }
+
+/// Serves until a signal says to stop and then until the rooms have closed, for `limit_ns` at most.
+pub fn Front.run(mut f: Front, x: mk.core.Wires, c: Config, log: Log, signals: std.sys.SignalWatcher, limit_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, mk.native.Sock } fails { std.sys.IoError } {
+    f.listen()?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register(mut f.poller, fd.raw_fd(), std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
+    let told = false
+    let stop_at: u64 = 0
+    let quiet_at: u64 = 0
+    while true {
+        let wait = if stop_at > 0 || f.accept_at > 0 { SOON } else { SWEEP }
+        if f.turn(x, c, wait)? {
+            while (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { told = true }
+        }
+        if told && stop_at == 0 {
+            log.info("stopping: finishing recordings and telling clients to reconnect", [])
+            for i in 0..x.shards.len() { x.shards[i].send(.Shutdown) }
+            x.stopping.store(true, .Release)
+            stop_at = f.now + limit_ns
+        }
+        if stop_at > 0 && quiet_at == 0 && (f.now >= stop_at || all_closed(x)) {
+            // A moment for the last events and close messages to leave.
+            quiet_at = f.now + 300_000_000
+        }
+        if quiet_at > 0 && f.now >= quiet_at { return }
+    }
+}
+
+/// Waits for something to happen, `wait_ns` at most, and deals with it. Returns whether there was a
+/// signal.
+pub fn Front.turn(mut f: Front, x: mk.core.Wires, c: Config, wait_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, mk.native.Sock } fails { std.sys.IoError } {
+    f.events.clear()
+    let _ = std.sys.Poll.wait(mut f.poller, mut f.events, .Some(wait_ns))?
+    f.now = std.sys.Clock.now()
+    let signalled = false
+    for k in 0..f.events.len() {
+        let e = f.events[k]
+        if e.token.raw == HTTP_TOKEN { f.accept(.Http) }
+        else if e.token.raw == TCP_TOKEN { f.accept(.Media) }
+        else if e.token.raw == SIGNAL_TOKEN { signalled = true }
+        else { f.on_event(x, c, e) }
+    }
+    let _ = x.front.drain(mut f.batches)
+    for batch in move std.mem.take(mut f.batches) { for m in move batch { f.on_message(x, c, move m) } }
+    f.flush_all(x)
+    if f.now >= f.sweep_at {
+        f.sweep_at = f.now + SWEEP
+        f.sweep(x)
+    }
+    if f.accept_at > 0 && f.now >= f.accept_at {
+        f.accept_at = 0
+        f.listen()?
+    }
+    signalled
+}
+
+priv fn rooms_of(b: mk.core.Inbox) -> i64 { b.rooms.load(.Relaxed) }
+priv fn count_room(b: mk.core.Inbox) { let _ = b.rooms.fetch_add(1, .Relaxed) }
+
+priv fn all_closed(x: mk.core.Wires) -> bool {
+    for i in 0..x.shards.len() { if rooms_of(x.shards[i]) > 0 { return false } }
+    true
+}
+
+/// Starts to accept connections.
+pub fn Front.listen(mut f: Front) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut f.poller, f.http_fd, std.sys.Token { raw: HTTP_TOKEN }, std.sys.Interest.of(.Readable))?
+    if f.tcp_fd >= 0 {
+        std.sys.Poll.register(mut f.poller, f.tcp_fd, std.sys.Token { raw: TCP_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
+}
+
+priv fn accept_raw(listener: std.os.Fd) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.os.into_raw(std.sys.Net.accept_nonblocking(listener)?)
+}
+
+priv fn Front.accept(mut f: Front, kind: Kind) needs { std.sys.Net, std.sys.Poll, mk.native.Sock } {
+    // Paused by an earlier event of the same round.
+    if f.accept_at > 0 { return }
+    let listener = std.os.from_raw(if kind == Kind.Http { f.http_fd } else { f.tcp_fd })
+    defer { let _ = std.os.into_raw(move listener) }
+    for _ in 0..64 {
+        match (try accept_raw(listener)) {
+            .Ok(fd) => {
+                if kind == Kind.Media && f.unidentified > MAX_UNIDENTIFIED {
+                    std.sys.Net.close_quiet(std.os.from_raw(fd))
+                } else {
+                    f.add(fd, kind)
+                }
+            }
+            .Err(e) if e.kind is .WouldBlock => return
+            .Err(e) if e.kind is .Other(code) && code == std.os.ECONNABORTED => ()
+            .Err(_) => {
+                // Out of descriptors, most likely. The listeners stay ready, so look away a moment.
+                f.accept_at = f.now + SOON
+                let _ = try std.sys.Poll.deregister(mut f.poller, f.http_fd)
+                if f.tcp_fd >= 0 { let _ = try std.sys.Poll.deregister(mut f.poller, f.tcp_fd) }
+                return
+            }
+        }
+    }
+}
+
+priv fn Front.add(mut f: Front, fd: i32, kind: Kind) needs { std.sys.Poll, mk.native.Sock } {
+    mk.native.Sock.sock_nodelay(fd)
+    let slot = f.free.pop() ?? f.conns.len()
+    f.uses = f.uses % 0x7fff_ffff + 1
+    let id = (f.uses << 32) | slot
+    let limit = if kind == Kind.Http { REQUEST_TIMEOUT } else { TCP_IDENTIFY_TIMEOUT }
+    let conn = Conn.new(id, fd, kind, f.now + limit)
+    if kind == Kind.Media {
+        f.unidentified += 1
+        if socket_address(fd, true) is .Some(a) { conn.source = a }
+    }
+    if slot == f.conns.len() { f.conns.push(move conn) } else { f.conns[slot] = move conn }
+    f.watch(slot)
+}
+
+/// The slot of a connection that is still open.
+priv fn Front.find(f: Front, id: u64) -> Option<u64> {
+    let slot = id & 0xffff_ffff
+    if id != 0 && slot < f.conns.len() && f.conns[slot].id == id { .Some(slot) } else { .None }
+}
+
+/// Tells the poller what the connection waits for now.
+priv fn Front.watch(mut f: Front, i: u64) needs { std.sys.Poll } {
+    let reads = !f.conns[i].ended && (f.conns[i].lingering || f.conns[i].input.len() < MAX_AHEAD)
+    let writes = f.conns[i].unsent() > 0
+    let (had_reads, had_writes) = (f.conns[i].reads, f.conns[i].writes)
+    if reads == had_reads && writes == had_writes { return }
+    f.conns[i].reads = reads
+    f.conns[i].writes = writes
+    let fd = f.conns[i].fd
+    let token = std.sys.Token { raw: f.conns[i].id }
+    // Nothing to wait for but an answer from a worker.
+    if !reads && !writes {
+        let _ = try std.sys.Poll.deregister(mut f.poller, fd)
+        return
+    }
+    let interest = if !writes { std.sys.Interest.of(.Readable) } else if !reads { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
+    let done = if had_reads || had_writes {
+        try std.sys.Poll.modify(mut f.poller, fd, token, interest)
+    } else {
+        try std.sys.Poll.register(mut f.poller, fd, token, interest)
+    }
+    // It would never wake again. The next sweep removes it.
+    if done is .Err(_) { f.conns[i].deadline = 1 }
+}
+
+priv fn Front.touch(mut f: Front, i: u64) {
+    if !f.conns[i].dirty {
+        f.conns[i].dirty = true
+        f.dirty.push(i)
+    }
+}
+
+/// Closes at once. Whoever was in a room there has lost the connection.
+priv fn Front.drop_conn(mut f: Front, x: mk.core.Wires, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    f.lose_session(x, i)
+    if f.conns[i].kind == Kind.Media && f.conns[i].route is .None { f.unidentified -= 1 }
+    let fd = f.conns[i].fd
+    if f.conns[i].reads || f.conns[i].writes { let _ = try std.sys.Poll.deregister(mut f.poller, fd) }
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+    // It may still stand in the list of those with something to send.
+    let dirty = f.conns[i].dirty
+    f.conns[i] = Conn.new(0, -1, .Http, 0)
+    f.conns[i].dirty = dirty
+    f.free.push(i)
+}
+
+priv fn Front.lose_session(mut f: Front, x: mk.core.Wires, i: u64) {
+    if f.conns[i].session is .In { room, shard, participant, connection } {
+        x.shards[shard.to_u64()].send(.SignalLost { room, participant, connection })
+    }
+    f.conns[i].session = .Over
+    f.conns[i].joining = .None
+}
+
+priv fn Front.on_event(mut f: Front, x: mk.core.Wires, c: Config, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(i) = f.find(e.token.raw) else { return }
+    if f.conns[i].reads && (e.readable || e.hangup) {
+        if !f.read(x, c, i) { return }
+    } else if e.error {
+        f.drop_conn(x, i)
+        return
+    }
+    if e.writable { f.touch(i) }
+}
+
+/// Reads what is there and acts on it. False when the connection is gone.
+priv fn Front.read(mut f: Front, x: mk.core.Wires, c: Config, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let id = f.conns[i].id
+    // Not everything at once: the others wait too.
+    for _ in 0..4 {
+        if f.conns[i].input.len() == 0 && f.conns[i].input.bytes.cap() < READ_CHUNK {
+            let empty = std.mem.replace(mut f.spare, std.bytes.Bytes.new())
+            if empty.cap() < READ_CHUNK { empty = std.bytes.Bytes.with_capacity(READ_CHUNK) }
+            f.conns[i].input.bytes = move empty
+        }
+        f.conns[i].input.compact()
+        let fd = std.os.from_raw(f.conns[i].fd)
+        let got = try std.sys.Net.recv_upto(fd, mut f.conns[i].input.bytes, READ_CHUNK)
+        let _ = std.os.into_raw(move fd)
+        let n: u64 = 0
+        match got {
+            .Ok(k) => { n = k }
+            .Err(e) if e.kind is .WouldBlock => break
+            .Err(_) => {
+                f.drop_conn(x, i)
+                return false
+            }
+        }
+        if n == 0 { f.conns[i].ended = true }
+        if f.conns[i].lingering {
+            f.conns[i].input = Input.new()
+            if n == 0 {
+                f.drop_conn(x, i)
+                return false
+            }
+        } else {
+            f.advance(x, c, i)
+            // The slot may have been given up.
+            if f.conns[i].id != id { return false }
+        }
+        if n < READ_CHUNK || f.conns[i].input.len() >= MAX_AHEAD { break }
+    }
+    if f.conns[i].input.len() == 0 && f.conns[i].input.bytes.cap() >= READ_CHUNK {
+        f.spare = std.mem.replace(mut f.conns[i].input.bytes, std.bytes.Bytes.new())
+    }
+    f.touch(i)
+    true
+}
+
+/// Acts on what has been read. May drop the connection.
+priv fn Front.advance(mut f: Front, x: mk.core.Wires, c: Config, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let id = f.conns[i].id
+    if f.conns[i].kind == Kind.Http { f.advance_http(x, c, i) }
+    // A request may have turned it into a WebSocket.
+    if f.conns[i].kind == Kind.Ws { f.advance_ws(x, c, i) }
+    if f.conns[i].kind == Kind.Media { f.advance_media(x, i) }
+    if f.conns[i].id != id { return }
+    f.touch(i)
+    if !f.conns[i].ended { return }
+    // The other side is done. What it still gets is the answers to what it asked before.
+    if f.conns[i].kind == Kind.Http && f.conns[i].busy { return }
+    if f.conns[i].unsent() > 0 {
+        f.lose_session(x, i)
+        f.conns[i].closing = true
+    } else {
+        f.drop_conn(x, i)
+    }
+}
+
+priv fn Front.close_after_flush(mut f: Front, i: u64) {
+    f.conns[i].closing = true
+    f.touch(i)
+}
+
+priv fn Front.flush_all(mut f: Front, x: mk.core.Wires) needs { std.sys.Net, std.sys.Poll } {
+    for i in std.mem.take(mut f.dirty) {
+        f.conns[i].dirty = false
+        if f.conns[i].id == 0 { continue }
+        if !f.conns[i].send_out() {
+            f.drop_conn(x, i)
+            continue
+        }
+        if f.conns[i].closing && !f.conns[i].lingering && f.conns[i].unsent() == 0 {
+            if f.conns[i].ended {
+                f.drop_conn(x, i)
+                continue
+            }
+            // Closing with unread input would reset the connection and could destroy what we just
+            // sent, so close one side and wait for the other.
+            let fd = std.os.from_raw(f.conns[i].fd)
+            let _ = try std.sys.Net.shutdown_write(fd)
+            let _ = std.os.into_raw(move fd)
+            f.conns[i].lingering = true
+            f.conns[i].input = Input.new()
+            f.conns[i].deadline = f.now + CLOSE_WAIT
+        }
+        f.watch(i)
+    }
+}
+
+priv fn Front.sweep(mut f: Front, x: mk.core.Wires) needs { std.sys.Net, std.sys.Poll } {
+    let gone: Vec<u64> = []
+    let peers: Vec<(u64, u64)> = []
+    for i in 0..f.conns.len() {
+        if f.conns[i].id == 0 { continue }
+        if f.conns[i].deadline != 0 && f.now >= f.conns[i].deadline { gone.push(i) }
+        else if f.conns[i].route is .Some(r) { peers.push((i, r.peer)) }
+    }
+    if peers.len() > 0 {
+        x.routes.with { mut known => peers.retain({ p => !known.peers.contains(p.1) }) }
+        for p in peers { gone.push(p.0) }
+    }
+    for i in gone { f.drop_conn(x, i) }
+}
+
+// HTTP
+
+priv fn Front.advance_http(mut f: Front, x: mk.core.Wires, c: Config, i: u64) needs { std.sys.Clock } {
+    while f.conns[i].kind == Kind.Http && !f.conns[i].busy && !f.conns[i].closing {
+        match f.conns[i].next_request() {
+            .More => {
+                // No limit between two requests, like the Rust server.
+                let between = f.conns[i].served && f.conns[i].parser.is_idle() && f.conns[i].input.len() == 0
+                if between && f.conns[i].unsent() == 0 {
+                    f.conns[i].deadline = 0
+                } else if f.conns[i].deadline == 0 {
+                    f.conns[i].deadline = f.now + REQUEST_TIMEOUT
+                }
+                return
+            }
+            .Head => {
+                let checked = check_head(c, f.conns[i].parser.request, mk.proto.now_secs())
+                let refused = checked is .Refused(_)
+                f.conns[i].checked = .Some(checked)
+                if refused { f.conns[i].parser.skip_body() }
+                if f.conns[i].parser.request.expects_continue && !f.conns[i].parser.request.http10 {
+                    if refused { f.finish_request(x, c, i, true) }
+                    else if f.conns[i].input.len() == 0 { f.conns[i].out.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+                }
+            }
+            .Done => f.finish_request(x, c, i, false)
+            .TooLarge => f.finish_request(x, c, i, true)
+            .Bad(status) => {
+                let date = f.date_now()
+                write_bad(status, date, mut f.conns[i].out)
+                f.close_after_flush(i)
+            }
+        }
+    }
+}
+
+priv fn Front.date_now(mut f: Front) -> str needs { std.sys.Clock } {
+    let second = mk.proto.now_secs()
+    if second != f.date_second {
+        f.date_second = second
+        f.date = http_date(std.sys.Clock.wall())
+    }
+    f.date.clone()
+}
+
+/// Answers a request or asks the room. `cut` when its body wasn't read to the end.
+priv fn Front.finish_request(mut f: Front, x: mk.core.Wires, c: Config, i: u64, cut: bool) needs { std.sys.Clock } {
+    f.conns[i].served = true
+    f.conns[i].busy = true
+    f.conns[i].deadline = 0
+    f.conns[i].keep_alive = f.conns[i].parser.request.keep_alive && !cut
+    let checked = f.conns[i].checked.take() ?? check_head(c, f.conns[i].parser.request, mk.proto.now_secs())
+    match checked {
+        .Refused(r) => f.respond(i, r)
+        .Allowed { target, grants } => {
+            let stopping = x.stopping.load(.Relaxed)
+            let what = decide(c, target, grants, f.conns[i].parser.request, stopping, cut)
+            f.act(x, c, i, what)
+        }
+    }
+}
+
+priv fn Front.respond(mut f: Front, i: u64, r: Response) needs { std.sys.Clock } {
+    let date = f.date_now()
+    let keep = f.conns[i].keep_alive && !f.conns[i].ended
+    f.conns[i].answer(r, keep, date)
+    f.conns[i].busy = false
+    // Someone who doesn't take the answer has this long.
+    f.conns[i].deadline = f.now + REQUEST_TIMEOUT
+    if keep { f.touch(i) } else { f.close_after_flush(i) }
+}
+
+/// Answers a request that had to wait, and goes on with the next one.
+priv fn Front.respond_later(mut f: Front, x: mk.core.Wires, c: Config, id: u64, r: Response) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(i) = f.find(id) else { return }
+    f.respond(i, r)
+    f.advance(x, c, i)
+}
+
+priv fn Front.act(mut f: Front, x: mk.core.Wires, c: Config, i: u64, move what: Answer) needs { std.sys.Clock } {
+    let conn = f.conns[i].id
+    match what {
+        .Now(r) => f.respond(i, r)
+        .Metrics => f.respond(i, metrics_text(x, f.rooms.len()))
+        .Upgrade(accept) => {
+            let r = Response.empty(101)
+            r.extra = "connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: $accept\r\n"
+            f.conns[i].keep_alive = true
+            f.respond(i, r)
+            f.conns[i].kind = .Ws
+            f.conns[i].closing = false
+            f.conns[i].parser = Parser.new()
+            f.conns[i].deadline = f.now + JOIN_TIMEOUT
+        }
+        .AllRooms(status) => {
+            let all = f.rooms.values_view().to_vec()
+            if all.len() == 0 {
+                f.respond(i, all_rooms(c, [], status))
+                return
+            }
+            f.last_req += 1
+            let list = f.last_req
+            f.gathering.insert(list, Gathering { conn, status, left: all.len(), rooms: [] })
+            for r in all {
+                let req = f.wait_for(conn, .Part(list))
+                x.shards[r.shard.to_u64()].send(.Info { room: r.number, req })
+            }
+        }
+        .Create { name, config } => {
+            if f.rooms.contains_str(name) {
+                f.respond(i, room_exists(name))
+                return
+            }
+            let r = f.create(x, name, config)
+            let req = f.wait_for(conn, .Info)
+            x.shards[r.shard.to_u64()].send(.Info { room: r.number, req })
+        }
+        .Info(room) => {
+            let .Some(r) = f.rooms.get_cloned_str(room) else {
+                f.respond(i, room_not_found(room))
+                return
+            }
+            let req = f.wait_for(conn, .Info)
+            x.shards[r.shard.to_u64()].send(.Info { room: r.number, req })
+        }
+        .Participants { room, identity } => {
+            let .Some(r) = f.rooms.get_cloned_str(room) else {
+                f.respond(i, room_not_found(room))
+                return
+            }
+            let req = f.wait_for(conn, .Participants(identity))
+            x.shards[r.shard.to_u64()].send(.Participants { room: r.number, req })
+        }
+        .Moderate { room, action, ends } => {
+            let .Some(r) = f.rooms.get_cloned_str(room) else {
+                f.respond(i, room_not_found(room))
+                return
+            }
+            let req = f.wait_for(conn, .Moderated(ends))
+            x.shards[r.shard.to_u64()].send(.Moderate { room: r.number, req, action })
+        }
+        .SendData { room, topic, payload, to } => {
+            let .Some(r) = f.rooms.get_cloned_str(room) else {
+                f.respond(i, room_not_found(room))
+                return
+            }
+            x.shards[r.shard.to_u64()].send(.SendData { room: r.number, topic, payload, to })
+            f.respond(i, Response.empty(204))
+        }
+    }
+}
+
+priv fn Front.wait_for(mut f: Front, conn: u64, move want: Want) -> u64 {
+    f.last_req += 1
+    f.pending.insert(f.last_req, Pending { conn, want })
+    f.last_req
+}
+
+/// Makes a room on the worker with the fewest. The name must be free.
+priv fn Front.create(mut f: Front, x: mk.core.Wires, name: str, move config: mk.proto.RoomConfig) -> RoomRef {
+    let best: u64 = 0
+    for k in 1..x.shards.len() { if rooms_of(x.shards[k]) < rooms_of(x.shards[best]) { best = k } }
+    count_room(x.shards[best])
+    f.last_room += 1
+    let r = RoomRef { number: f.last_room, shard: best.to_u32() }
+    x.shards[best].send(.Create { room: r.number, name: name.clone(), config })
+    f.rooms.insert(name.clone(), r)
+    f.shards.insert(r.number, r.shard)
+    r
+}
+
+// WebSockets
+
+priv fn Front.advance_ws(mut f: Front, x: mk.core.Wires, c: Config, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Until the worker has answered, what the client sends waits.
+    while !f.conns[i].closing && f.conns[i].session != Session.Joining {
+        let m = f.conns[i].next_message()
+        if m is .More { return }
+        if f.conns[i].session is .In { .. } { f.conns[i].deadline = f.now + IDLE_TIMEOUT }
+        match m {
+            .More | .Pong => ()
+            .Text(text) => f.on_text(x, c, i, text)
+            .Binary => {
+                // Only as the first message is it a mistake.
+                if f.conns[i].session == Session.New {
+                    f.drop_conn(x, i)
+                    return
+                }
+            }
+            .Ping(data) => {
+                // Someone who only pings and never reads gets no more answers.
+                if f.conns[i].unsent() < 65_536 {
+                    ws_frame(mut f.conns[i].out, 10, data.view_of())
+                    f.touch(i)
+                }
+            }
+            .Close(code) => {
+                f.lose_session(x, i)
+                ws_close(mut f.conns[i].out, code)
+                f.conns[i].deadline = f.now + REQUEST_TIMEOUT
+                f.close_after_flush(i)
+            }
+            .Broken => {
+                f.drop_conn(x, i)
+                return
+            }
+        }
+    }
+}
+
+priv fn Front.on_text(mut f: Front, x: mk.core.Wires, c: Config, i: u64, text: str) needs { std.sys.Clock } {
+    if f.conns[i].session is .In { room, shard, participant, connection } {
+        match (try mk.proto.ClientEnvelope.parse(text)) {
+            .Ok(envelope) => x.shards[shard.to_u64()].send(.Client { room, participant, connection, envelope })
+            // Newer clients may know messages we don't.
+            .Err(_) => ()
+        }
+        return
+    }
+    match (try read_join(c, text, mk.proto.now_secs())) {
+        .Err(e) => f.refuse(i, e.reason)
+        .Ok(join) => {
+            if x.stopping.load(.Relaxed) {
+                f.refuse(i, .ServerShutdown)
+                return
+            }
+            f.conns[i].session = .Joining
+            f.conns[i].deadline = 0
+            f.conns[i].joining = .Some(join)
+            f.place(x, i)
+        }
+    }
+}
+
+priv struct JoinRefused { reason: mk.proto.DisconnectReason }
+
+/// Reads and checks the first message of a WebSocket.
+priv fn read_join(c: Config, text: str, now_secs: u64) -> Joining fails { JoinRefused } {
+    let envelope = mk.proto.ClientEnvelope.parse(text) catch { _ => fail JoinRefused { reason: .UnsupportedProtocol } }
+    let .Join { token, protocol, resume, auto_subscribe, delivery } = envelope.message else { fail JoinRefused { reason: .UnsupportedProtocol } }
+    if protocol != mk.proto.PROTOCOL_VERSION { fail JoinRefused { reason: .UnsupportedProtocol } }
+    let resume_only = false
+    let verified = try mk.proto.verify_token(token, now_secs, c.keys)
+    // Someone whose token ran out during a long meeting can still resume that session.
+    if verified is .Err(.Expired) && resume is .Some(_) {
+        verified = try mk.proto.verify_token(token, 0, c.keys)
+        resume_only = true
+    }
+    let .Ok(claims) = verified else { fail JoinRefused { reason: .InvalidToken } }
+    let .Some(room) = claims.grants.room.clone() else { fail JoinRefused { reason: .InvalidToken } }
+    // Webhook signatures are not credentials.
+    if !claims.grants.room_join || claims.sha256 is .Some(_) { fail JoinRefused { reason: .InvalidToken } }
+    Joining { room, claims, options: mk.core.JoinOptions { resume, resume_only, auto_subscribe, delivery }, tries: 0 }
+}
+
+/// Sends a join to its room, which is made when it doesn't exist.
+priv fn Front.place(mut f: Front, x: mk.core.Wires, i: u64) {
+    let .Some(join) = f.conns[i].joining.take() else { return }
+    join.tries += 1
+    let found = f.rooms.get_cloned_str(join.room)
+    if found is .None && f.auto_create && !join.options.resume_only && mk.proto.valid_room_name(join.room) {
+        found = .Some(f.create(x, join.room, mk.proto.RoomConfig {}))
+    }
+    let .Some(r) = found else {
+        f.refuse(i, .RoomEnded)
+        return
+    }
+    let options = mk.core.JoinOptions {
+        resume: join.options.resume.clone(), resume_only: join.options.resume_only,
+        auto_subscribe: join.options.auto_subscribe, delivery: join.options.delivery,
+    }
+    x.shards[r.shard.to_u64()].send(.Join { room: r.number, conn: f.conns[i].id, claims: join.claims.clone(), options })
+    f.conns[i].joining = .Some(join)
+}
+
+priv fn Front.refuse(mut f: Front, i: u64, reason: mk.proto.DisconnectReason) {
+    f.conns[i].session = .Over
+    f.conns[i].joining = .None
+    ws_text(mut f.conns[i].out, std.json.encode(mk.proto.ServerMessage.Disconnected { reason, message: .None }))
+    ws_close(mut f.conns[i].out, 0)
+    f.conns[i].deadline = f.now + REQUEST_TIMEOUT
+    f.close_after_flush(i)
+}
+
+// Media over TCP
+
+priv fn Front.advance_media(mut f: Front, x: mk.core.Wires, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let n: u64 = 0
+        match next_framed(mut f.conns[i].input) {
+            .More => return
+            .Packet(len) => { n = len }
+            .TooLarge => {
+                f.drop_conn(x, i)
+                return
+            }
+        }
+        if f.conns[i].route is .None {
+            let route = route_for_stun(x, f.conns[i].input.rest()[2..n + 2])
+            let ours = tcp_address(x)
+            if route is .None || ours is .None {
+                f.drop_conn(x, i)
+                return
+            }
+            f.unidentified -= 1
+            f.conns[i].route = route
+            f.conns[i].destination = ours ?? f.conns[i].destination
+        }
+        f.conns[i].deadline = f.now + TCP_IDLE_TIMEOUT
+        if f.conns[i].route is .Some(route) {
+            deliver(x, route, f.conns[i].id, f.conns[i].source, f.conns[i].destination, f.conns[i].input.rest()[2..n + 2])
+        }
+        f.conns[i].input.take(n + 2)
+    }
+}
+
+/// The first address clients are told for media over TCP.
+priv fn tcp_address(x: mk.core.Wires) -> Option<std.sys.SocketAddr> {
+    x.candidates.with { mut list =>
+        let out: Option<std.sys.SocketAddr> = .None
+        for k in list { if k.tcp && out is .None { out = .Some(k.addr) } }
+        out
+    }
+}
+
+// What workers say
+
+priv fn Front.on_message(mut f: Front, x: mk.core.Wires, c: Config, move m: mk.core.FrontMsg) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match m {
+        .Text { conns, text } => { for id in conns { f.queue_text(x, id, text) } }
+        .Close(conn) => {
+            let .Some(i) = f.find(conn) else { return }
+            if !f.conns[i].closing { f.close_ws(x, i) }
+        }
+        .Joined { conn, room, participant, connection } => {
+            let .Some(shard) = f.shards.get_cloned(room) else { return }
+            let .Some(i) = f.find(conn) else {
+                // The client went away in the meantime.
+                x.shards[shard.to_u64()].send(.SignalLost { room, participant, connection })
+                return
+            }
+            f.conns[i].session = .In { room, shard, participant, connection }
+            f.conns[i].joining = .None
+            f.conns[i].deadline = f.now + IDLE_TIMEOUT
+            f.advance(x, c, i)
+        }
+        .Refused { conn, reason } => {
+            if f.find(conn) is .Some(i) { f.refuse(i, reason) }
+        }
+        .JoinGone(conn) => {
+            let .Some(i) = f.find(conn) else { return }
+            if f.conns[i].joining is .Some(j) && j.tries < 2 { f.place(x, i) } else { f.refuse(i, .RoomEnded) }
+        }
+        .RoomClosed { room, name } => {
+            if f.rooms.get_cloned_str(name) is .Some(r) && r.number == room { let _ = f.rooms.remove(name) }
+            let _ = f.shards.remove(room)
+        }
+        .Info { req, info } => {
+            let .Some(p) = f.pending.remove(req) else { return }
+            if p.want is .Part(list) { f.gather(x, c, list, .Some(info)) }
+            else { f.respond_later(x, c, p.conn, Response.json(200, std.json.encode(info))) }
+        }
+        .Participants { req, list } => {
+            let .Some(p) = f.pending.remove(req) else { return }
+            if p.want is .Participants(identity) { f.respond_later(x, c, p.conn, participants_text(list, identity)) }
+        }
+        .Moderated { req, created } => {
+            let .Some(p) = f.pending.remove(req) else { return }
+            let r = if p.want is .Moderated(ends) && ends { Response.empty(204) } else { Response.json(200, "{\"created\":${std.json.encode(created)}}") }
+            f.respond_later(x, c, p.conn, r)
+        }
+        .Rejected { req, error } => {
+            let .Some(p) = f.pending.remove(req) else { return }
+            f.respond_later(x, c, p.conn, Response.error(422, error))
+        }
+        .Gone(req) => {
+            let .Some(p) = f.pending.remove(req) else { return }
+            if p.want is .Part(list) { f.gather(x, c, list, .None) } else { f.respond_later(x, c, p.conn, room_closed()) }
+        }
+        .Tcp { tcp, data } => {
+            if f.find(tcp) is .Some(i) && f.conns[i].waiting() < TCP_QUEUE {
+                push_framed(mut f.conns[i].out, data.view_of())
+                f.conns[i].end_message()
+                f.touch(i)
+            } else {
+                let _ = x.counters.dropped.fetch_add(1, .Relaxed)
+            }
+        }
+    }
+}
+
+priv fn Front.queue_text(mut f: Front, x: mk.core.Wires, id: u64, text: str) {
+    let .Some(i) = f.find(id) else { return }
+    if f.conns[i].closing { return }
+    if f.conns[i].waiting() >= WS_QUEUE {
+        // Too slow. It gets what is queued already and has to come back.
+        f.close_ws(x, i)
+        return
+    }
+    ws_text(mut f.conns[i].out, text)
+    f.conns[i].end_message()
+    f.touch(i)
+}
+
+/// Ends a session from our side, after what is queued.
+priv fn Front.close_ws(mut f: Front, x: mk.core.Wires, i: u64) {
+    f.lose_session(x, i)
+    ws_close(mut f.conns[i].out, 0)
+    f.conns[i].deadline = f.now + REQUEST_TIMEOUT
+    f.close_after_flush(i)
+}
+
+/// One room has answered for a list, or turned out to be gone.
+priv fn Front.gather(mut f: Front, x: mk.core.Wires, c: Config, list: u64, move info: Option<mk.proto.RoomInfo>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(g) = f.gathering.remove(list) else { return }
+    let Gathering { conn, status, left, rooms } = move g
+    match move info {
+        .Some(r) => rooms.push(r)
+        .None => ()
+    }
+    if left > 1 {
+        f.gathering.insert(list, Gathering { conn, status, left: left - 1, rooms })
+    } else {
+        f.respond_later(x, c, conn, all_rooms(c, rooms, status))
+    }
+}

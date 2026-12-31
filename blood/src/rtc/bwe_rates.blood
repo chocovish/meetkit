@@ -1,0 +1,170 @@
+/// Small estimators around the main ones: what arrives, what probes proved, whether the
+/// application sends less than it could, and what to tell it.
+namespace mk.rtc
+
+priv const ACKED_FIRST_WINDOW: u64 = 500_000
+priv const ACKED_WINDOW: u64 = 150_000
+
+/// The rate at which packets arrive, by the receiver's clock.
+pub struct AckedRate {
+    pub estimate: Option<f64> = .None
+    priv variance: f64 = 50.0
+    priv sum: u64 = 0
+    /// How much of the current window has passed.
+    priv passed: u64 = 0
+    priv last_at: Option<u64> = .None
+}
+
+pub fn AckedRate.add(mut a: AckedRate, arrived_at: u64, bytes: u64) {
+    let window = if a.estimate.is_none() { ACKED_FIRST_WINDOW } else { ACKED_WINDOW }
+    if a.last_at is .Some(last) {
+        if arrived_at < last {
+            a.sum = 0
+            a.passed = 0
+            a.last_at = .Some(arrived_at)
+            return
+        }
+        a.passed += arrived_at - last
+        if arrived_at - last >= window {
+            a.sum = 0
+            a.passed %= window
+        }
+    }
+    a.last_at = .Some(arrived_at)
+    if a.passed >= window {
+        a.sample(rate_of(a.sum, window), a.sum < 2_000)
+        a.sum = 0
+        a.passed -= window
+    }
+    a.sum += bytes
+}
+
+/// A Bayesian update: a sample counts less the further it is from the estimate.
+priv fn AckedRate.sample(mut a: AckedRate, sample: f64, small: bool) {
+    let .Some(old) = a.estimate else {
+        a.estimate = .Some(sample)
+        return
+    }
+    let scale = if small && sample < old { 25.0 } else { 10.0 }
+    let doubt = scale * (old - sample).abs() / old
+    let sample_var = doubt * doubt
+    let var = a.variance + 5.0
+    let new = (sample_var * old + var * sample) / (sample_var + var)
+    a.estimate = .Some(new.max(40_000.0).ceil())
+    a.variance = sample_var * var / (sample_var + var)
+}
+
+/// The highest rate proven by probes while the application sent little.
+pub struct LinkCapacity {
+    priv best: Option<f64> = .None
+    priv at: u64 = 0
+}
+
+pub fn LinkCapacity.add(mut l: LinkCapacity, rate: f64, now: u64) {
+    if !rate.is_finite() || rate < 0.0 { return }
+    l.best = .Some(rate.max(l.best ?? rate))
+    l.at = now
+}
+
+/// Forgotten a minute after the last probe.
+pub fn LinkCapacity.get(l: LinkCapacity, now: u64) -> Option<f64> { if less(now, l.at) > 60_000_000 { .None } else { l.best } }
+
+priv const ALR_WINDOW: u64 = 500_000
+
+/// Whether the application sends clearly less than the estimate allows ("application-limited
+/// region"). Then its packets say nothing about the capacity.
+pub struct AlrDetector {
+    /// 65% of the estimate.
+    priv rate: f64 = 0.0
+    /// Bytes not used at that rate, negative when more was sent, within what half a second allows.
+    priv spare: i64 = 0
+    priv max: i64 = 0
+    priv last_at: Option<u64> = .None
+    pub since: Option<u64> = .None
+}
+
+pub fn AlrDetector.set_estimate(mut a: AlrDetector, estimate: f64) {
+    a.rate = estimate * 0.65
+    a.max = bytes_in(a.rate, ALR_WINDOW).to_i64()
+    a.spare = std.num.clamp(a.spare, -a.max, a.max)
+}
+
+/// Counts silence. Not more often, as small steps would round fractions of bytes away.
+pub fn AlrDetector.handle(mut a: AlrDetector, now: u64) {
+    if a.last_at is .Some(last) && less(now, last) < ALR_WINDOW { return }
+    a.sent(0, now)
+}
+
+/// Media sent, also again. Padding does not count.
+pub fn AlrDetector.sent(mut a: AlrDetector, bytes: u64, now: u64) {
+    let .Some(last) = a.last_at else {
+        a.last_at = .Some(now)
+        return
+    }
+    a.last_at = .Some(now)
+    a.spare = std.num.max(a.spare - bytes.to_i64(), -a.max)
+    a.spare = std.num.min(a.spare + bytes_in(a.rate, less(now, last)).to_i64(), a.max)
+    let ratio = a.ratio()
+    if a.since.is_none() {
+        if ratio > 0.8 { a.since = .Some(now) }
+    } else if ratio < 0.5 {
+        a.since = .None
+    }
+}
+
+/// -1 to 1: how much of the credit or debt allowed is used.
+pub fn AlrDetector.ratio(a: AlrDetector) -> f64 { if a.max == 0 { 0.0 } else { a.spare.to_f64() / a.max.to_f64() } }
+
+priv const SMOOTH_WINDOW: u64 = 3_000_000
+
+/// Averages the estimates of the last three seconds and passes on real changes only.
+pub struct EstimateSmoother {
+    priv estimates: Vec<(u64, f64)>
+    priv changed: bool = false
+    priv told: Option<f64> = .None
+}
+
+pub fn EstimateSmoother.new() -> EstimateSmoother { EstimateSmoother { estimates: Vec.new() } }
+
+pub fn EstimateSmoother.add(mut s: EstimateSmoother, estimate: f64, now: u64) {
+    let len = s.estimates.len()
+    let same = if len > 0 {
+        let (_, last) = s.estimates[len - 1]
+        last == estimate
+    } else {
+        false
+    }
+    if !same {
+        s.changed = true
+        s.estimates.push((now, estimate))
+        len += 1
+    }
+    // The newest one stays, however old.
+    let old: u64 = 0
+    while old + 1 < len {
+        let (at, _) = s.estimates[old]
+        if less(now, at) <= SMOOTH_WINDOW { break }
+        old += 1
+    }
+    if old > 0 {
+        s.changed = true
+        s.estimates.drop_front(old)
+    }
+}
+
+/// The new average, when it is worth telling.
+pub fn EstimateSmoother.take(mut s: EstimateSmoother) -> Option<f64> {
+    let len = s.estimates.len()
+    if !s.changed || len == 0 { return .None }
+    s.changed = false
+    let total = 0.0
+    for (_, estimate) in s.estimates { total += estimate }
+    let rate = total / len.to_f64()
+    if s.told is .Some(told) {
+        let near = rate > told * 0.95 && rate < told * 1.05
+        let settled = len == 1 && told != rate
+        if near && !settled { return .None }
+    }
+    s.told = .Some(rate)
+    .Some(rate)
+}

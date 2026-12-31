@@ -1,0 +1,66 @@
+/// Converts a sender's RTP timestamps to local time.
+///
+/// Audio and video use unrelated RTP clocks. Sender reports tie both to the sender's own clock,
+/// which this maps to ours, so lips and voice line up for viewers.
+namespace mk.core
+
+/// The sender's clock against ours. Shared by all tracks of one connection.
+@derive(Copy)
+pub struct SenderClock {
+    /// Local time minus sender time (µs since 1970). The smallest seen is the one with the least
+    /// network delay.
+    priv offset_us: Option<i64>
+}
+
+/// One track's RTP clock.
+@derive(Copy)
+pub struct TrackClock {
+    priv report: Option<(i64, u32)>
+    /// Fallback until the first report: earliest arrival for a given timestamp.
+    priv arrival: Option<(i64, u32)>
+}
+
+pub fn SenderClock.new() -> SenderClock { SenderClock { offset_us: .None } }
+pub fn TrackClock.new() -> TrackClock { TrackClock { report: .None, arrival: .None } }
+
+/// Microseconds since 1970 of the 32.32 fixed point time in a sender report.
+priv fn ntp_us(ntp: u64) -> i64 {
+    let since_1900 = (ntp >> 32) * 1_000_000 + ((ntp & 0xffff_ffff) * 1_000_000 >> 32)
+    let gap: u64 = 2_208_988_800_000_000
+    if since_1900 > gap { (since_1900 - gap).to_i64() } else { 0 }
+}
+
+/// Signed distance from `b` to `a` across the 32-bit wrap.
+priv fn ts_diff(a: u32, b: u32) -> i64 { a.wrapping_sub(b).to_i32().to_i64() }
+
+priv fn i64_abs(x: i64) -> i64 { if x < 0 { 0 - x } else { x } }
+
+/// `ntp` is the 32.32 fixed point time in the report.
+pub fn SenderClock.on_report(mut c: SenderClock, ntp: u64, received: u64) {
+    let sample = received.to_i64() - ntp_us(ntp)
+    c.offset_us = .Some(if c.offset_us is .Some(old) {
+        // A jump of over a second means the sender's clock was changed. Else creep up slowly so
+        // a drifting clock is followed.
+        if i64_abs(sample - old) > 1_000_000 { sample } else { std.num.min(sample, old + 50) }
+    } else { sample })
+}
+
+pub fn TrackClock.on_report(mut t: TrackClock, ntp: u64, rtp: u32) { t.report = .Some((ntp_us(ntp), rtp)) }
+
+/// When the media with timestamp `rtp` was captured, on our clock. `rate` is ticks per second.
+pub fn TrackClock.wallclock(mut t: TrackClock, sender: SenderClock, rtp: u32, rate: u32, arrived: u64) -> u64 {
+    let arrived_us = arrived.to_i64()
+    let ticks_us = 1_000_000
+    let us: i64 = if t.report is .Some((ntp, base)) && sender.offset_us is .Some(offset) {
+        ntp + offset + ts_diff(rtp, base) * ticks_us / rate.to_i64()
+    } else {
+        let (base_us, base) = t.arrival ?? (arrived_us, rtp)
+        let expected = base_us + ts_diff(rtp, base) * ticks_us / rate.to_i64()
+        if t.arrival.is_none() || arrived_us < expected {
+            t.arrival = .Some((arrived_us, rtp))
+            arrived_us
+        } else { expected }
+    }
+    // Distrust a sender whose clock makes no sense.
+    if us < 0 || i64_abs(us - arrived_us) > 5_000_000 { arrived } else { us.to_u64() }
+}

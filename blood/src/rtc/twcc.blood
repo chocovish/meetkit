@@ -1,0 +1,118 @@
+/// Which packets were sent with a transport-wide sequence number, and what the receiver said of
+/// them: the sending half of transport-cc.
+namespace mk.rtc
+
+@derive(Copy)
+pub struct SentPacket {
+    pub seq: u64
+    /// The probe it was part of.
+    pub cluster: Option<u32>
+    pub sent_at: u64
+    pub size: u32
+    pub reported: bool = false
+    /// When the last report about it came.
+    pub heard_at: u64 = 0
+    /// When it arrived, by a clock that runs like the receiver's. `None` is lost or not reported.
+    pub arrived_at: Option<u64> = .None
+}
+
+/// The last packets sent, in a ring. Sequence numbers in it have no gaps.
+pub struct SentLog {
+    priv ring: Vec<SentPacket>
+    /// Index of the oldest packet.
+    priv head: u64 = 0
+    priv keep: u64
+    /// The receiver's clock starts here for us: the time of its first report.
+    priv time_zero: Option<u64> = .None
+    /// `TwccFeedback.start` of the last report.
+    priv last_start: Option<i64> = .None
+}
+
+pub fn SentLog.new(keep: u64) -> SentLog { SentLog { ring: Vec.new(), keep: keep } }
+
+/// `seq` must follow the one before.
+pub fn SentLog.add(mut l: SentLog, seq: u64, cluster: Option<u32>, size: u64, now: u64) {
+    let p = SentPacket { seq: seq, cluster: cluster, sent_at: now, size: size.to_u32() }
+    if l.ring.len() < l.keep {
+        l.ring.push(p)
+    } else {
+        l.ring[l.head] = p
+        l.head = (l.head + 1) % l.keep
+    }
+}
+
+priv fn SentLog.at(l: SentLog, i: u64) -> SentPacket { l.ring[(l.head + i) % l.ring.len()] }
+
+/// Notes what the report `f` in the datagram `data` says, and fills `news` with the packets it tells something new about: those
+/// not known to have arrived before. False if the report is about packets no longer remembered.
+pub fn SentLog.apply(mut l: SentLog, f: TwccFeedback, data: [u8], now: u64, mut news: Vec<SentPacket>) -> bool {
+    news.clear()
+    let zero = l.time_zero ?? now
+    l.time_zero = .Some(zero)
+    let start = f.start(l.last_start)
+    l.last_start = .Some(start)
+    let len = l.ring.len()
+    if len == 0 { return false }
+    let first = l.at(0).seq
+    let base = twcc_extend(l.at(len - 1).seq, f.base_seq)
+    let found = false
+    let i: u64 = 0
+    let arrivals = f.arrivals(start)
+    while arrivals.next(data) is .Some(a) {
+        let seq = base.wrapping_add(i)
+        i += 1
+        if !found && seq < first { continue }
+        if seq < first || seq - first >= len { return found }
+        found = true
+        let slot = (l.head + (seq - first)) % len
+        let p = l.ring[slot]
+        let known = p.arrived_at.is_some()
+        p.reported = true
+        p.heard_at = now
+        if !known && a.arrival is .Some(at) { p.arrived_at = .Some(std.num.max(zero.to_i64() + at, 0).to_u64()) }
+        l.ring[slot] = p
+        if !known { news.push(p) }
+    }
+    found
+}
+
+/// Share of the packets sent in the last `span` that are lost. Packets without any report don't
+/// count, as the report itself may be lost.
+pub fn SentLog.loss(l: SentLog, span: u64, now: u64) -> Option<f32> {
+    let from = if now > span { now - span } else { 0 }
+    let total: u64 = 0
+    let lost: u64 = 0
+    let i = l.ring.len()
+    while i > 0 {
+        i -= 1
+        let p = l.at(i)
+        if !p.reported { continue }
+        if p.sent_at < from { break }
+        total += 1
+        if p.arrived_at.is_none() { lost += 1 }
+    }
+    if total == 0 { return .None }
+    .Some((lost.to_f64() / total.to_f64()).to_f32())
+}
+
+/// From sending the newest reported packet to the report.
+pub fn SentLog.rtt(l: SentLog) -> Option<u64> {
+    let i = l.ring.len()
+    while i > 0 {
+        i -= 1
+        let p = l.at(i)
+        if p.reported { return .Some(p.heard_at - p.sent_at) }
+    }
+    .None
+}
+
+/// The full sequence number closest to `last` that ends in `seq`. Before the first packet it
+/// wraps around to a huge number, which matches nothing.
+priv fn twcc_extend(last: u64, seq: u16) -> u64 {
+    let low = last % 65_536
+    let base = last - low
+    let s = seq.to_u64()
+    if low < 32_768 && s > 32_768 + low { return base.wrapping_sub(65_536).wrapping_add(s) }
+    if low > s + 32_768 { return base + 65_536 + s }
+    base + s
+}

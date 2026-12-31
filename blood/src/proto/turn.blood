@@ -1,0 +1,24 @@
+/// Short-lived TURN credentials.
+namespace mk.proto
+
+/// The STUN and TURN servers for one participant. TURN credentials follow the scheme coturn calls
+/// `use-auth-secret`.
+pub fn ice_servers_for(config: mk.core.CoreConfig, identity: str, now_secs: u64) -> Vec<IceServer> {
+    let servers = config.ice_servers.clone()
+    if config.turn_secret is .Some(secret) {
+        servers.push(turn_credentials(config.turn_urls, secret, now_secs + config.turn_ttl_secs, identity))
+    }
+    servers
+}
+
+pub fn turn_credentials(urls: Vec<str>, secret: str, expires: u64, identity: str) -> IceServer {
+    // Identities may be personal and relays log usernames, so send a hash.
+    let hash = std.crypto.sha256(identity)
+    let username = "${expires}:${std.enc.hex_str(hash[..6])}"
+    let mac = std.crypto.hmac_sha1(secret, username)
+    IceServer {
+        urls: urls.clone(),
+        credential: .Some(std.enc.base64_str(mac, .Standard)),
+        username: .Some(move username),
+    }
+}

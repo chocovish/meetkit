@@ -1,0 +1,312 @@
+/// Bookkeeping of RTP streams: what arrived and what is missing, and what is kept to be sent
+/// again. Fixed or slowly growing tables, nothing allocated per packet.
+namespace mk.rtc
+
+/// How far behind the newest packet a missing one is still asked for.
+priv const NACK_MISORDER: u64 = 100
+priv const NACK_SLOTS: u64 = NACK_MISORDER + 1
+/// How often one packet is asked for.
+priv const NACK_TRIES: u8 = 5
+priv const NACK_RETRY_MARGIN: u64 = 5_000
+/// Round trip time assumed until one is measured.
+pub const DEFAULT_RTT: u64 = 100_000
+
+/// Time from `then` to `now`, 0 if that is in the future.
+@inline priv fn since(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+@derive(Copy)
+priv struct NackSlot { received: bool = false, tries: u8 = 0, at: u64 = 0 }
+
+/// Which of the last packets of a stream arrived, and how often the others were asked for.
+pub struct NackRegister { priv slots: Vec<NackSlot>, priv begun: bool, priv start: u64, priv end: u64 }
+
+/// `after` is the newest packet known from before, if any.
+pub fn NackRegister.new(after: Option<u64>) -> NackRegister {
+    let r = NackRegister { slots: Vec.filled(NACK_SLOTS, NackSlot {}), begun: false, start: 0, end: 0 }
+    if after is .Some(seq) { r.begin(seq) }
+    r
+}
+
+priv fn NackRegister.begin(mut r: NackRegister, seq: u64) {
+    r.begun = true
+    r.start = seq
+    r.end = seq
+    r.slots[seq % NACK_SLOTS] = NackSlot { received: true }
+}
+
+/// Whether the packet would be new.
+pub fn NackRegister.accepts(r: NackRegister, seq: u64) -> bool {
+    if !r.begun { return true }
+    if seq < r.start { return false }
+    seq > r.end || !r.slots[seq % NACK_SLOTS].received
+}
+
+/// Notes an arrival. True if the packet is new.
+pub fn NackRegister.update(mut r: NackRegister, seq: u64) -> bool {
+    if !r.begun {
+        r.begin(seq)
+        return true
+    }
+    if seq < r.start { return false }
+    let new = r.accepts(seq)
+    let end = if seq > r.end { seq } else { r.end }
+    let oldest = if end > NACK_MISORDER { end - NACK_MISORDER } else { 0 }
+    let start = if oldest > r.start { oldest } else { r.start }
+    while start < end && (start == seq || r.slots[start % NACK_SLOTS].received) { start += 1 }
+
+    let gone = start - r.start
+    for i in 0..(if gone < NACK_SLOTS { gone } else { NACK_SLOTS }) {
+        r.slots[(r.start + i) % NACK_SLOTS] = NackSlot {}
+    }
+    if seq >= start { r.slots[seq % NACK_SLOTS] = NackSlot { received: true } }
+    r.start = start
+    r.end = end
+    new
+}
+
+pub fn NackRegister.max_seq(r: NackRegister) -> Option<u64> { if r.begun { .Some(r.end) } else { .None } }
+
+/// Whether a packet is missing that will still be asked for.
+pub fn NackRegister.pending(r: NackRegister) -> bool {
+    if !r.begun { return false }
+    for seq in r.start..r.end {
+        let s = r.slots[seq % NACK_SLOTS]
+        if !s.received && s.tries < NACK_TRIES { return true }
+    }
+    false
+}
+
+/// Appends the packets to ask for now, lowest first: new gaps at once, others again after a
+/// round trip.
+pub fn NackRegister.collect(mut r: NackRegister, now: u64, rtt: Option<u64>, mut out: Vec<u64>) {
+    if !r.begun { return }
+    let retry = (rtt ?? DEFAULT_RTT) + NACK_RETRY_MARGIN
+    for seq in r.start..r.end { if r.ask(seq, now, retry) { out.push(seq) } }
+}
+
+/// Whether to ask for the packet now. Counts as a try.
+priv fn NackRegister.ask(mut r: NackRegister, seq: u64, now: u64, retry: u64) -> bool {
+    let i = seq % NACK_SLOTS
+    let s = r.slots[i]
+    if s.received || s.tries >= NACK_TRIES || (s.tries > 0 && since(now, s.at) < retry) { return false }
+    r.slots[i] = NackSlot { received: false, tries: s.tries + 1, at: now }
+    true
+}
+
+/// What a receiver report says about a stream. `lost` is a signed number in 24 bits.
+@derive(Copy)
+pub struct Reception { pub fraction_lost: u8, pub lost: u32, pub max_seq: u32, pub jitter: u32 }
+
+/// Reception of one stream: gaps, losses and jitter (RFC 3550, appendix A).
+pub struct RxRegister {
+    pub nack: NackRegister
+    priv first: Option<u64> = .None
+    priv count: u64 = 0
+    priv timed: bool = false
+    priv arrival: u64 = 0
+    priv rtp_time: u32 = 0
+    priv clock: u32 = 0
+    priv expected_prior: u64 = 0
+    priv received_prior: u64 = 0
+    /// In microseconds.
+    priv jitter: f32 = 0.0
+}
+
+pub fn RxRegister.new(after: Option<u64>) -> RxRegister { RxRegister { nack: NackRegister.new(after) } }
+
+/// Notes a packet. True if it is new. A resent one says nothing about jitter.
+pub fn RxRegister.update(mut r: RxRegister, seq: u64, arrival: u64, rtp_time: u32, clock: u32, resent: bool) -> bool {
+    if r.first is .None { r.first = .Some(seq) }
+    let new = r.nack.update(seq)
+    if new { r.count += 1 }
+    if !resent { r.update_time(arrival, rtp_time, clock) }
+    new
+}
+
+priv fn RxRegister.update_time(mut r: RxRegister, arrival: u64, rtp_time: u32, clock: u32) {
+    if r.timed {
+        // Packets of one frame carry one time; only the first counts.
+        if r.rtp_time == rtp_time { return }
+        let rtp = rtp_time.wrapping_sub(r.rtp_time).to_i32().to_f32() * 1_000_000.0 / clock.to_f32()
+        let gone = since(arrival, r.arrival).to_f32()
+        let d = if gone > rtp { gone - rtp } else { rtp - gone }
+        r.jitter += (d - r.jitter) / 16.0
+    }
+    r.timed = true
+    r.arrival = arrival
+    r.rtp_time = rtp_time
+    r.clock = clock
+}
+
+/// Jitter in the units of the RTP timestamp.
+priv fn RxRegister.jitter_units(r: RxRegister) -> u32 {
+    (r.jitter / 1_000_000.0 * r.clock.to_f32() + 0.5).to_u32()
+}
+
+/// The next report. The fraction is since the last call.
+pub fn RxRegister.report(mut r: RxRegister) -> Option<Reception> {
+    let .Some(first) = r.first else { return .None }
+    let .Some(last) = r.nack.max_seq() else { return .None }
+    let expected = if last >= first { last - first + 1 } else { 1 }
+    let fraction_lost = r.fraction_lost(expected, r.count)
+    // More arrive than expected when the first one wasn't the lowest.
+    let lost = if expected >= r.count {
+        let n = expected - r.count
+        if n > 0x7f_ffff { 0x7f_ffffu32 } else { n.to_u32() }
+    } else {
+        let n = r.count - expected
+        if n > 0x7f_ffff { 0x80_0000u32 } else { 0x100_0000 - n.to_u32() }
+    }
+    .Some(Reception { fraction_lost, lost, max_seq: last.to_u32(), jitter: r.jitter_units() })
+}
+
+/// Share of 256 that was lost since the last call.
+priv fn RxRegister.fraction_lost(mut r: RxRegister, expected: u64, received: u64) -> u8 {
+    let due = since(expected, r.expected_prior)
+    let came = since(received, r.received_prior)
+    r.expected_prior = expected
+    r.received_prior = received
+    if due <= came { return 0 }
+    let lost = (due - came) * 256 / due
+    if lost > 255 { 255 } else { lost.to_u8() }
+}
+
+/// Bytes counted within the last second.
+pub struct ByteHistory { priv total: u64, priv items: std.VecDeque<(u64, u64)> }
+
+pub fn ByteHistory.new() -> ByteHistory { ByteHistory { total: 0, items: std.VecDeque.new() } }
+
+pub fn ByteHistory.push(mut h: ByteHistory, now: u64, bytes: u64) {
+    h.total += bytes
+    h.items.push_back((now, bytes))
+    // Sent packets may never be asked for, so nobody else keeps this short.
+    let _ = h.sum(now)
+}
+
+pub fn ByteHistory.sum(mut h: ByteHistory, now: u64) -> u64 {
+    while true {
+        let .Some(first) = h.items.front() else { break }
+        let (at, bytes) = (first.0, first.1)
+        if since(now, at) <= 1_000_000 { break }
+        h.total -= bytes
+        let _ = h.items.pop_front()
+    }
+    h.total
+}
+
+/// A packet that was sent and may be asked for again.
+@derive(Copy)
+pub struct Cached { priv used: bool, priv at: u64, pub w: Write, pub resent_at: Option<u64> }
+
+/// Payload sizes are looked up in steps of this many bytes.
+priv const CACHE_SIZE_STEP: u64 = 25
+priv const CACHE_SIZES: u64 = 80
+priv const CACHE_FIRST: u64 = 16
+priv const NO_SEQ: u64 = 0xffff_ffff_ffff_ffff
+
+/// The packets sent last, by sequence number. Grows up to `most` packets.
+pub struct RtxCache {
+    priv slots: Vec<Cached>
+    priv most: u64
+    priv max_age: u64
+    priv last: Option<u64> = .None
+    priv begun: bool = false
+    /// The oldest packet that may still be held.
+    priv oldest: u64 = 0
+    /// Last packet of each size, for padding. Its slot may hold another one by now.
+    priv by_size: Vec<u64>
+}
+
+pub fn RtxCache.new(most: u64, max_age: u64) -> RtxCache { RtxCache { slots: [], most, max_age, by_size: [] } }
+
+priv fn no_cached() -> Cached {
+    let payload = Payload { slot: 0, start: 0, len: 0 }
+    Cached { used: false, at: 0, w: Write { pt: 0, seq: 0, timestamp: 0, captured: 0, marker: false, nackable: false, payload }, resent_at: .None }
+}
+
+/// Keeps a packet that was just sent, and drops what is too old. Takes over its reference.
+pub fn RtxCache.push(mut c: RtxCache, w: Write, now: u64, mut pool: Pool) {
+    if c.slots.is_empty() {
+        c.slots = Vec.filled(if c.most < CACHE_FIRST { c.most } else { CACHE_FIRST }, no_cached())
+        c.by_size = Vec.filled(CACHE_SIZES, NO_SEQ)
+    }
+    if !c.begun {
+        c.begun = true
+        c.oldest = w.seq
+    }
+    if w.seq < c.oldest {
+        pool.release(w.payload)
+        return
+    }
+    let i = w.seq % c.slots.len()
+    if c.slots[i].used && c.slots[i].w.seq != w.seq && c.slots.len() < c.most {
+        c.grow(mut pool)
+        i = w.seq % c.slots.len()
+    }
+    if c.slots[i].used { pool.release(c.slots[i].w.payload) }
+    c.slots[i] = Cached { used: true, at: now, w, resent_at: .None }
+    c.last = .Some(w.seq)
+    let size = w.payload.len.to_u64() / CACHE_SIZE_STEP
+    if size < CACHE_SIZES { c.by_size[size] = w.seq }
+    c.evict(now, mut pool)
+}
+
+/// Doubles the room. Of two packets that would share a slot only one stays.
+priv fn RtxCache.grow(mut c: RtxCache, mut pool: Pool) {
+    let len = c.slots.len() * 2
+    let old = std.mem.replace(mut c.slots, Vec.filled(if len < c.most { len } else { c.most }, no_cached()))
+    for x in old {
+        if !x.used { continue }
+        let i = x.w.seq % c.slots.len()
+        if c.slots[i].used { pool.release(c.slots[i].w.payload) }
+        c.slots[i] = x
+    }
+}
+
+priv fn RtxCache.evict(mut c: RtxCache, now: u64, mut pool: Pool) {
+    for _ in 0..c.slots.len() {
+        let i = c.oldest % c.slots.len()
+        if c.slots[i].used {
+            if since(now, c.slots[i].at) <= c.max_age { return }
+            pool.release(c.slots[i].w.payload)
+            c.slots[i].used = false
+        }
+        c.oldest += 1
+    }
+}
+
+pub fn RtxCache.last_seq(c: RtxCache) -> Option<u64> { c.last }
+
+pub fn RtxCache.get(c: RtxCache, seq: u64) -> Option<Cached> {
+    if c.slots.is_empty() { return .None }
+    let x = c.slots[seq % c.slots.len()]
+    if x.used && x.w.seq == seq { .Some(x) } else { .None }
+}
+
+/// Notes that a packet in the cache is sent again.
+pub fn RtxCache.resent(mut c: RtxCache, seq: u64, now: u64) {
+    if c.get(seq) is .None { return }
+    let i = seq % c.slots.len()
+    c.slots[i].resent_at = .Some(now)
+}
+
+/// The largest recent packet that is smaller than about `size` bytes.
+pub fn RtxCache.below(c: RtxCache, size: u64) -> Option<Write> {
+    if c.slots.is_empty() { return .None }
+    let i = size / CACHE_SIZE_STEP
+    if i > CACHE_SIZES { i = CACHE_SIZES }
+    while i > 0 {
+        i -= 1
+        let seq = c.by_size[i]
+        if seq != NO_SEQ && c.get(seq) is .Some(x) { return .Some(x.w) }
+    }
+    .None
+}
+
+pub fn RtxCache.clear(mut c: RtxCache, mut pool: Pool) {
+    for x in c.slots { if x.used { pool.release(x.w.payload) } }
+    c.slots = []
+    c.by_size = []
+    c.last = .None
+    c.begun = false
+}

@@ -1,0 +1,369 @@
+/// Estimates bandwidth from delay: when packets arrive further apart than they were sent, a queue
+/// is growing somewhere and the rate must fall.
+namespace mk.rtc
+
+@derive(Copy, Eq)
+priv enum LinkUsage {
+    Over
+    Normal
+    Under
+}
+
+// Arrival groups: packets sent together are measured as one.
+
+priv const GROUP_SEND_TIME: i64 = 5_000
+priv const GROUP_BURST_GAP: i64 = 5_000
+priv const GROUP_BURST_MAX: i64 = 100_000
+
+@derive(Copy)
+priv struct ArrivalGroup {
+    first_sent: i64
+    first_arrived: i64
+    last_sent: i64
+    last_arrived: i64
+}
+
+@derive(Copy, Eq)
+priv enum GroupFit {
+    Yes
+    New
+    /// Sent before the group: ignored.
+    Skip
+}
+
+priv fn group_fit(g: ArrivalGroup, sent: i64, arrived: i64) -> GroupFit {
+    if sent < g.first_sent { return .Skip }
+    let send_gap = sent - g.last_sent
+    if send_gap == 0 { return .Yes }
+    let arrival_gap = arrived - g.last_arrived
+    // Packets held up somewhere and then released at once.
+    if arrival_gap < send_gap && arrival_gap <= GROUP_BURST_GAP && arrived - g.first_arrived < GROUP_BURST_MAX { return .Yes }
+    if sent - g.first_sent > GROUP_SEND_TIME { .New } else { .Yes }
+}
+
+/// How much later than the group before a group was sent, and arrived.
+@derive(Copy)
+priv struct GroupDelta {
+    send: i64
+    arrival: i64
+    /// Arrival of the last packet of the group.
+    at: i64
+}
+
+priv struct ArrivalGroups {
+    /// Send times count from here in whole milliseconds, so that packets sent at almost the same
+    /// time stay together.
+    origin: Option<i64> = .None
+    before: Option<ArrivalGroup> = .None
+    current: Option<ArrivalGroup> = .None
+}
+
+/// Adds a packet. A packet that starts a new group completes the one before.
+priv fn groups_add(mut a: ArrivalGroups, sent_at: i64, arrived: i64) -> Option<GroupDelta> {
+    let origin = a.origin ?? sent_at
+    a.origin = .Some(origin)
+    if sent_at < origin { return .None }
+    let sent = origin + (sent_at - origin + 500) / 1_000 * 1_000
+    let fresh = ArrivalGroup { first_sent: sent, first_arrived: arrived, last_sent: sent, last_arrived: arrived }
+    let .Some(g) = a.current else {
+        a.current = .Some(fresh)
+        return .None
+    }
+    match group_fit(g, sent, arrived) {
+        .Skip => { return .None }
+        .Yes => {
+            g.last_sent = std.num.max(g.last_sent, sent)
+            g.last_arrived = std.num.max(g.last_arrived, arrived)
+            a.current = .Some(g)
+            return .None
+        }
+        .New => { }
+    }
+    let before = a.before
+    a.before = .Some(g)
+    a.current = .Some(fresh)
+    let .Some(b) = before else { return .None }
+    .Some(GroupDelta { send: g.last_sent - b.last_sent, arrival: g.last_arrived - b.last_arrived, at: g.last_arrived })
+}
+
+// Trendline: the slope of the queueing delay over the last groups.
+
+priv const TREND_WINDOW: u64 = 20
+priv const TREND_SMOOTHING: f64 = 0.9
+priv const TREND_GAIN: f64 = 4.0
+/// Overuse must last this long to count.
+priv const TREND_OVERUSE_TIME: i64 = 10_000
+
+priv struct Trendline {
+    zero: Option<i64> = .None
+    /// Arrival time and smoothed delay in ms, by arrival time.
+    history: Vec<(f64, f64)>
+    count: u64 = 0
+    delay: f64 = 0.0
+    smoothed: f64 = 0.0
+    /// Slopes beyond this are over- or underuse. Adapts to how much the delay varies.
+    threshold: f64 = 12.5
+    threshold_at: Option<i64> = .None
+    previous: f64 = 0.0
+    /// How often and how long the slope has been too steep.
+    over_count: u64 = 0
+    over_time: i64 = 0
+    usage: LinkUsage = .Normal
+}
+
+priv fn trend_ms(us: i64) -> f64 { us.to_f64() / 1_000_000.0 * 1_000.0 }
+
+priv fn trend_add(mut t: Trendline, d: GroupDelta) {
+    let zero = t.zero ?? d.at
+    t.zero = .Some(zero)
+    let first = t.history.len() == 0
+    t.count = std.num.min(t.count + 1, 1_000)
+    t.delay += trend_ms(d.arrival) - trend_ms(d.send)
+    t.smoothed = t.smoothed * TREND_SMOOTHING + (1.0 - TREND_SMOOTHING) * t.delay
+    let x = trend_ms(d.at - zero)
+    let i = t.history.len()
+    while i > 0 {
+        let (other, _) = t.history[i - 1]
+        if other <= x { break }
+        i -= 1
+    }
+    let _ = try t.history.insert_copy(i, (x, t.smoothed))
+    if first { return }
+    let len = t.history.len()
+    if len > TREND_WINDOW { t.history.drop_front(len - TREND_WINDOW) }
+    if t.history.len() == TREND_WINDOW { t.detect(t.slope() ?? t.previous, d) }
+}
+
+/// Linear regression.
+priv fn Trendline.slope(t: Trendline) -> Option<f64> {
+    let n = t.history.len().to_f64()
+    let sum_x = 0.0
+    let sum_y = 0.0
+    for (x, y) in t.history {
+        sum_x += x
+        sum_y += y
+    }
+    let avg_x = sum_x / n
+    let avg_y = sum_y / n
+    let up = 0.0
+    let down = 0.0
+    for (x, y) in t.history {
+        up += (x - avg_x) * (y - avg_y)
+        down += (x - avg_x) * (x - avg_x)
+    }
+    if down == 0.0 { .None } else { .Some(up / down) }
+}
+
+priv fn Trendline.detect(mut t: Trendline, slope: f64, d: GroupDelta) {
+    let trend = std.num.min(t.count, 60).to_f64() * slope * TREND_GAIN
+    if trend > t.threshold {
+        // At first assume that half of the time since the last group was too much.
+        t.over_time = if t.over_count == 0 { d.send / 2 } else { t.over_time + d.send }
+        t.over_count += 1
+        if t.over_time > TREND_OVERUSE_TIME && t.over_count > 1 && slope > t.previous {
+            t.over_count = 0
+            t.usage = .Over
+        }
+    } else {
+        t.over_count = 0
+        t.usage = if trend < -t.threshold { .Under } else { .Normal }
+    }
+    t.previous = slope
+    t.adapt(trend.abs(), d.at)
+}
+
+priv fn Trendline.adapt(mut t: Trendline, trend: f64, at: i64) {
+    let last = t.threshold_at ?? at
+    t.threshold_at = .Some(at)
+    // Not for big jumps, as when the capacity falls suddenly.
+    if trend > t.threshold + 15.0 { return }
+    let k = if trend < t.threshold { 0.039 } else { 0.0087 }
+    let passed = if at > last { ((at - last) / 1_000).to_f64() } else { 0.0 }
+    t.threshold = (t.threshold + k * (trend - t.threshold) * passed.min(100.0)).clamp(6.0, 600.0)
+}
+
+/// Moving average with standard deviation.
+@derive(Copy)
+priv struct MovingStats {
+    weight: f64
+    average: Option<f64> = .None
+    variance: f64 = 0.0
+}
+
+priv fn MovingStats.add(mut m: MovingStats, value: f64) {
+    let .Some(average) = m.average else {
+        m.average = .Some(value)
+        return
+    }
+    let delta = value - average
+    m.average = .Some(average + m.weight * delta)
+    m.variance = (1.0 - m.weight) * (m.variance + m.weight * (delta * delta))
+}
+
+priv fn MovingStats.clear(mut m: MovingStats) {
+    m.average = .None
+    m.variance = 0.0
+}
+
+/// How many standard deviations `value` is above the average. `None` without any spread.
+priv fn MovingStats.distance(m: MovingStats, value: f64) -> Option<f64> {
+    let .Some(average) = m.average else { return .None }
+    let deviation = m.variance.sqrt()
+    if deviation == 0.0 { .None } else { .Some((value - average) / deviation) }
+}
+
+priv fn MovingStats.is_near(m: MovingStats, value: f64) -> bool {
+    let .Some(average) = m.average else { return false }
+    let deviation = m.variance.sqrt()
+    average - deviation * 3.0 <= value && value <= average + deviation * 3.0
+}
+
+// Rate control: grow slowly, fall at once.
+
+@derive(Copy, Eq)
+priv enum RateState {
+    Increase
+    Hold
+    Decrease
+}
+
+priv const RATE_BACKOFF: f64 = 0.1
+
+priv struct RateControl {
+    state: RateState = .Increase
+    estimate: f64
+    min: f64
+    max: f64
+    /// Arrival rate while decreasing: about the capacity.
+    capacity: MovingStats = MovingStats { weight: 0.95 }
+    changed_at: Option<u64> = .None
+    /// In seconds.
+    rtt: Option<f64> = .None
+}
+
+priv fn rate_state_after(s: RateState, usage: LinkUsage) -> RateState {
+    match usage {
+        .Over => .Decrease
+        .Under => .Hold
+        .Normal => if s == .Decrease { .Hold } else { .Increase }
+    }
+}
+
+priv fn rate_update(mut r: RateControl, usage: LinkUsage, arriving: f64, rtt: Option<f64>, now: u64) {
+    if rtt.is_some() { r.rtt = rtt }
+    r.state = rate_state_after(r.state, usage)
+    match r.state {
+        .Increase => { r.increase(arriving, now) }
+        .Decrease => {
+            if r.capacity.distance(arriving) is .Some(d) && d < -3.0 { r.capacity.clear() }
+            r.capacity.add(arriving)
+            if r.may_reduce(arriving, now) {
+                r.state = .Hold
+                r.set((arriving * 0.85).min(r.estimate), now)
+            }
+        }
+        .Hold => { }
+    }
+}
+
+/// Once per round trip, or at once when far too little arrives.
+priv fn RateControl.may_reduce(r: RateControl, arriving: f64, now: u64) -> bool {
+    let .Some(changed) = r.changed_at else { return true }
+    let interval = (r.rtt ?? RATE_BACKOFF).clamp(0.01, 0.2) * 1_000_000.0
+    less(now, changed).to_f64() >= interval || arriving < r.estimate * 0.5
+}
+
+priv fn RateControl.increase(mut r: RateControl, arriving: f64, now: u64) {
+    let limit = arriving * 1.5 + 10_000.0
+    if r.estimate >= limit {
+        r.changed_at = .Some(now)
+        return
+    }
+    if r.capacity.distance(arriving) is .Some(d) && d > 3.0 { r.capacity.clear() }
+    let passed = less(now, r.changed_at ?? now).to_f64() / 1_000_000.0
+    let step = if r.capacity.is_near(arriving) {
+        // Near the capacity: about half a packet per round trip.
+        let response = (r.rtt ?? 0.0) + RATE_BACKOFF
+        0.5 * (passed / response).min(1.0) * r.packet_size()
+    } else {
+        ((1.08f64).pow(passed.min(1.0)) - 1.0) * r.estimate
+    }
+    r.set((arriving * 1.5).min(r.estimate + step.max(1_000.0)), now)
+}
+
+priv fn RateControl.set(mut r: RateControl, rate: f64, now: u64) {
+    r.estimate = rate.clamp(r.min, r.max)
+    r.changed_at = .Some(now)
+}
+
+/// Bits in a packet if this were video with 30 frames a second.
+priv fn RateControl.packet_size(r: RateControl) -> f64 {
+    let frame = r.estimate / 30.0
+    frame / (frame / (1_200.0 / 8.0)).ceil()
+}
+
+// Delay control: the three above together.
+
+priv const DELAY_UPDATE: u64 = 25_000
+priv const DELAY_MAX_GAP: u64 = 500_000
+
+pub struct DelayControl {
+    priv groups: ArrivalGroups
+    priv trend: Trendline
+    priv rate: RateControl
+    /// Smoothed round trip time in seconds.
+    priv rtt: MovingStats = MovingStats { weight: 0.125 }
+    priv next_at: u64 = 0
+    priv report_at: Option<u64> = .None
+}
+
+pub fn DelayControl.new(initial: f64) -> DelayControl {
+    DelayControl {
+        groups: ArrivalGroups {},
+        trend: Trendline { history: Vec.with_capacity<(f64, f64)>(TREND_WINDOW + 1) },
+        rate: RateControl { estimate: initial, min: 40_000.0, max: 10_000_000_000.0 },
+    }
+}
+
+/// Takes in a report. `acked` are the packets that arrived, in order of arrival, `arriving` the
+/// rate at which they do, `probed` the result of a probe.
+pub fn DelayControl.update(mut c: DelayControl, acked: Vec<SentPacket>, arriving: Option<f64>, probed: Option<f64>, now: u64) {
+    let max_rtt: u64 = 0
+    for p in acked {
+        let .Some(arrived) = p.arrived_at else { continue }
+        max_rtt = std.num.max(max_rtt, less(p.heard_at, p.sent_at))
+        if groups_add(mut c.groups, p.sent_at.to_i64(), arrived.to_i64()) is .Some(d) { trend_add(mut c.trend, d) }
+    }
+    if acked.len() > 0 { c.rtt.add(max_rtt.to_f64() / 1_000_000.0) }
+    if probed is .Some(rate) {
+        // The queue a probe causes must not count against it.
+        c.rate.set(rate, now)
+        c.next_at = now + DELAY_UPDATE
+    } else {
+        c.apply(arriving, now)
+    }
+    c.report_at = .Some(now)
+}
+
+priv fn DelayControl.apply(mut c: DelayControl, arriving: Option<f64>, now: u64) {
+    if arriving is .Some(rate) { rate_update(mut c.rate, c.trend.usage, rate, c.rtt.average, now) }
+    c.next_at = now + DELAY_UPDATE
+}
+
+pub fn DelayControl.next_timeout(c: DelayControl) -> u64 { c.next_at }
+
+/// Goes on with the last findings while reports are fresh.
+pub fn DelayControl.handle(mut c: DelayControl, arriving: Option<f64>, now: u64) {
+    let rtt = if c.rtt.average is .Some(s) { (s * 1_000_000.0).round().to_u64() } else { DELAY_MAX_GAP }
+    let fresh = if c.report_at is .Some(at) {
+        less(now, at) <= std.num.min(if c.rtt.average.is_some() { rtt * 2 } else { DELAY_MAX_GAP }, DELAY_UPDATE * 2)
+    } else {
+        false
+    }
+    if fresh { c.apply(arriving, now) } else { c.next_at = now + std.num.min(rtt, DELAY_UPDATE) }
+}
+
+pub fn DelayControl.estimate(c: DelayControl) -> f64 { c.rate.estimate }
+
+/// A queue is growing in the network.
+pub fn DelayControl.is_overusing(c: DelayControl) -> bool { c.trend.usage == .Over }

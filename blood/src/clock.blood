@@ -1,0 +1,5 @@
+/// Time.
+namespace mk
+
+/// Microseconds on a clock that never goes back. The unit of every time in the server.
+@inline pub fn mk.now_us() -> u64 { std.perf.now_ns() / 1000 }

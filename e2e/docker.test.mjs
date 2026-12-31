@@ -10,6 +10,7 @@ import { MeetKitServer } from "@meetkit/server";
 import { freePort, join, startApp, startBrowser, temporaryFolder, until } from "./harness.mjs";
 
 const docker = async (...args) => (await promisify(execFile)("docker", args)).stdout.trim();
+const image = process.env.MEETKIT_TEST_IMAGE ?? "meetkit:dev";
 let app, chrome, edge;
 before(async () => {
   [app, chrome, edge] = await Promise.all([startApp(), startBrowser("chrome"), startBrowser("msedge")]);
@@ -20,7 +21,7 @@ async function container(publish, env) {
   const http = await freePort();
   const settings = Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
   const ports = [`127.0.0.1:${http}:7880`, ...publish].flatMap((p) => ["-p", p]);
-  const id = await docker("run", "-d", ...ports, ...settings, "meetkit:dev", "--dev");
+  const id = await docker("run", "-d", ...ports, ...settings, image, "--dev");
   const url = `http://127.0.0.1:${http}`;
   await until("the container", async () => (await fetch(`${url}/healthz`).catch(() => null))?.ok);
   return { id, url, remove: () => docker("rm", "-f", id) };

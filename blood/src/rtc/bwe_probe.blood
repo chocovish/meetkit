@@ -1,0 +1,86 @@
+/// Bandwidth probes: short bursts at a chosen rate, whose spacing on arrival shows what the network
+/// can carry.
+namespace mk.rtc
+
+/// The biggest empty padding packet.
+pub const MAX_BLANK_PADDING: u64 = 240
+
+@derive(Copy, Eq)
+pub enum ProbeKind {
+    Initial
+    Exponential
+    Allocation { in_alr: bool }
+    PeriodicAlr
+    LargeDrop
+    Stagnant
+}
+
+/// Whether it started while the application sent less than it could.
+pub fn ProbeKind.is_alr(k: ProbeKind) -> bool {
+    match k {
+        .PeriodicAlr => true
+        .Allocation { in_alr } => in_alr
+        _ => false
+    }
+}
+
+/// What to send for one probe. It is over once both `target_bytes` and `min_packets` are sent.
+@derive(Copy)
+pub struct ProbePlan {
+    pub cluster: u32
+    /// Bits per second.
+    pub rate: f64
+    pub kind: ProbeKind
+    pub duration: u64 = 15_000
+    pub min_packets: u64 = 5
+    /// Least time between two bursts of padding.
+    pub min_delta: u64 = 2_000
+}
+
+pub fn ProbePlan.target_bytes(p: ProbePlan) -> u64 { bytes_in(p.rate, p.duration) }
+
+/// A probe being sent.
+@derive(Copy)
+pub struct ProbeRun {
+    pub plan: ProbePlan
+    pub bytes: u64 = 0
+    pub packets: u64 = 0
+    pub started_at: Option<u64> = .None
+    pub last_padding_at: Option<u64> = .None
+}
+
+/// When the next packet fits the rate. 0 before the start.
+pub fn ProbeRun.next_time(r: ProbeRun) -> u64 {
+    let .Some(started) = r.started_at else { return 0 }
+    if r.plan.rate <= 0.0 { return NEVER }
+    std.num.max(later(started, time_for(r.bytes, r.plan.rate)), r.padding_from())
+}
+
+priv fn ProbeRun.padding_from(r: ProbeRun) -> u64 {
+    if r.last_padding_at is .Some(at) { at + r.plan.min_delta } else { 0 }
+}
+
+pub fn ProbeRun.is_complete(r: ProbeRun) -> bool {
+    r.started_at.is_some() && r.bytes >= r.plan.target_bytes() && r.packets >= r.plan.min_packets
+}
+
+/// How much padding to send now, if any is due.
+pub fn ProbeRun.take_padding(mut r: ProbeRun, now: u64) -> Option<u64> {
+    if r.started_at.is_none() { r.started_at = .Some(now) }
+    if now < r.next_time() || now < r.padding_from() { return .None }
+    if r.last_padding_at is .Some(at) && at >= now { return .None }
+    r.last_padding_at = .Some(now)
+    let burst = std.num.max(bytes_in(r.plan.rate, r.plan.min_delta), MAX_BLANK_PADDING)
+    let target = r.plan.target_bytes()
+    let left = if target > r.bytes { target - r.bytes } else { 0 }
+    // At low rates one packet may be all the bytes: go on until there are enough packets.
+    let size = if left == 0 && r.packets < r.plan.min_packets { MAX_BLANK_PADDING } else { std.num.min(left, burst) }
+    if size == 0 { .None } else { .Some(size) }
+}
+
+/// Counts any packet sent while the probe is active, media too.
+pub fn ProbeRun.record(mut r: ProbeRun, bytes: u64, now: u64) {
+    if r.started_at.is_none() { r.started_at = .Some(now) }
+    r.bytes += bytes
+    r.packets += 1
+}

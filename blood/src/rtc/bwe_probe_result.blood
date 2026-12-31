@@ -1,0 +1,117 @@
+/// What the reports about probe packets say of the capacity.
+namespace mk.rtc
+
+priv const PROBE_MAX_ACTIVE: u64 = 20
+priv const PROBE_STALE: u64 = 5_000_000
+/// Longest time between the first and the last packet.
+priv const PROBE_MAX_INTERVAL: u64 = 1_000_000
+
+/// The packets of one probe that arrived. Lost ones don't matter here.
+@derive(Copy)
+priv struct ProbeTally {
+    plan: ProbePlan
+    created_at: u64
+    /// When to forget it.
+    until: u64 = NEVER
+    first_sent: u64 = NEVER
+    last_sent: u64 = 0
+    last_sent_size: u64 = 0
+    first_arrived: u64 = NEVER
+    last_arrived: u64 = 0
+    first_arrived_size: u64 = 0
+    bytes: u64 = 0
+    packets: u64 = 0
+}
+
+pub struct ProbeEstimator {
+    priv tallies: Vec<ProbeTally>
+    /// Clusters touched by the current report, the last one last.
+    priv touched: Vec<u32>
+}
+
+pub fn ProbeEstimator.new() -> ProbeEstimator { ProbeEstimator { tallies: Vec.new(), touched: Vec.new() } }
+
+/// False when too many probes are going on.
+pub fn ProbeEstimator.start(mut e: ProbeEstimator, plan: ProbePlan, now: u64) -> bool {
+    if e.tallies.len() >= PROBE_MAX_ACTIVE {
+        e.tallies.retain({ t => less(now, t.created_at) < PROBE_STALE })
+        if e.tallies.len() >= PROBE_MAX_ACTIVE { return false }
+    }
+    e.tallies.push(ProbeTally { plan: plan, created_at: now })
+    true
+}
+
+priv fn ProbeEstimator.find(e: ProbeEstimator, cluster: u32) -> Option<u64> {
+    for i in 0..e.tallies.len() {
+        if e.tallies[i].plan.cluster == cluster { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes in a report. Fills `results` with the rates measured, the latest last.
+pub fn ProbeEstimator.update(mut e: ProbeEstimator, records: Vec<SentPacket>, mut results: Vec<(ProbePlan, f64)>) {
+    e.touched.clear()
+    results.clear()
+    for r in records {
+        let .Some(cluster) = r.cluster else { continue }
+        let .Some(arrived) = r.arrived_at else { continue }
+        let .Some(i) = e.find(cluster) else { continue }
+        let t = e.tallies[i]
+        let size = r.size.to_u64()
+        t.first_sent = std.num.min(t.first_sent, r.sent_at)
+        if r.sent_at >= t.last_sent {
+            t.last_sent = r.sent_at
+            t.last_sent_size = size
+        }
+        if arrived <= t.first_arrived {
+            t.first_arrived = arrived
+            t.first_arrived_size = size
+        }
+        t.last_arrived = std.num.max(t.last_arrived, arrived)
+        t.bytes += size
+        t.packets += 1
+        e.tallies[i] = t
+        e.touched.retain({ c => c != cluster })
+        e.touched.push(cluster)
+    }
+    for cluster in e.touched {
+        if e.find(cluster) is .Some(i) && e.tallies[i].rate() is .Some(rate) { results.push((e.tallies[i].plan, rate)) }
+    }
+}
+
+/// The probe is sent. Reports are awaited for another second.
+pub fn ProbeEstimator.end(mut e: ProbeEstimator, cluster: u32, now: u64) {
+    if e.find(cluster) is .Some(i) { e.tallies[i].until = now + 1_000_000 }
+}
+
+pub fn ProbeEstimator.next_timeout(e: ProbeEstimator) -> u64 {
+    let at = NEVER
+    for t in e.tallies { at = std.num.min(at, t.until) }
+    at
+}
+
+pub fn ProbeEstimator.handle(mut e: ProbeEstimator, now: u64) {
+    if e.next_timeout() > now { return }
+    e.tallies.retain({ t => now < t.until })
+}
+
+pub fn ProbeEstimator.clear(mut e: ProbeEstimator) { e.tallies.clear() }
+
+/// The rate the probe shows, if enough of it arrived in a sensible time.
+priv fn ProbeTally.rate(t: ProbeTally) -> Option<f64> {
+    if t.packets < 4 || t.packets < (t.plan.min_packets.to_f64() * 0.8).to_u64() { return .None }
+    if t.bytes < (t.plan.target_bytes().to_f64() * 0.8).to_u64() { return .None }
+    let sending = less(t.last_sent, t.first_sent)
+    let arriving = less(t.last_arrived, t.first_arrived)
+    if sending == 0 || sending > PROBE_MAX_INTERVAL || arriving == 0 || arriving > PROBE_MAX_INTERVAL { return .None }
+    // The last packet sent and the first that arrived took no part of the time.
+    let sent = less(t.bytes, t.last_sent_size)
+    let arrived = less(t.bytes, t.first_arrived_size)
+    if sent == 0 || arrived == 0 { return .None }
+    let send_rate = rate_of(sent, sending)
+    let arrive_rate = rate_of(arrived, arriving)
+    if arrive_rate / send_rate > 2.0 { return .None }
+    // Slower on arrival: that is the capacity. Stay a little below.
+    if arrive_rate < send_rate * 0.9 { return .Some(arrive_rate * 0.95) }
+    .Some(send_rate.min(arrive_rate))
+}

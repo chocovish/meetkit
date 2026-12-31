@@ -1,0 +1,1277 @@
+/// The wire formats against the vectors of their RFCs and of str0m's own tests, and against
+/// damaged input.
+namespace mk.rtc
+
+/// Spaces are only there for the reader.
+priv fn hex(s: str) -> Vec<u8> fails { std.Malformed } { std.text.from_hex(std.text.replace(s, " ", ""))? }
+
+priv fn bytes_of(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    b.push_bytes(d)
+    b
+}
+
+/// A small generator, so damaged input is the same in every run.
+priv struct Dice { state: u64 }
+
+priv fn Dice.next(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (d.state >> 33) % below
+}
+
+/// Calls `read` with every truncation of `good` and with thousands of damaged copies. It passes if
+/// nothing traps.
+priv fn survives(good: [u8], read: |[u8]|) {
+    for n in 0..good.len() + 1 { read(good[0..n]) }
+    let dice = Dice { state: good.len() }
+    let bad = std.bytes.Bytes.with_capacity(good.len() + 8)
+    for _ in 0..3_000 {
+        bad.clear()
+        bad.push_bytes(good)
+        for _ in 0..1 + dice.next(6) {
+            let at = dice.next(bad.len())
+            let value = match dice.next(4) {
+                0 => 0u8
+                1 => 255u8
+                2 => bad.byte(at) ^ (1u8 << dice.next(8).to_u8())
+                _ => dice.next(256).to_u8()
+            }
+            bad.set(at, value)
+        }
+        if dice.next(4) == 0 { bad.truncate(dice.next(bad.len() + 1)) }
+        read(bad.view_of())
+    }
+}
+
+// STUN
+
+priv const CHROME_CHECK: str = "000100502112a4426a756331357578556e6747630006000970394b413a53514174000000c05700040001000a802a00086eeec6e97d18395c00250000002400046e7f1eff000800145d0425a0207ab1e054102299aaf9839ca076c6d580280004360e219f"
+
+test "a check from Chrome" {
+    let d = hex(CHROME_CHECK)?
+    let .Some(m) = parse_stun(d) else { fail std.NotFound {} }
+    assert m.kind == .Request
+    assert std.bytes.eq(m.transaction, d[8..20])
+    assert m.priority == .Some(0x6e7f_1eff)
+    assert m.use_candidate
+    assert m.controlling == .Some(0x6eee_c6e9_7d18_395c)
+    assert m.controlled is .None
+    assert m.mapped is .None
+    assert m.error is .None
+    let .Some(theirs) = m.remote_ufrag(d) else { fail std.NotFound {} }
+    assert std.bytes.eq(theirs, "SQAt")
+    assert stun_local_ufrag(d) == .Some("p9KA")
+    assert m.check_integrity(d, "xJcE9AQAR7kczUDVOXRUCl")
+    assert !m.check_integrity(d, "xJcE9AQAR7kczUDVOXRUCm")
+    assert !m.check_integrity(d, "")
+    assert stun_fingerprint_ok(d)
+    d[30] ^= 1
+    let .Some(changed) = parse_stun(d) else { fail std.NotFound {} }
+    assert !changed.check_integrity(d, "xJcE9AQAR7kczUDVOXRUCl")
+    assert !stun_fingerprint_ok(d)
+}
+
+test "a check is written the way it is read" {
+    let id: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    for controlling in [true, false] {
+        for nominate in [true, false] {
+            let out = bytes_of("xy")
+            write_stun_check(mut out, id, "their:ours!", "secret", 77, controlling, 0x0102_0304_0506_0708, nominate)
+            let d = out.view_range(2, out.len())
+            let .Some(m) = parse_stun(d) else { fail std.NotFound {} }
+            assert m.kind == .Request
+            assert std.bytes.eq(m.transaction, id)
+            assert m.priority == .Some(77)
+            assert m.use_candidate == nominate
+            assert (m.controlling is .Some(_)) == controlling
+            assert (if controlling { m.controlling } else { m.controlled }) == .Some(0x0102_0304_0506_0708)
+            assert stun_local_ufrag(d) == .Some("their")
+            assert m.check_integrity(d, "secret")
+            assert !m.check_integrity(d, "secre")
+            assert stun_fingerprint_ok(d)
+            // Header, username with padding, role, priority, maybe nomination, integrity, fingerprint.
+            assert d.len() == 20 + 16 + 12 + 8 + (if nominate { 4 } else { 0 }) + 24 + 8
+        }
+    }
+}
+
+test "answers carry the address they went to" {
+    let id: [u8; 12] = [9; 12]
+    for text in ["203.0.113.7", "2001:db8::17", "::1", "0.0.0.0"] {
+        let addr = std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse(text)?, 50_123)
+        let out = std.bytes.Bytes.new()
+        write_stun_success(mut out, id, addr, "pw")
+        let .Some(m) = parse_stun(out.view_of()) else { fail std.NotFound {} }
+        assert m.kind == .Success
+        assert m.mapped == .Some(addr)
+        assert m.check_integrity(out.view_of(), "pw")
+        assert stun_fingerprint_ok(out.view_of())
+        assert stun_local_ufrag(out.view_of()) is .None
+    }
+    let v4 = std.bytes.Bytes.new()
+    write_stun_success(mut v4, id, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), 32_853), "pw")
+    // RFC 5769, 2.2.
+    assert std.bytes.eq(v4.view_range(0, 32), hex("0101002c2112a442090909090909090909090909002000080001a147e112a643")?)
+}
+
+test "role conflict, plain requests and answers without credentials" {
+    let id: [u8; 12] = [3; 12]
+    let out = std.bytes.Bytes.new()
+    write_stun_role_conflict(mut out, id, "pw")
+    let .Some(m) = parse_stun(out.view_of()) else { fail std.NotFound {} }
+    assert m.kind == .Failure
+    assert m.error == .Some(487)
+    assert m.check_integrity(out.view_of(), "pw")
+
+    let plain = std.bytes.Bytes.new()
+    write_stun_plain_request(mut plain, id)
+    assert std.bytes.eq(plain.view_range(0, 24), hex("000100082112a44203030303030303030303030380280004")?)
+    assert stun_fingerprint_ok(plain.view_of())
+    // Not a check: nobody's.
+    assert parse_stun(plain.view_of()) is .None
+
+    // What a public STUN server says.
+    let d = hex("0101000c2112a4420303030303030303030303030020000800016f2eea1286bd")?
+    let .Some(answer) = parse_stun(d) else { fail std.NotFound {} }
+    assert answer.mapped == .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([203, 0, 34, 255]), 20_028))
+    assert !answer.check_integrity(d, "pw")
+}
+
+test "what isn't STUN is refused" {
+    assert parse_stun([]) is .None
+    let good = hex(CHROME_CHECK)?
+    // Wrong magic, an odd length, a length that doesn't fit, another method.
+    let changes: [(u64, u64); 4] = [(4, 0x20), (3, 0x51), (3, 0x4c), (1, 0x03)]
+    for change in changes {
+        let d = good.clone()
+        d[change.0] = change.1.to_u8()
+        assert parse_stun(d) is .None
+    }
+    survives(good, { d =>
+        if parse_stun(d) is .Some(m) {
+            let _ = m.check_integrity(d, "xJcE9AQAR7kczUDVOXRUCl")
+            let _ = m.remote_ufrag(d)
+        }
+        let _ = stun_local_ufrag(d)
+        let _ = stun_fingerprint_ok(d)
+    })
+}
+
+// RTP
+
+test "packets are told apart by their first bytes" {
+    let long = std.bytes.Bytes.zeroed(30)
+    for first in 0..256u64 {
+        for second in [0u64, 63, 64, 72, 95, 96, 111, 191, 192, 200, 207, 223, 224, 255] {
+            long.set(0, first.to_u8())
+            long.set(1, second.to_u8())
+            let pt = second % 128
+            let want: PacketKind = if first < 2 { .Stun } else if first >= 20 && first < 64 { .Dtls }
+                else if first < 128 || first >= 192 { .Unknown } else if pt >= 64 && pt <= 95 { .Rtcp } else { .Rtp }
+            assert packet_kind(long.view_of()) == want
+        }
+    }
+    assert packet_kind([]) == .Unknown
+    assert packet_kind([0, 1, 0, 0]) == .Unknown
+    assert packet_kind([128, 200]) == .Unknown
+}
+
+test "sequence numbers are extended to the closest" {
+    assert extend_u16(.None, 0) == 0
+    assert extend_u16(.Some(0), 1) == 1
+    assert extend_u16(.Some(65_535), 0) == 65_536
+    assert extend_u16(.Some(65_500), 2) == 65_538
+    assert extend_u16(.Some(2), 1) == 1
+    assert extend_u16(.Some(65_538), 1) == 65_537
+    assert extend_u16(.Some(3), 3) == 3
+    assert extend_u16(.Some(65_500), 65_500) == 65_500
+    assert extend_u16(.Some(0), 32_769) == 18_446_744_073_709_551_615 - (65_535 - 32_769)
+    let turn: u64 = 4_294_967_296
+    assert extend_u32(.None, 0) == 0
+    assert extend_u32(.Some(0), 1) == 1
+    assert extend_u32(.Some(turn - 1), 0) == turn
+    assert extend_u32(.Some(turn - 32), 2) == turn + 2
+    assert extend_u32(.Some(2), 1) == 1
+    assert extend_u32(.Some(turn + 2), 1) == turn + 1
+    assert extend_u32(.Some(turn - 32), (turn - 32).to_u32()) == turn - 32
+    assert extend_u32(.Some(0), 2_147_483_649) == 18_446_744_073_709_551_615 - (4_294_967_295 - 2_147_483_649)
+    // Every step up to half a turn, over several turns.
+    let at: u64 = 5
+    for i in 0..400u64 {
+        let next = at + i * 81
+        assert extend_u16(.Some(at), next.to_u16()) == next
+        assert extend_u16(.Some(next), at.to_u16()) == at
+        at = next
+    }
+}
+
+test "headers are written like str0m's" {
+    let one = RtpExtIds { audio_level: 3 }
+    let two = RtpExtIds { audio_level: 15 }
+    let out = std.bytes.Bytes.new()
+    let h = RtpOut { pt: 33, seq: 47_000, timestamp: 10_000, ssrc: 44, audio_level: .Some(-42), voice_activity: .Some(false) }
+    assert write_rtp_header(mut out, h, one, "") == 20
+    assert std.bytes.eq(out.view_of(), [144, 33, 183, 152, 0, 0, 39, 16, 0, 0, 0, 44, 0xBE, 0xDE, 0, 1, 48, 42, 0, 0])
+    out.clear()
+    h.marker = true
+    h.seq = 47_001
+    h.timestamp = 12_000
+    h.audio_level = .Some(-43)
+    let _ = write_rtp_header(mut out, h, one, "")
+    assert std.bytes.eq(out.view_of(), [144, 161, 183, 153, 0, 0, 46, 224, 0, 0, 0, 44, 0xBE, 0xDE, 0, 1, 48, 43, 0, 0])
+    out.clear()
+    let _ = write_rtp_header(mut out, h, two, "")
+    assert std.bytes.eq(out.view_of(), [144, 161, 183, 153, 0, 0, 46, 224, 0, 0, 0, 44, 0x10, 0x00, 0, 1, 15, 1, 43, 0])
+    // No extension to write still means an empty extension block.
+    out.clear()
+    let _ = write_rtp_header(mut out, RtpOut { pt: 0, seq: 1, timestamp: 2, ssrc: 3, padding: true }, one, "ignored")
+    assert std.bytes.eq(out.view_of(), [176, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0xBE, 0xDE, 0, 0])
+}
+
+test "written headers are read back" {
+    let sets = [
+        RtpExtIds { audio_level: 1, transport_cc: 3, mid: 4, rid: 10, repaired_rid: 11 },
+        RtpExtIds { audio_level: 9, transport_cc: 2, mid: 1 },
+        RtpExtIds { audio_level: 14, transport_cc: 16, mid: 15 },
+        RtpExtIds { transport_cc: 5 },
+        RtpExtIds {},
+    ]
+    for ids in sets {
+        let out = bytes_of("before")
+        let h = RtpOut {
+            pt: 111, marker: true, seq: 65_535, timestamp: 4_294_967_295, ssrc: 0xdead_beef,
+            audio_level: .Some(-127), voice_activity: .Some(true), transport_cc: .Some(0xabcd),
+        }
+        let len = write_rtp_header(mut out, h, ids, "0a7")
+        assert len % 4 == 0
+        out.push_str("payload")
+        let d = out.view_range(6, out.len())
+        let .Some(r) = parse_rtp(d, ids) else { fail std.NotFound {} }
+        assert r.payload_at.to_u64() == len
+        assert r.marker && !r.padding && r.pt == 111 && r.seq == 65_535
+        assert r.timestamp == 4_294_967_295 && r.ssrc == 0xdead_beef
+        assert r.audio_level == (if ids.audio_level > 0 { .Some(-127) } else { .None })
+        assert r.voice_activity == (if ids.audio_level > 0 { .Some(true) } else { .None })
+        assert r.transport_cc == (if ids.transport_cc > 0 { .Some(0xabcd) } else { .None })
+        assert std.bytes.eq(r.mid.of(d), if ids.mid > 0 { "0a7" } else { "" })
+        assert r.rid.is_empty() && r.repaired_rid.is_empty()
+    }
+}
+
+test "headers from a browser" {
+    let ids = RtpExtIds { audio_level: 1, transport_cc: 3, mid: 4, rid: 10, repaired_rid: 11 }
+    let one: [u8; 48] = [
+        176, 111, 183, 153, 0, 0, 46, 224, 46, 87, 21, 249, 0xBE, 0xDE, 0, 4, 16, 171, 34, 254,
+        134, 208, 49, 0, 2, 66, 120, 89, 106, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
+    ]
+    let two: [u8; 52] = [
+        176, 111, 183, 153, 0, 0, 46, 224, 46, 87, 21, 249, 0x10, 0x02, 0, 5, 1, 1, 171, 2, 3,
+        254, 134, 208, 3, 2, 0, 2, 4, 3, 120, 89, 106, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
+    ]
+    let n: u64 = 0
+    for d in [bytes_of(one), bytes_of(two)] {
+        let .Some(h) = parse_rtp(d.view_of(), ids) else { fail std.NotFound {} }
+        assert !h.marker && h.padding && h.pt == 111 && h.seq == 47_001 && h.timestamp == 12_000 && h.ssrc == 777_459_193
+        assert h.audio_level == .Some(-43)
+        assert h.voice_activity == .Some(true)
+        assert h.transport_cc == .Some(2)
+        assert std.bytes.eq(h.mid.of(d.view_of()), "xYj")
+        assert h.payload_at == (if n == 0 { 32 } else { 36 })
+        assert rtp_payload_len(h, d.view_range(h.payload_at.to_u64(), d.len())) == .Some(4)
+        n += 1
+        survives(d.view_of(), { x =>
+            if parse_rtp(x, ids) is .Some(p) {
+                let _ = p.mid.of(x)
+                let _ = rtp_payload_len(p, x[p.payload_at.to_u64()..x.len()])
+            }
+        })
+    }
+}
+
+test "odd headers" {
+    let ids = RtpExtIds { audio_level: 1, mid: 4, rid: 10, repaired_rid: 11 }
+    // Two contributing sources before the payload.
+    let .Some(h) = parse_rtp(hex("82600001000000020000000300000004000000056162")?, ids) else { fail std.NotFound {} }
+    assert h.payload_at == 20
+    // Neither extension profile, a version other than 2, sources that don't fit.
+    assert parse_rtp(hex("9060000100000002000000031234000061")?, ids) is .None
+    assert parse_rtp(hex("406000010000000200000003")?, ids) is .None
+    assert parse_rtp(hex("836000010000000200000003000000040000")?, ids) is .None
+    // An element that doesn't fit ends the list, but what came before it counts; so does id 15.
+    let .Some(cut) = parse_rtp(hex("906000010000000200000003bede000210834061ab6162ff")?, ids) else { fail std.NotFound {} }
+    assert cut.audio_level == .Some(-3) && cut.repaired_rid.is_empty()
+    let .Some(end) = parse_rtp(hex("906000010000000200000003bede000210834061f0aa9061")?, ids) else { fail std.NotFound {} }
+    assert end.mid.len == 1 && end.rid.is_empty()
+    // More padding than payload, and an empty payload.
+    let .Some(p) = parse_rtp(hex("a06000010000000200000003")?, ids) else { fail std.NotFound {} }
+    assert rtp_payload_len(p, [1, 2, 4]) is .None
+    assert rtp_payload_len(p, [1, 2, 3]) == .Some(0)
+    assert rtp_payload_len(p, []) == .Some(0)
+}
+
+test "padding packets are whole blocks" {
+    let want: [(u64, u64); 6] = [(1, 16), (16, 16), (17, 32), (230, 240), (255, 240), (0, 16)]
+    for w in want {
+        let out = bytes_of("head")
+        write_padding(mut out, w.0)
+        assert out.len() == 4 + w.1
+        assert out.byte(out.len() - 1).to_u64() == w.1
+        for i in 4..out.len() - 1 { assert out.byte(i) == 0 }
+    }
+}
+
+test "the replay window matches a full record" {
+    for start in [0u64, 65_500, 18_446_744_073_709_541_615] {
+        let w = ReplayWindow.starting(start)
+        let seen: Vec<u64> = [start]
+        let max = start
+        let steps: [i64; 12] = [1, 63, -1, 64, -64, 65, -127, -128, 127, 128, 129, 0]
+        for round in 0..240u64 {
+            let step = steps[round % 12]
+            let seq = if step < 0 {
+                let back = (0 - step).to_u64()
+                if back > max { 0 } else { max - back }
+            } else if max > 18_446_744_073_709_551_615 - step.to_u64() {
+                18_446_744_073_709_551_615
+            } else {
+                max + step.to_u64()
+            }
+            w.add(seq)
+            seen.push(seq)
+            if seq > max { max = seq }
+            assert w.last() == max
+            for back in 0..131u64 {
+                if back > max { break }
+                assert w.accepts(max - back) == (back < 128 && !seen.contains(max - back))
+            }
+        }
+        if max < 18_446_744_073_709_551_615 { assert w.accepts(max + 1) }
+    }
+    let old = ReplayWindow.after(200)
+    for seq in 0..201u64 { assert !old.accepts(seq) }
+    old.add(203)
+    assert !old.accepts(200) && old.accepts(201) && old.accepts(202) && !old.accepts(203)
+}
+
+// SRTP
+
+test "session keys are derived as in RFC 3711" {
+    provide { mk.native.Crypto } {
+        let key = hex("e1f97a0d3e018be0d64fa32c06de4139")?
+        let salt = hex("0ec675ad498afeebb6960b3aabe6")?
+        let wants = ["c61e7a93744f39ee10734afe3ff7a087", "cebe321f6ff7716b6fd4ab49af256a156d38baa4", "30cbbc08863d8c85d49db34a9ae1"]
+        for label in 0..3u64 {
+            let want = hex(wants[label])?
+            let out = std.bytes.Bytes.zeroed(want.len())
+            derive_srtp_key(key, salt, label.to_u8(), mut out.slice_mut(0, want.len()))
+            assert std.bytes.eq(out.view_of(), want)
+        }
+    }
+}
+
+test "SRTCP of a browser with AES-CM" {
+    provide { mk.native.Crypto } {
+        let keys = hex("2cb02346b42276a672cfd143aec2d5eeddde55f0ad7bcac22666f1c6386173ed6eb25cb7d26a61a1ee2c210adae760aaa2fd67b672c41aed105f9d36")?
+        let sealed = hex("80c800063cd7cc13b7c831dcb776cd8dc26fda1d9bfc8ee6589a1a8a49289caeb264200c37d2d0a4afac6385ffc60dec7d06d4873dd3a8cc80000001b7bb526521d1e73c0fc0")?
+        let plain = hex("80c800063cd7cc13e2ee35c8604e618c26f32734000000430000140781ca00063cd7cc130110386e467532685766724d44724766346f0000")?
+        let .Some(s) = Srtp.new(SRTP_AES128_CM_SHA1_80, keys, true) else { fail std.NotFound {} }
+        s.rtcp_index = 1
+        let d = bytes_of(sealed)
+        let .Some(len) = s.unprotect_rtcp(mut d.slice_mut(0, d.len())) else { fail std.NotFound {} }
+        assert std.bytes.eq(d.view_range(0, len), plain)
+        d.truncate(len)
+        s.protect_rtcp(mut d, 0)
+        assert std.bytes.eq(d.view_of(), sealed)
+        assert s.rtcp_index == 2
+        s.close()
+    }
+}
+
+/// The packets of RFC 7714, sections 16 and 17, whose keys are session keys.
+priv fn rfc7714(key: str, rtp: str, rtcp: str, tagged: str) needs { mk.native.Crypto, std.test.Asserts } fails { std.Malformed, std.NotFound } {
+    let salt: [u8; 14] = [0; 14]
+    let _ = std.slice.copy_bytes(mut salt, "Quid pro quo")
+    let .Some(s) = srtp_from_session_keys(hex(key)?, hex(key)?, [], salt, salt) else { fail std.NotFound {} }
+    let plain_rtp = hex("8040f17b8041f8d35501a0b247616c6c696120657374206f6d6e69732064697669736120696e207061727465732074726573")?
+    let plain_rtcp = hex("81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")?
+
+    let d = bytes_of(plain_rtp)
+    s.protect_rtp(mut d, 0, 12, 0xf17b)
+    assert std.bytes.eq(d.view_of(), hex(rtp)?)
+    assert s.unprotect_rtp(mut d.slice_mut(0, d.len()), 12, 0xf17b) == .Some(plain_rtp.len())
+    assert std.bytes.eq(d.view_range(0, plain_rtp.len()), plain_rtp)
+
+    s.rtcp_index = 0x5d4
+    let c = bytes_of(plain_rtcp)
+    s.protect_rtcp(mut c, 0)
+    assert std.bytes.eq(c.view_of(), hex(rtcp)?)
+    assert s.unprotect_rtcp(mut c.slice_mut(0, c.len())) == .Some(plain_rtcp.len())
+    assert std.bytes.eq(c.view_range(0, plain_rtcp.len()), plain_rtcp)
+
+    let t = bytes_of(hex(tagged)?)
+    assert s.unprotect_rtcp(mut t.slice_mut(0, t.len())) == .Some(plain_rtcp.len())
+    assert std.bytes.eq(t.view_range(0, plain_rtcp.len()), plain_rtcp)
+    t.set(20, t.byte(20) ^ 1)
+    assert s.unprotect_rtcp(mut t.slice_mut(0, t.len())) is .None
+    s.close()
+}
+
+test "AES-GCM packets of RFC 7714" {
+    provide { mk.native.Crypto } {
+        rfc7714("000102030405060708090a0b0c0d0e0f",
+            "8040f17b8041f8d35501a0b2f24de3a3fb34de6cacba861c9d7e4bcabe633bd50d294e6f42a5f47a51c7d19b36de3adf8833899d7f27beb16a9152cf765ee4390cce",
+            "81c8000d4d61727363e94885dcdab67ca727d7662f6b7e997ff5c0f76c06f32dc676a5f1730d6fda4ce09b4686303ded0bb9275bc84aa45896cf4d2fc5abf87245d9eade800005d4",
+            "81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61deadbeefdeadbeefdeadbeefdeadbeefdeadbeef841dd9683dd78ec92ae58790125f62b3000005d4")?
+        rfc7714("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "8040f17b8041f8d35501a0b232b1de78a822fe12ef9f78fa332e33aab18012389a58e2f3b50b2a0276ffae0f1ba63799b87b7aa3db36dfffd6b0f9bb7878d7a76c13",
+            "81c8000d4d617273d50ae4d1f5ce5d304ba297e47d470c282c3ece5dbffe0a50a2eaa5c1110555be8415f658c61de0476f1b6fad1d1eb30c4446839f57ff6f6cb26ac3be800005d4",
+            "81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61deadbeefdeadbeefdeadbeefdeadbeefdeadbeef91db4afbfeee5a978fab4393ed2615fe000005d4")?
+    }
+}
+
+test "both sides of a session understand each other, and nobody else" {
+    provide { mk.native.Crypto } {
+        let keys = std.bytes.Bytes.zeroed(88)
+        mk.native.Crypto.random(mut keys.slice_mut(0, 88))
+        for profile in [SRTP_AES128_CM_SHA1_80, SRTP_AEAD_AES_128_GCM, SRTP_AEAD_AES_256_GCM] {
+            let .Some(tx) = Srtp.new(profile, keys.view_of(), true) else { fail std.NotFound {} }
+            let .Some(rx) = Srtp.new(profile, keys.view_of(), true) else { fail std.NotFound {} }
+            let .Some(other) = Srtp.new(profile, keys.view_of(), false) else { fail std.NotFound {} }
+            // Across the turn of the sequence number, into a buffer that already holds something.
+            let last: Option<u64> = .None
+            for index in 65_530..65_542u64 {
+                let d = bytes_of("other packets")
+                let head = write_rtp_header(mut d, RtpOut { pt: 96, seq: index.to_u16(), timestamp: 9, ssrc: 0xabcd_1234 }, RtpExtIds { transport_cc: 3 }, "")
+                d.push_str("some video")
+                let end = d.len()
+                tx.protect_rtp(mut d, 13, head, index)
+                assert d.len() == end + (if profile == SRTP_AES128_CM_SHA1_80 { 10 } else { 16 })
+                assert !std.bytes.eq(d.view_range(13 + head, end), "some video")
+                let packet = bytes_of(d.view_range(13, d.len()))
+                let .Some(h) = parse_rtp(packet.view_of(), RtpExtIds {}) else { fail std.NotFound {} }
+                let extended = extend_u16(last, h.seq)
+                assert extended == index
+                last = .Some(extended)
+                // Another turn, the other direction, and each byte changed on its own.
+                for wrong in 0..packet.len() + 2 {
+                    let bad = packet.clone()
+                    if wrong < packet.len() { bad.set(wrong, bad.byte(wrong) ^ 0x10) }
+                    let at = if wrong == packet.len() { index + 65_536 } else { index }
+                    let opened = if wrong > packet.len() { other.unprotect_rtp(mut bad.slice_mut(0, bad.len()), head, at) }
+                        else { rx.unprotect_rtp(mut bad.slice_mut(0, bad.len()), head, at) }
+                    assert opened is .None
+                }
+                assert rx.unprotect_rtp(mut packet.slice_mut(0, packet.len()), head, index) == .Some(end - 13)
+                assert std.bytes.eq(packet.view_range(head, end - 13), "some video")
+            }
+            for n in 0..3u64 {
+                let c = bytes_of("other packets")
+                c.push_bytes(hex("81c80001010203040a0b0c0d")?)
+                tx.protect_rtcp(mut c, 13)
+                assert c.len() == 13 + 12 + (if profile == SRTP_AES128_CM_SHA1_80 { 14 } else { 20 })
+                let packet = bytes_of(c.view_range(13, c.len()))
+                for wrong in 0..packet.len() {
+                    let bad = packet.clone()
+                    bad.set(wrong, bad.byte(wrong) ^ 0x10)
+                    assert rx.unprotect_rtcp(mut bad.slice_mut(0, bad.len())) is .None
+                }
+                assert rx.unprotect_rtcp(mut packet.slice_mut(0, packet.len())) == .Some(12)
+                assert std.bytes.eq(packet.view_range(0, 12), hex("81c80001010203040a0b0c0d")?)
+                assert tx.rtcp_index.to_u64() == n + 1
+            }
+            for len in 0..40u64 {
+                let short = std.bytes.Bytes.zeroed(len)
+                assert rx.unprotect_rtp(mut short.slice_mut(0, len), 12, 0) is .None
+                assert rx.unprotect_rtcp(mut short.slice_mut(0, len)) is .None
+            }
+            tx.close()
+            rx.close()
+            other.close()
+            other.close()
+        }
+        assert Srtp.new(0, keys.view_of(), true) is .None
+        assert Srtp.new(SRTP_AEAD_AES_256_GCM, keys.view_range(0, 87), true) is .None
+    }
+}
+
+// RTCP
+
+priv fn all_rtcp(data: [u8]) -> Vec<Rtcp> {
+    let out: Vec<Rtcp> = []
+    let r = RtcpReader.new()
+    while r.next(data) is .Some(x) { out.push(x) }
+    out
+}
+
+priv fn block(ssrc: u32) -> ReceptionReport {
+    ReceptionReport { ssrc, fraction_lost: 3, packets_lost: 1_234, max_seq: 4_000, jitter: 5, last_sr: 12, last_sr_delay: 1 }
+}
+
+test "reports" {
+    let out = std.bytes.Bytes.new()
+    write_sender_report(mut out, 1, 0x0102_0304_0506_0708, 9, 5, 6, [block(2), block(3)])
+    write_receiver_report(mut out, 42, [block(4)])
+    write_receiver_report(mut out, 43, [])
+    assert std.bytes.eq(out.view_of(), hex("82c80012000000010102030405060708000000090000000500000006 00000002030004d200000fa0000000050000000c00000001 00000003030004d200000fa0000000050000000c00000001 81c900070000002a00000004030004d200000fa0000000050000000c00000001 80c900010000002b")?)
+    let got = all_rtcp(out.view_of())
+    assert got.len() == 4
+    assert got[0] is .SenderReport { ssrc: 1, ntp: 0x0102_0304_0506_0708, rtp_time: 9, packets: 5, octets: 6 }
+    for i in 1..4u64 {
+        let .Report { from, block: b } = got[i] else { fail std.NotFound {} }
+        assert from == (if i == 3 { 42 } else { 1 })
+        assert b == block((i + 1).to_u32())
+    }
+
+    // More than one packet can carry.
+    let many: Vec<ReceptionReport> = []
+    for i in 0..70u32 { many.push(block(i)) }
+    for sender in [true, false] {
+        out.clear()
+        if sender { write_sender_report(mut out, 1, 2, 3, 4, 5, many) } else { write_receiver_report(mut out, 1, many) }
+        let next: u32 = 0
+        for x in all_rtcp(out.view_of()) {
+            if x is .Report { from: _, block: b } {
+                assert b.ssrc == next
+                next += 1
+            }
+        }
+        assert next == 70
+    }
+}
+
+test "requests, goodbyes and clocks" {
+    let out = std.bytes.Bytes.new()
+    write_sdes(mut out, 7, "abcdef")
+    write_sdes(mut out, 7, "abc")
+    write_pli(mut out, 1, 2)
+    write_fir(mut out, 1, 3, 9)
+    write_bye(mut out, 4)
+    write_reference_time(mut out, 1, 0x0102_0304_0506_0708)
+    write_dlrr(mut out, 1, [DlrrItem { ssrc: 5, last_rr: 6, delay: 7 }, DlrrItem { ssrc: 8, last_rr: 9, delay: 10 }])
+    assert std.bytes.eq(out.view_of(), hex("81ca0004000000070106616263646566 00000000 81ca0003000000070103616263000000 81ce00020000000100000002 84ce000400000001000000030000000309000000 81cb000100000004 80cf000400000001040000020102030405060708 80cf0008000000010500000600000005000000060000000700000008000000090000000a")?)
+    let got = all_rtcp(out.view_of())
+    assert got.len() == 6
+    assert got[0] is .Pli { from: 1, ssrc: 2 }
+    assert got[1] is .Fir { from: 1, ssrc: 3 }
+    assert got[2] is .Bye { ssrc: 4 }
+    assert got[3] is .ReferenceTime { from: 1, ntp: 0x0102_0304_0506_0708 }
+    assert got[4] is .Dlrr { ssrc: 5, last_rr: 6, delay: 7 }
+    assert got[5] is .Dlrr { ssrc: 8, last_rr: 9, delay: 10 }
+}
+
+test "lost packets are asked for" {
+    let n = NackSeqs { pid: 65_436, blp: 0b1000_0000_0000_1001 }
+    let seqs: Vec<u64> = []
+    while n.next() is .Some(seq) { seqs.push(extend_u16(.Some(196_618), seq)) }
+    assert seqs == [196_508, 196_509, 196_512, 196_524]
+
+    let dice = Dice { state: 4 }
+    for round in 0..40u64 {
+        let missing: Vec<u64> = []
+        let seq: u64 = 65_000
+        for _ in 0..round * 5 {
+            seq += 1 + dice.next(if round % 2 == 0 { 40 } else { 3 })
+            missing.push(seq)
+        }
+        let out = std.bytes.Bytes.new()
+        write_nack(mut out, 1, 2, missing)
+        assert out.len() % 4 == 0
+        let got: Vec<u64> = []
+        let last: Option<u64> = .Some(65_000)
+        for x in all_rtcp(out.view_of()) {
+            let .Nack { from: 1, ssrc: 2, pid, blp } = x else { fail std.NotFound {} }
+            let items = NackSeqs { pid, blp }
+            while items.next() is .Some(s) {
+                last = .Some(extend_u16(last, s))
+                got.push(last ?? 0)
+            }
+        }
+        assert got == missing
+    }
+}
+
+test "odd RTCP" {
+    let bad = [
+        "85c90000", "bfca364a", "a6ca0002da36d6dea0029200fb",
+        "97cb002858ecd913523e495470fc454e26482b0415885a1d59465ac495a83601391080083",
+        "8fcd00088f5dd05dc90483838303008f018f008f00508fe7e7008fb5ca008fecf200ee15",
+    ]
+    for text in bad {
+        let whole = if text.len() % 2 == 0 { text.clone() } else { "${text}0" }
+        let _ = all_rtcp(hex(whole)?)
+    }
+    // Padding is not content: this receiver report has room for a block, but it is padding.
+    let padded = hex("a1c900070000002a 0000000000000000000000000000000000000000 00000018 81cb000100000004")?
+    let got = all_rtcp(padded)
+    assert got.len() == 1
+    assert got[0] is .Bye { ssrc: 4 }
+    // An unknown extended block, then a clock.
+    let xr = all_rtcp(hex("80cf0006000000010700000100000000040000020000000000000001")?)
+    assert xr.len() == 1
+    assert xr[0] is .ReferenceTime { from: 1, ntp: 1 }
+
+    let out = std.bytes.Bytes.new()
+    write_sender_report(mut out, 1, 2, 9, 5, 6, [block(2), block(3)])
+    write_nack(mut out, 1, 2, [3, 4, 5, 90])
+    write_dlrr(mut out, 1, [DlrrItem { ssrc: 5, last_rr: 6, delay: 7 }])
+    write_fir(mut out, 1, 3, 9)
+    let t = TwccReceiver.new()
+    for i in 0..40u64 { t.add((i * i).to_u16(), i * 9_000 * (i % 9)) }
+    assert t.write_report(mut out, 1, 2, 1_000)
+    write_bye(mut out, 4)
+    survives(out.view_of(), { d =>
+        for x in all_rtcp(d) {
+            if x is .Twcc { feedback } {
+                let a = feedback.arrivals(feedback.start(.None))
+                let n: u64 = 0
+                while a.next(d) is .Some(_) { n += 1 }
+                assert n == feedback.count.to_u64()
+            }
+        }
+    })
+}
+
+/// Sequence numbers and times of the one feedback in `d`, times in ticks of 250 µs from the
+/// reference time.
+priv fn read_twcc(d: [u8]) -> Vec<(u16, Option<i64>)> fails { std.NotFound } {
+    let items = all_rtcp(d)
+    if items.len() != 1 { fail std.NotFound {} }
+    let .Twcc { feedback } = items[0] else { fail std.NotFound {} }
+    let out: Vec<(u16, Option<i64>)> = []
+    let a = feedback.arrivals(0)
+    while a.next(d) is .Some(x) {
+        out.push((x.seq, if x.arrival is .Some(t) { .Some(t / 250) } else { .None }))
+    }
+    out
+}
+
+test "transport feedback of str0m's tests" {
+    // Bytes from `padding_of_rtcp`.
+    let d = hex("afcd0006000000010000000000520003 00001911 20037c9384000003")?
+    let items = all_rtcp(d)
+    let .Twcc { feedback } = items[0] else { fail std.NotFound {} }
+    assert feedback.from == 1 && feedback.ssrc == 0 && feedback.base_seq == 82 && feedback.count == 3
+    assert feedback.reference_time == 25 && feedback.feedback_count == 17
+    assert read_twcc(d)? == [(82, .Some(0x7c)), (83, .Some(0x7c + 0x93)), (84, .Some(0x7c + 0x93 + 0x84))]
+
+    // A run, a vector of two-bit statuses, and a run of large deltas.
+    let mixed = hex("8fcd000a00000000000000000001000c 00053900 2002 d250 4003 0a0f 070118030d ffdb00200059")?
+    mixed[3] = ((mixed.len() + 3) / 4 - 1).to_u8()
+    while mixed.len() % 4 != 0 { mixed.push(0) }
+    assert read_twcc(mixed)? == [
+        (1, .Some(10)), (2, .Some(25)), (3, .Some(32)), (4, .None), (5, .Some(312)), (6, .Some(315)), (7, .Some(328)),
+        (8, .None), (9, .None), (10, .Some(291)), (11, .Some(323)), (12, .Some(412)),
+    ]
+
+    // Runs of length zero, and more statuses in a vector than the count covers.
+    let zeros = hex("8fcd0008000000010000000200010004 00000000 20002001 00002000 e1000401 90080000")?
+    assert read_twcc(zeros)? == [(1, .Some(4)), (2, .Some(404)), (3, .None), (4, .Some(412))]
+    // Numbers that turn over, and no statuses at all.
+    let turn = hex("8fcd000600000001000000020ffe0004 00000000 2004 04040404 0000")?
+    turn[12] = 0xff
+    assert read_twcc(turn)? == [(65_534, .Some(4)), (65_535, .Some(8)), (0, .Some(12)), (1, .Some(16))]
+    assert read_twcc(hex("8fcd000400000001000000020001000000000000")?)?.len() == 0
+    // A delta is missing.
+    assert all_rtcp(hex("8fcd000500000001000000020001000400000000 20030404")?).len() == 0
+}
+
+/// Notes arrivals, given in microseconds, and returns the first report's body from the base
+/// sequence number on.
+priv fn report_of(arrivals: Vec<(u64, u64)>, max: u64) -> str needs { std.test.Asserts } {
+    let t = TwccReceiver.new()
+    for a in arrivals { record_twcc(mut t, a.0, a.1) }
+    let out = std.bytes.Bytes.new()
+    assert t.write_report(mut out, 0, 0, max)
+    assert out.len() <= max
+    std.text.to_hex(bytes_of(out.view_range(12, out.len())).into_vec())
+}
+
+test "feedback is written like str0m's" {
+    let ms: u64 = 1_000
+    let at: u64 = 50_000_000
+    // Small, missing, large and mixed deltas.
+    assert report_of([(10, at), (11, at + 12 * ms), (12, at + 23 * ms), (13, at + 43 * ms)], 1_000) == "000a000400000000200400302c500002"
+    assert report_of([(10, at), (11, at + 12 * ms), (12, at + 23 * ms), (14, at + 43 * ms)], 1_000) == "000a000500000000ba0000302c500002"
+    assert report_of([(10, at), (11, at + 70 * ms), (12, at + 140 * ms), (13, at + 210 * ms)], 1_000) == "000a000400000000da8000011801180118000003"
+    // Back in time.
+    assert report_of([(10, at + 12 * ms), (11, at), (12, at + 23 * ms)], 1_000) == "000a000300000000d90000ffd05c0002"
+    // `run_max_is_8191`, `single_followed_by_missing`.
+    assert report_of([(0, at), (8_206, at + 10 * ms)], 1_000) == "0000200f00000000a0001fff90000028"
+    assert report_of([(10, at), (12, at + 10 * ms), (100, at + 20 * ms)], 2_016) == "000a005b00000000a800004c2001002828000003"
+    // The largest deltas there are, and beyond them.
+    assert report_of([(0, at + 8_192_000), (1, at), (2, at + 8_191_750)], 1_000) == "0000000300000000da000080007fff01"
+    assert report_of([(0, at + 4_294_967_547), (1, at)], 1_000) == "000000010000000020010001"
+    assert report_of([(0, at), (1, at + 4_294_967_547)], 1_000) == "000000010000000020010001"
+    // `truncated_counts_gaps_correctly`.
+    assert report_of([(10, at), (13, at + 12 * ms), (14, at + 140 * ms), (15, at + 152 * ms)], 32) == "000a0004000000002001000220010030"
+}
+
+test "what doesn't fit into one feedback goes into the next" {
+    let ms: u64 = 1_000
+    let at: u64 = 50_000_000
+    let t = TwccReceiver.new()
+    for a in [(10u64, 0u64), (11, 12), (12, 140), (13, 152)] { record_twcc(mut t, a.0, at + a.1 * ms) }
+    let out = std.bytes.Bytes.new()
+    assert t.write_report(mut out, 0, 0, 28)
+    assert std.bytes.eq(out.view_range(12, out.len()), hex("000a0002000000002002 0030")?)
+    out.clear()
+    assert t.write_report(mut out, 0, 0, 28)
+    assert std.bytes.eq(out.view_range(12, out.len()), hex("000c0002000002012002 3030")?)
+    assert !t.write_report(mut out, 0, 0, 28)
+
+    // 9 seconds are too far from the packet before.
+    let far = TwccReceiver.new()
+    for a in [(10u64, 0u64), (11, 12), (12, 9_000)] { record_twcc(mut far, a.0, at + a.1 * ms) }
+    out.clear()
+    assert far.write_report(mut out, 0, 0, 1_000)
+    out.clear()
+    assert far.write_report(mut out, 0, 0, 1_000)
+    assert std.bytes.eq(out.view_range(12, out.len()), hex("000c000100008c012001a001")?)
+
+    // More statuses than 16 bits can count, and an absurd gap.
+    for last in [65_535u64, 18_446_744_073_709_551_615] {
+        let wide = TwccReceiver.new()
+        for seq in [0u64, 65_534, last] { record_twcc(mut wide, seq, at) }
+        out.clear()
+        assert wide.write_report(mut out, 0, 0, 1_000)
+        assert read_twcc(out.view_of())?.len() == 65_535
+        out.clear()
+        assert wide.write_report(mut out, 0, 0, 1_000)
+        assert read_twcc(out.view_of())?.len() == 1
+        assert !wide.has_unreported()
+    }
+}
+
+test "arrivals before the first feedback" {
+    let ms: u64 = 1_000
+    let out = std.bytes.Bytes.new()
+    let t = TwccReceiver.new()
+    record_twcc(mut t, 10, 8_000 * ms)
+    assert t.write_report(mut out, 0, 0, 2_016)
+    record_twcc(mut t, 9, 0)
+    out.clear()
+    assert t.write_report(mut out, 0, 0, 2_016)
+    assert std.bytes.eq(out.view_range(12, out.len()), hex("0009000200000001400283007d000002")?)
+    let old = TwccReceiver.new()
+    record_twcc(mut old, 10, 9_000 * ms)
+    assert old.write_report(mut out, 0, 0, 2_016)
+    record_twcc(mut old, 9, 0)
+    assert !old.has_unreported()
+}
+
+test "numbers from before the first are ignored" {
+    let t = TwccReceiver.new()
+    for seq in [5u16, 65_530, 3, 6, 20_000, 40_000, 60_000, 1] { t.add(seq, 0) }
+    let seqs: Vec<u64> = []
+    for r in t.receipts { seqs.push(r.seq) }
+    assert seqs == [3, 5, 6, 20_000, 40_000, 60_000, 65_537]
+    assert t.loss() is .Some(_)
+    let edge = TwccReceiver.new()
+    record_twcc(mut edge, 0, 0)
+    record_twcc(mut edge, 18_446_744_073_709_551_615, 0)
+    assert edge.loss() is .Some(_)
+
+    let lossy = TwccReceiver.new()
+    assert lossy.loss() is .None
+    for i in 0..10u64 { if i != 3 && i != 7 { record_twcc(mut lossy, i, i) } }
+    assert lossy.loss() == .Some(2.0f32 / 10.0f32)
+    for i in 10..20u64 { if i != 11 && i != 13 && i != 15 && i != 17 { record_twcc(mut lossy, i, i) } }
+    assert lossy.loss() == .Some(4.0f32 / 10.0f32)
+    assert lossy.loss() is .None
+}
+
+test "the reference time turns over" {
+    let f = TwccFeedback { from: 0, ssrc: 0, base_seq: 0, count: 0, reference_time: 5, feedback_count: 0, chunks_at: 0, deltas_at: 0 }
+    assert f.start(.None) == 5
+    assert f.start(.Some(3)) == 5
+    assert f.start(.Some(9)) == 5
+    assert f.start(.Some(0xff_ffff)) == 0x100_0005
+    assert f.start(.Some(0x2ff_fff0)) == 0x300_0005
+    f.reference_time = 0xff_fffe
+    assert f.start(.Some(1)) == -2
+    assert f.start(.Some(-2)) == -2
+    assert f.start(.Some(0x100_0001)) == 0xff_fffe
+}
+
+/// Every report must say exactly when what arrived, whatever the network did.
+test "feedback about any network reads back" (seed: u64) {
+    let dice = Dice { state: seed * 7 + 1 }
+    let t = TwccReceiver.new()
+    let origin: Option<i64> = .None
+    let now: u64 = 10_000_000
+    let seq: u64 = 65_000 + dice.next(500)
+    let start: Option<i64> = .None
+    let last: Option<u64> = .Some(seq)
+    let reports: u64 = 0
+    for round in 0..300u64 {
+        let truth: Map<u64, u64> = Map.new()
+        for _ in 0..1 + dice.next(if round % 10 == 0 { 700 } else { 60 }) {
+            seq += match dice.next(20) { 0 => 1 + dice.next(300), 1 => 2, 2 => 9, _ => 1 }
+            now += match dice.next(12) { 0 => 0, 1 => dice.next(70_000), 2 => dice.next(260), _ => dice.next(9_000) }
+            // Some arrive late, out of order.
+            let late = if dice.next(9) == 0 { dice.next(40_000) } else { 0 }
+            t.add(seq.to_u16(), now + late)
+            truth.insert(seq, now + late)
+            if origin is .None { origin = .Some((now + late).to_i64()) }
+        }
+        let max = 27 + dice.next(1_100)
+        while t.has_unreported() {
+            let out = bytes_of("...")
+            assert t.write_report(mut out, 1, 2, max)
+            reports += 1
+            assert out.len() - 3 <= max && (out.len() - 3) % 4 == 0
+            let d = out.view_range(3, out.len())
+            let items = all_rtcp(d)
+            assert items.len() == 1
+            let .Twcc { feedback } = items[0] else { fail std.NotFound {} }
+            assert feedback.feedback_count.to_u64() == (reports - 1) % 256
+            start = .Some(feedback.start(start))
+            let a = feedback.arrivals(start ?? 0)
+            while a.next(d) is .Some(x) {
+                let number = extend_u16(last, x.seq)
+                last = .Some(number)
+                if x.arrival is .Some(at) {
+                    let off = (truth.get(number)?).to_i64() - (origin ?? 0) - at
+                    assert off > -250 && off < 250
+                    let _ = truth.remove(number)
+                } else {
+                    assert !truth.contains(number)
+                }
+            }
+        }
+        assert truth.len() == 0
+    }
+}
+
+// SDP
+
+priv fn rows(lines: Vec<str>) -> str {
+    let out: str = ""
+    for line in lines { out.push("$line\r\n") }
+    out
+}
+
+priv fn chrome_offer() -> str {
+    rows([
+        "v=0",
+        "o=- 2954344436352400798 4 IN IP4 127.0.0.1",
+        "s=-",
+        "t=0 0",
+        "a=group:BUNDLE 0 1 2",
+        "a=extmap-allow-mixed",
+        "a=msid-semantic: WMS s1",
+        "m=audio 64356 UDP/TLS/RTP/SAVPF 111 63 9 0 8 13 110 126",
+        "c=IN IP4 192.168.115.173",
+        "a=rtcp:9 IN IP4 0.0.0.0",
+        "a=candidate:1669605774 1 udp 2122260223 192.168.115.173 64356 typ host generation 0 network-id 1 network-cost 10",
+        "a=candidate:755488126 1 tcp 1518280447 192.168.115.173 9 typ host tcptype active generation 0 network-id 1",
+        "a=ice-ufrag:v8Lx",
+        "a=ice-pwd:GdpW980Caww9WWsbg6jJ5pGu",
+        "a=ice-options:trickle",
+        "a=fingerprint:sha-256 7A:D7:C9:33:94:8D:8A:BA:10:EB:93:21:7C:B4:91:6D:40:F7:56:07:CA:9D:42:D3:80:32:2D:10:D9:AC:8E:15",
+        "a=setup:actpass",
+        "a=mid:0",
+        "a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+        "a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
+        "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+        "a=extmap:4/sendrecv urn:ietf:params:rtp-hdrext:sdes:mid some attributes",
+        "a=sendonly",
+        "a=msid:s1 mic",
+        "a=rtcp-mux",
+        "a=rtcp-rsize",
+        "a=rtpmap:111 opus/48000/2",
+        "a=rtcp-fb:111 transport-cc",
+        "a=rtcp-fb:111 nack",
+        "a=fmtp:111 minptime=10; useinbandfec=1 ;UseDTX=1;",
+        "a=rtpmap:63 red/48000/2",
+        "a=fmtp:63 111/111",
+        "a=rtpmap:9 G722/8000",
+        "a=rtpmap:0 PCMU/8000",
+        "a=rtpmap:8 PCMA/8000",
+        "a=rtpmap:110 telephone-event/48000",
+        "a=rtpmap:126 telephone-event/8000",
+        "a=ssrc:2096647523 cname:XafHSPS71ySwVueL",
+        "a=ssrc:2096647523 msid:s1 mic",
+        "m=video 9 UDP/TLS/RTP/SAVPF 96 97 127 121 98 99 116 117 118",
+        "c=IN IP4 0.0.0.0",
+        "b=AS:2500",
+        "a=ice-ufrag:v8Lx",
+        "a=ice-pwd:GdpW980Caww9WWsbg6jJ5pGu",
+        "a=ice-options:trickle",
+        "a=fingerprint:sha-256 7A:D7:C9:33:94:8D:8A:BA:10:EB:93:21:7C:B4:91:6D:40:F7:56:07:CA:9D:42:D3:80:32:2D:10:D9:AC:8E:15",
+        "a=setup:actpass",
+        "a=mid:1",
+        "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+        "a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid",
+        "a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id",
+        "a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id",
+        "a=sendonly",
+        "a=msid:- cam",
+        "a=rtcp-mux",
+        "a=rtpmap:96 VP8/90000",
+        "a=rtcp-fb:96 goog-remb",
+        "a=rtcp-fb:96 transport-cc",
+        "a=rtcp-fb:96 ccm fir",
+        "a=rtcp-fb:96 nack",
+        "a=rtcp-fb:96 nack pli",
+        "a=rtpmap:97 rtx/90000",
+        "a=fmtp:97 apt=96",
+        "a=rtpmap:127 H264/90000",
+        "a=rtcp-fb:127 nack pli",
+        "a=fmtp:127 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+        "a=rtpmap:121 rtx/90000",
+        "a=fmtp:121 apt=127",
+        "a=rtpmap:98 VP9/90000",
+        "a=fmtp:98 profile-id=0",
+        "a=rtpmap:99 rtx/90000",
+        "a=fmtp:99 apt=98",
+        "a=rtpmap:116 red/90000",
+        "a=rtpmap:117 rtx/90000",
+        "a=fmtp:117 apt=116",
+        "a=rtpmap:118 ulpfec/90000",
+        "a=rid:l send",
+        "a=rid:m send pt=96;max-width=640",
+        "a=rid:h send",
+        "a=simulcast:send l;m;~h",
+        "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+        "c=IN IP4 0.0.0.0",
+        "a=ice-ufrag:v8Lx",
+        "a=ice-pwd:GdpW980Caww9WWsbg6jJ5pGu",
+        "a=ice-options:trickle",
+        "a=fingerprint:sha-256 7A:D7:C9:33:94:8D:8A:BA:10:EB:93:21:7C:B4:91:6D:40:F7:56:07:CA:9D:42:D3:80:32:2D:10:D9:AC:8E:15",
+        "a=setup:actpass",
+        "a=mid:2",
+        "a=sctp-port:5000",
+        "a=max-message-size:262144",
+    ])
+}
+
+priv fn firefox_offer() -> str {
+    rows([
+        "v=0",
+        "o=mozilla...THIS_IS_SDPARTA-84.0 9033133899747520364 1 IN IP4 0.0.0.0",
+        "s=-",
+        "t=0 0",
+        "a=fingerprint:sha-256 AE:DC:49:AE:CA:55:35:CB:4E:FA:FE:70:99:30:C0:14:C3:B8:06:80:1F:A9:DA:9A:7C:FB:B7:20:AB:83:60:45",
+        "a=group:BUNDLE 0",
+        "a=ice-options:trickle",
+        "a=msid-semantic:WMS *",
+        "m=audio 9 UDP/TLS/RTP/SAVPF 109 9 0 8 101",
+        "c=IN IP4 0.0.0.0",
+        "a=sendonly",
+        "a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+        "a=extmap:2/recvonly urn:ietf:params:rtp-hdrext:csrc-audio-level",
+        "a=extmap:3 urn:ietf:params:rtp-hdrext:sdes:mid",
+        "a=fmtp:109 maxplaybackrate=48000;stereo=1;useinbandfec=1",
+        "a=fmtp:101 0-15",
+        "a=ice-pwd:cd25258044061ec2ecc73378eb3dc6a3",
+        "a=ice-ufrag:c1e284ad",
+        "a=mid:0",
+        "a=msid:- {5c7f12e5-b4bd-7142-9a06-2885a2d1cb66}",
+        "a=rtcp-mux",
+        "a=rtpmap:109 opus/48000/2",
+        "a=rtpmap:9 G722/8000/1",
+        "a=rtpmap:0 PCMU/8000",
+        "a=rtpmap:8 PCMA/8000",
+        "a=rtpmap:101 telephone-event/8000/1",
+        "a=setup:actpass",
+        "a=ssrc:1481683531 cname:{326ec0d2-d1ae-974c-b1ad-aea85cdfa0ad}",
+        "m=video 0 UDP/TLS/RTP/SAVPF 120",
+        "c=IN IP4 0.0.0.0",
+        "a=inactive",
+        "a=mid:1",
+        "a=rtpmap:120 VP8/90000",
+    ])
+}
+
+test "a simulcast offer from Chrome" {
+    let s = parse_sdp(chrome_offer())?
+    assert s.id == 2_954_344_436_352_400_798 && !s.ice_lite
+    assert s.bundle == ["0", "1", "2"]
+    assert s.lines.len() == 3
+    let t = s.transport()
+    assert t.ufrag == "v8Lx" && t.pwd == "GdpW980Caww9WWsbg6jJ5pGu" && t.setup == .Some(.ActPass)
+    let .Some(f) = t.fingerprint else { fail std.NotFound {} }
+    assert f.hash == "sha-256"
+    assert std.bytes.eq(f.bytes, hex("7ad7c933948d8aba10eb93217cb4916d40f75607ca9d42d380322d10d9ac8e15")?)
+    let candidates = s.all_candidates()
+    assert candidates.len() == 2
+    assert candidates[0].starts_with("candidate:1669605774 1 udp 2122260223 192.168.115.173 64356 typ host generation 0")
+
+    assert s.lines[0].kind == .Audio && !s.lines[0].disabled && s.lines[0].mid == "0" && s.lines[0].direction == .SendOnly
+    assert s.lines[0].msid == .Some(SdpMsid { stream: "s1", track: "mic" })
+    assert s.lines[0].extensions == RtpExtIds { audio_level: 1, transport_cc: 3, mid: 4 }
+    assert s.lines[0].pts == [111, 63, 9, 0, 8, 13, 110, 126]
+    assert s.lines[0].payloads == [SdpPayload {
+        pt: 111, codec: .Opus, clock: 48_000, channels: .Some(2), transport_cc: true, nack: true, red: .Some(63),
+        format: SdpFormat { minptime: .Some(10), inband_fec: .Some(true), dtx: .Some(true) },
+    }]
+    assert s.lines[0].ssrcs == [SdpSsrc { ssrc: 2_096_647_523, cname: "XafHSPS71ySwVueL", stream: "s1", track: "mic" }]
+    assert s.lines[0].simulcast is .None
+
+    assert s.lines[1].kind == .Video && s.lines[1].mid == "1"
+    assert s.lines[1].msid == .Some(SdpMsid { stream: "", track: "cam" })
+    assert s.lines[1].extensions == RtpExtIds { transport_cc: 3, mid: 4, rid: 10, repaired_rid: 11 }
+    assert s.lines[1].payloads == [
+        SdpPayload { pt: 96, codec: .Vp8, clock: 90_000, transport_cc: true, remb: true, fir: true, nack: true, pli: true, rtx: .Some(97) },
+        SdpPayload {
+            pt: 127, codec: .H264, clock: 90_000, pli: true, rtx: .Some(121),
+            format: SdpFormat { level_asymmetry_allowed: .Some(true), packetization_mode: .Some(1), profile_level_id: .Some(0x42e01f) },
+        },
+    ]
+    assert s.lines[1].rids == ["l", "m", "h"]
+    assert s.lines[1].simulcast == .Some(SdpSimulcast { send: ["l", "m", "h"], recv: [] })
+
+    assert s.lines[2].kind == .Application && s.lines[2].mid == "2"
+    assert s.lines[2].sctp_port == .Some(5_000) && s.lines[2].max_message_size == .Some(262_144)
+}
+
+test "an offer from Firefox" {
+    for text in [firefox_offer(), std.text.replace(firefox_offer(), "\r\n", "\n")] {
+        let s = parse_sdp(text)?
+        // The fingerprint stands in the session, the role and credentials in the line.
+        let t = s.transport()
+        assert t.ufrag == "c1e284ad" && t.pwd == "cd25258044061ec2ecc73378eb3dc6a3" && t.setup == .Some(.ActPass)
+        let .Some(f) = t.fingerprint else { fail std.NotFound {} }
+        assert f.bytes.len() == 32 && f.bytes[0] == 0xae && f.bytes[31] == 0x45
+        assert s.lines[0].extensions == RtpExtIds { audio_level: 1, mid: 3 }
+        assert s.lines[0].payloads.len() == 1
+        assert s.lines[0].payloads[0].format == SdpFormat { stereo: .Some(true), inband_fec: .Some(true) }
+        // Rejected, and so not in the bundle.
+        assert s.lines[1].disabled && s.lines[1].direction == .Inactive && s.lines[1].mid == "1"
+    }
+}
+
+test "descriptions are written like str0m's" {
+    let expected = rows([
+        "v=0",
+        "o=str0m-0.26.0 42 2 IN IP4 0.0.0.0",
+        "s=-",
+        "t=0 0",
+        "a=group:BUNDLE a v d",
+        "a=extmap-allow-mixed",
+        "a=msid-semantic: WMS s1 s2",
+        "a=ice-lite",
+        "m=audio 9 UDP/TLS/RTP/SAVPF 63 111",
+        "c=IN IP4 0.0.0.0",
+        "a=candidate:1 1 udp 2130706175 192.0.2.1 3478 typ host ufrag v8Lx",
+        "a=ice-ufrag:v8Lx",
+        "a=ice-pwd:GdpW980Caww9WWsbg6jJ5pGu",
+        "a=ice-options:trickle",
+        "a=fingerprint:sha-256 7A:D7:C9:33:94:8D:8A:BA:10:EB:93:21:7C:B4:91:6D:40:F7:56:07:CA:9D:42:D3:80:32:2D:10:D9:AC:8E:15",
+        "a=setup:passive",
+        "a=mid:a",
+        "a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+        "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+        "a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid",
+        "a=sendonly",
+        "a=msid:s1 t1",
+        "a=rtcp-mux",
+        "a=rtpmap:111 opus/48000/2",
+        "a=rtcp-fb:111 transport-cc",
+        "a=fmtp:111 minptime=10;stereo=1;sprop-stereo=0;useinbandfec=1;usedtx=1",
+        "a=rtpmap:63 red/48000/2",
+        "a=fmtp:63 111/111",
+        "a=ssrc:7 cname:c",
+        "a=ssrc:7 msid:s1 t1",
+        "m=video 9 UDP/TLS/RTP/SAVPF 102 103 96 97",
+        "c=IN IP4 0.0.0.0",
+        "a=ice-ufrag:v8Lx",
+        "a=ice-pwd:GdpW980Caww9WWsbg6jJ5pGu",
+        "a=ice-options:trickle",
+        "a=fingerprint:sha-256 7A:D7:C9:33:94:8D:8A:BA:10:EB:93:21:7C:B4:91:6D:40:F7:56:07:CA:9D:42:D3:80:32:2D:10:D9:AC:8E:15",
+        "a=setup:passive",
+        "a=mid:v",
+        "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+        "a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid",
+        "a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id",
+        "a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id",
+        "a=recvonly",
+        "a=msid:s2 t2",
+        "a=rtcp-mux",
+        "a=rtpmap:102 H264/90000",
+        "a=rtcp-fb:102 transport-cc",
+        "a=rtcp-fb:102 goog-remb",
+        "a=rtcp-fb:102 ccm fir",
+        "a=rtcp-fb:102 nack",
+        "a=rtcp-fb:102 nack pli",
+        "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+        "a=rtpmap:103 rtx/90000",
+        "a=fmtp:103 apt=102",
+        "a=rtpmap:96 VP8/90000",
+        "a=rtcp-fb:96 nack",
+        "a=rtpmap:97 rtx/90000",
+        "a=fmtp:97 apt=96",
+        "a=rid:l recv",
+        "a=rid:h recv",
+        "a=simulcast:recv l;h",
+        "a=ssrc:8 cname:c",
+        "a=ssrc:8 msid:s2 t2",
+        "a=ssrc:9 cname:c",
+        "a=ssrc:9 msid:s2 t2",
+        "a=ssrc-group:FID 8 9",
+        "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+        "c=IN IP4 0.0.0.0",
+        "a=ice-ufrag:v8Lx",
+        "a=ice-pwd:GdpW980Caww9WWsbg6jJ5pGu",
+        "a=ice-options:trickle",
+        "a=fingerprint:sha-256 7A:D7:C9:33:94:8D:8A:BA:10:EB:93:21:7C:B4:91:6D:40:F7:56:07:CA:9D:42:D3:80:32:2D:10:D9:AC:8E:15",
+        "a=setup:passive",
+        "a=mid:d",
+        "a=sctp-port:5000",
+        "a=max-message-size:262144",
+        "m=video 0 UDP/TLS/RTP/SAVPF 0",
+        "c=IN IP4 0.0.0.0",
+        "a=ice-ufrag:v8Lx",
+        "a=ice-pwd:GdpW980Caww9WWsbg6jJ5pGu",
+        "a=ice-options:trickle",
+        "a=fingerprint:sha-256 7A:D7:C9:33:94:8D:8A:BA:10:EB:93:21:7C:B4:91:6D:40:F7:56:07:CA:9D:42:D3:80:32:2D:10:D9:AC:8E:15",
+        "a=setup:passive",
+        "a=mid:x",
+        "a=inactive",
+        "a=rtcp-mux",
+    ])
+    let s = parse_sdp(expected)?
+    assert s.ice_lite && s.lines[3].disabled && s.lines[3].payloads.len() == 0
+    assert s.lines[1].ssrcs[1].repairs == .Some(8)
+    let t = s.transport()
+    s.ufrag = t.ufrag.clone()
+    s.pwd = t.pwd.clone()
+    s.fingerprint = t.fingerprint.clone()
+    s.setup = t.setup
+    // What is read can be written as it was, line by line.
+    let written = write_sdp(s, "a=${s.lines[0].candidates[0]}\r\n")
+    let a = std.text.split(written, "\r\n")
+    let b = std.text.split(expected, "\r\n")
+    for i in 0..a.len() { assert i < b.len() && a[i] == b[i] }
+    assert written == expected
+}
+
+/// A description whose session attributes and lines are given.
+priv fn small_sdp(session: Vec<str>, lines: Vec<str>) -> str {
+    "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n${rows(session)}${rows(lines)}"
+}
+
+priv fn refusal(text: str) -> str {
+    let result = try parse_sdp(text)
+    match result { .Ok(_) => "", .Err(e) => e.reason }
+}
+
+test "transport details come from the bundle or the session" {
+    let first = small_sdp(["a=group:BUNDLE b", "a=ice-ufrag:u", "a=ice-pwd:p", "a=setup:active", "a=fingerprint:sha-1 01:02", "a=fingerprint:SHA-256 aB:0c", "a=fingerprint:sha-512 07"],
+        ["m=audio 9 UDP/TLS/RTP/SAVPF 0", "a=mid:b", "a=sendrecv", "a=ice-pwd:q", "m=audio 0 UDP/TLS/RTP/SAVPF 0", "a=mid:c", "a=sendrecv", "a=ice-ufrag:wrong", "a=setup:passive"])
+    let t = parse_sdp(first)?.transport()
+    assert t.ufrag == "u" && t.pwd == "q" && t.setup == .Some(.Active)
+    assert t.fingerprint == .Some(SdpFingerprint { hash: "sha-256", bytes: [0xab, 0x0c] })
+    // With everything stopped any line will do.
+    let stopped = small_sdp(["a=group:BUNDLE"], ["m=audio 0 UDP/TLS/RTP/SAVPF 0", "a=mid:b", "a=sendrecv", "a=ice-ufrag:half",
+        "m=audio 0 UDP/TLS/RTP/SAVPF 0", "a=mid:c", "a=sendrecv", "a=ice-ufrag:u", "a=ice-pwd:p", "a=setup:passive", "a=fingerprint:sha-256 01"])
+    let u = parse_sdp(stopped)?.transport()
+    assert u.ufrag == "u" && u.pwd == "p" && u.setup == .Some(.Passive) && u.fingerprint is .Some(_)
+    let none = parse_sdp(small_sdp(["a=group:BUNDLE"], []))?.transport()
+    assert none.ufrag == "" && none.fingerprint is .None && none.setup is .None
+}
+
+test "inconsistent descriptions are refused" {
+    let m = "m=audio 9 UDP/TLS/RTP/SAVPF 0"
+    let bundle: Vec<str> = ["a=group:BUNDLE 0"]
+    assert refusal(small_sdp(bundle, [m.clone(), "a=mid:0", "a=sendrecv"])) == ""
+    assert refusal("") == "The first line isn't v=0"
+    assert refusal("hello") == "The first line isn't v=0"
+    assert refusal("v=0\r\n") == "The second line isn't a valid o="
+    assert refusal("v=0\r\no=- x 1\r\n") == "The second line isn't a valid o="
+    assert refusal(small_sdp([], [m.clone(), "a=mid:0", "a=sendrecv"])) == "Session attribute a=group missing"
+    assert refusal(small_sdp(["a=group:LS 0"], [m.clone(), "a=mid:0", "a=sendrecv"])) == "Session attribute a=group missing"
+    assert refusal(small_sdp(bundle, [m.clone(), "a=sendrecv"])) == "Media is missing a=mid: audio"
+    assert refusal(small_sdp(bundle, [m.clone(), "a=mid:0", "a=mid:0", "a=sendrecv"])) == "Media has more than one a=mid: audio"
+    assert refusal(small_sdp(bundle, [m.clone(), "a=mid:0"])).starts_with("Expected exactly one of a=sendrecv")
+    assert refusal(small_sdp(bundle, [m.clone(), "a=mid:0", "a=sendrecv", "a=recvonly"])).starts_with("Expected exactly one of a=sendrecv")
+    assert refusal(small_sdp(bundle, [m.clone(), "a=mid:0", "a=sendrecv", "a=setup:active", "a=setup:active"])) == "Expected 0 or 1 a=setup: line for mid: 0"
+    assert refusal(small_sdp(bundle, ["m=audio 9 UDP/TLS/RTP/SAVPF 96", "a=mid:0", "a=sendrecv"])) == "Missing a=rtpmap:96 for mid: 0"
+    assert refusal(small_sdp(bundle, ["m=audio 9 UDP/TLS/RTP/SAVPF 96", "a=mid:0", "a=sendrecv", "a=rtpmap:96 opus/48000", "a=rtpmap:96 VP8/90000"])) == "More than one a=rtpmap:96 for mid: 0"
+    assert refusal(small_sdp(bundle, ["m=audio 9 UDP/TLS/RTP/SAVPF 200", "a=mid:0", "a=sendrecv", "a=rtpmap:200 opus/48000"])) == "Expected at least one PT for mid: 0"
+    assert refusal(small_sdp(bundle, [m.clone(), "a=mid:0", "a=sendrecv", "a=fmtp:97 apt=96", "a=fmtp:97 apt=98"])) == "PT 97 has conflicting apt values 96 and 98 for mid: 0"
+    assert refusal(small_sdp(bundle, [m.clone(), "a=mid:0", "a=sendrecv", "a=fmtp:97 apt=96", "a=fmtp:97 apt=96"])) == ""
+    assert refusal(small_sdp(["a=group:BUNDLE 0 0"], [m.clone(), "a=mid:0", "a=sendrecv", m.clone(), "a=mid:0", "a=sendrecv"])) == "Mid 0 is used by more than one m-line"
+    assert refusal(small_sdp(["a=group:BUNDLE 0 1"], [m.clone(), "a=mid:0", "a=sendrecv"])) == "a=group mid count doesn't match m-line count 2 != 1"
+    assert refusal(small_sdp(["a=group:BUNDLE 1 0"], [m.clone(), "a=mid:0", "a=sendrecv", m.clone(), "a=mid:1", "a=sendrecv"])) == "Mid order not matching a=group 0 != 1"
+    assert refusal(small_sdp(["a=group:BUNDLE 0 1"], [m.clone(), "a=mid:0", "a=sendrecv", "m=audio", "a=mid:1", "a=sendrecv"])) == "Invalid m= line"
+    assert refusal(small_sdp(bundle, ["m=audio 9 RTP/AVP 0", "a=mid:0", "a=sendrecv"])) == "Unknown protocol in m= line: RTP/AVP"
+    // Port 0 inside the bundle is a line that is there but waits.
+    let waiting = parse_sdp(small_sdp(bundle, ["m=audio 0 UDP/TLS/RTP/SAVPF 0", "a=mid:0", "a=sendrecv"]))?
+    assert waiting.lines[0].disabled && waiting.bundle == ["0"]
+}
+
+test "unusual descriptions are understood" {
+    // No c= in the line, unknown rows, names in other cases, spaces, numbers that can't be, and feedback
+    // for one of two payload types only.
+    let s = parse_sdp(small_sdp(["c=IN IP4 172.17.0.1", "a=group:LS 7", "a=group:BUNDLE 0 1 ", "x-unknown", ""], [
+        "m=application 9999 DTLS/SCTP webrtc-datachannel", "a=mid:0", "a=ice-ufrag:libp2p+webrtc+v1/a7:x", "a=ice-pwd:p:q", "a=max-message-size:16384",
+        "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98", "b=TIAS:1000", "a=mid:1", "a=recvonly", "a=fmtp:97 APT = 96 ;x", "a=rtpmap:96 vp8/90000",
+        "a=rtpmap:97 RTX/90000", "a=rtpmap:98 h264/90000", "a=fmtp:98 packetization-mode=1; Profile-Level-Id=42E01F;",
+        "a=rtpmap:128 opus/48000/2", "a=fmtp:255 apt=96", "a=rtcp-fb:200 nack", "a=rtpmap:99", "a=rtcp-fb:98 transport-cc", "a=rtcp-fb:96 nack rpsi",
+        "a=ssrc-group:fid 1 2", "a=ssrc-group:FID 3 4 5", "a=ssrc-group:SIM 6 7", "a=ssrc:1 CNAME:c", "a=ssrc:4294967296 cname:c",
+    ]))?
+    assert s.bundle == ["0", "1"]
+    assert s.transport().ufrag == "libp2p+webrtc+v1/a7:x" && s.transport().pwd == "p:q"
+    assert s.lines[0].kind == .Application && s.lines[0].sctp_port is .None && s.lines[0].max_message_size == .Some(16_384)
+    assert s.lines[1].payloads == [
+        SdpPayload { pt: 96, codec: .Vp8, clock: 90_000, rtx: .Some(97) },
+        SdpPayload {
+            pt: 98, codec: .H264, clock: 90_000, transport_cc: true,
+            format: SdpFormat { packetization_mode: .Some(1), profile_level_id: .Some(0x42e01f) },
+        },
+    ]
+    assert s.lines[1].ssrcs == [SdpSsrc { ssrc: 1, cname: "c" }, SdpSsrc { ssrc: 2, repairs: .Some(1) }]
+    // Fixed payload types need no rtpmap.
+    let fixed = parse_sdp(small_sdp(["a=group:BUNDLE 0"], ["m=audio 9 UDP/TLS/RTP/SAVPF 0 8 9 13", "a=mid:0", "a=sendrecv"]))?
+    assert fixed.lines[0].pts == [0, 8, 9, 13]
+}
+
+test "simulcast in all its forms" {
+    let forms = [
+        ("send a;b;c", "a b c", ""), ("send ~a,x;~b,y", "a b", ""), ("send a recv b", "a", "b"), ("recv b;c send a", "a", "b c"),
+    ]
+    for form in forms {
+        let .Some(s) = parse_simulcast(form.0) else { fail std.NotFound {} }
+        assert std.text.join(s.send, " ") == form.1
+        assert std.text.join(s.recv, " ") == form.2
+    }
+    for bad in ["", "send", "send ", "send a;", "send a;;b", "send ;", "sendrecv a", "send a send b", "send a recv", "send a,b c", "send ~", "send é"] {
+        assert parse_simulcast(bad) is .None
+    }
+}
+
+test "no description traps" {
+    let offers = [chrome_offer(), firefox_offer()]
+    let readable: u64 = 0
+    for offer in offers {
+        survives(offer, { d =>
+            if (try std.bytes.to_str(d)).ok() is .Some(text) {
+                if (try parse_sdp(text)).ok() is .Some(s) {
+                    let _ = s.transport()
+                    let _ = s.all_candidates()
+                    let _ = write_sdp(s, "")
+                }
+            }
+        })
+        // Whole rows lost, doubled or cut, which keeps more of it readable.
+        let lines = std.text.split(offer, "\r\n")
+        let dice = Dice { state: offer.len() }
+        for _ in 0..3_000 {
+            let text: str = ""
+            for i in 0..lines.len() {
+                let what = dice.next(60)
+                if what == 0 { continue }
+                let row = if what == 1 { lines[i][0..dice.next(lines[i].len() + 1)].clone() } else { lines[i].clone() }
+                text.push("$row\r\n")
+                if what == 2 { text.push("$row\r\n") }
+            }
+            if (try parse_sdp(text)).ok() is .Some(s) {
+                readable += 1
+                let _ = write_sdp(s, "")
+            }
+        }
+    }
+    assert readable > 100
+}

@@ -1,0 +1,111 @@
+/// Checks on what applications send.
+namespace mk.proto
+
+/// Why something was refused, in words for whoever asked for it.
+pub struct Refusal { pub reason: str }
+
+priv fn within(v: u32, low: u32, high: u32) -> bool { v >= low && v <= high }
+
+pub fn RecordingOptions.validate(o: RecordingOptions) fails { Refusal } {
+    if !o.audio_only {
+        if !within(o.width, 160, 3840) || !within(o.height, 160, 3840) {
+            fail Refusal { reason: "width and height must be between 160 and 3840" }
+        }
+        if o.width % 2 != 0 || o.height % 2 != 0 { fail Refusal { reason: "width and height must be even" } }
+        if !within(o.fps, 5, 60) { fail Refusal { reason: "fps must be between 5 and 60" } }
+    }
+    if !within(o.audio_bitrate, 16_000, 320_000) {
+        fail Refusal { reason: "audioBitrate must be between 16000 and 320000" }
+    }
+    if !o.file && !o.hls { fail Refusal { reason: "turn on at least one of file and hls" } }
+    if o.mode == .Source && o.identity.is_none() { fail Refusal { reason: "source mode needs an identity" } }
+    if o.solo_audio && o.identity.is_none() { fail Refusal { reason: "soloAudio needs an identity" } }
+    if o.mode != .Composed && o.hls { fail Refusal { reason: "hls can't be combined with a mode" } }
+    if o.hls && o.file { fail Refusal { reason: "hls needs file: false. Start a second recording for the file" } }
+    if o.mode == .Raw && o.raw_path.is_some() { fail Refusal { reason: "in raw mode, path says where the file goes" } }
+    if o.audio_only && o.hls { fail Refusal { reason: "hls needs video" } }
+    if parse_color(o.background).is_none() { fail Refusal { reason: "background must look like #rrggbb" } }
+    if o.path is .Some(p) { validate_path(p)? }
+    if o.raw_path is .Some(p) { validate_path(p)? }
+    if o.webhook_url is .Some(url) { validate_webhook_url(url)? }
+    if o.layout is .Custom(tiles) {
+        if tiles.is_empty() || tiles.len() > 50 { fail Refusal { reason: "a custom layout needs 1 to 50 tiles" } }
+        for t in tiles {
+            let inside = t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0 && t.width > 0.0 && t.height > 0.0
+                && t.x + t.width <= 1.001 && t.y + t.height <= 1.001
+            if !inside { fail Refusal { reason: "custom tiles must lie within 0 to 1" } }
+        }
+    }
+}
+
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if u < 0x20 || u >= 0x7f && u < 0xa0 { return true }
+    }
+    false
+}
+
+/// Reject paths that could escape the recording directory or bucket prefix.
+pub fn validate_path(path: str) fails { Refusal } {
+    let bad = path.is_empty() || path.len() > 900 || path.contains("\\") || path.contains(":") || has_control(path)
+    if !bad {
+        // An empty part covers a slash at the start.
+        for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { bad = true } }
+    }
+    if bad { fail Refusal { reason: "invalid path ${quoted(path)}" } }
+}
+
+pub fn validate_webhook_url(url: str) fails { Refusal } {
+    let from: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 }
+    let good = from > 0 && url.len() > from && url.byte(from) != '/' && url.len() <= 2_000 && !has_control(url)
+        && !has_space(url)
+    if !good { fail Refusal { reason: "webhookUrl must start with https:// or http://" } }
+}
+
+priv fn has_space(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        let space = u == ' ' || u == 0x85 || u == 0xa0 || u == 0x1680 || u >= 0x2000 && u <= 0x200a
+            || u == 0x2028 || u == 0x2029 || u == 0x202f || u == 0x205f || u == 0x3000
+        if space { return true }
+    }
+    false
+}
+
+pub fn parse_color(s: str) -> Option<[u8; 3]> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    let rgb: [u8; 3] = [0; 3]
+    for i in 0..6 {
+        let c = s.byte(i + 1)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        rgb[i / 2] = rgb[i / 2] << 4 | digit
+    }
+    .Some(rgb)
+}
+
+/// Text in quotes, for messages.
+pub fn quoted(text: str) -> str { std.json.encode(text) }
+
+pub fn valid_room_name(name: str) -> bool { !name.is_empty() && name.len() <= 128 && !has_control(name) }
+
+/// What must hold before a room is made.
+pub fn validate_room(name: str, config: RoomConfig) fails { Refusal } {
+    if !valid_room_name(name) { fail Refusal { reason: "invalid room name" } }
+    if config.webhook_url is .Some(url) { validate_webhook_url(url)? }
+    if config.auto_record is .Some(auto) { auto.options.validate()? }
+    if config.hls is .Some(hls) {
+        let stream = hls.clone()
+        stream.hls = true
+        stream.file = false
+        stream.validate()?
+        if hls.file {
+            stream.hls = false
+            stream.file = true
+            stream.validate()?
+        }
+    }
+    if config.hls_after > 0 && config.hls.is_none() { fail Refusal { reason: "hlsAfter needs hls" } }
+    if config.codecs.is_empty() { fail Refusal { reason: "codecs must not be empty" } }
+}

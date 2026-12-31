@@ -1,0 +1,570 @@
+/// Which layers viewers get, and packets on their way from senders to viewers.
+namespace mk.core
+
+const AUDIO_BITRATE: u64 = 40_000
+/// Browsers may answer one keyframe request with a large burst, so space them out.
+const KEYFRAME_INTERVAL: u64 = 500_000
+/// A layer without packets for this long has been stopped by the sender.
+const LAYER_TIMEOUT: u64 = 1_000_000
+/// It has also been stopped when the other layers sent this many frames without it for this long,
+/// since all are made from the same pictures.
+const SKIPPED_FRAMES: u32 = 4
+const SKIPPED_FOR: u64 = 300_000
+/// Longer than any gap between frames of a running layer.
+const LAYER_PAUSE: u64 = 250_000
+/// How long a sender gets to start a layer we asked for.
+const LAYER_START: u64 = 2_500_000
+/// Keep an unwatched layer running this long, in case someone wants it again.
+const LAYER_LINGER: u64 = 3_000_000
+/// A connection that has been silent this long is given up on.
+const PEER_TIMEOUT: u64 = 30_000_000
+
+@derive(Copy)
+pub struct LayerState {
+    pub ssrc: Option<u32>
+    clock: TrackClock
+    entrance: Entrance
+    bytes: u64
+    bitrate: f64
+    last_packet: Option<u64>
+    /// Frames of other layers since then, and when the first one came.
+    skipped: u32
+    skipped_since: u64
+    pub wanted_since: Option<u64>
+    keyframe_asked: Option<u64>
+    keyframe_owed: bool
+}
+
+fn LayerState.new(now: u64) -> LayerState {
+    LayerState {
+        ssrc: .None, clock: TrackClock.new(), entrance: Entrance.new(), bytes: 0, bitrate: 0.0, last_packet: .None,
+        skipped: 0, skipped_since: 0, wanted_since: .Some(now), keyframe_asked: .None, keyframe_owed: false,
+    }
+}
+
+fn LayerState.is_active(l: LayerState, now: u64) -> bool {
+    l.last_packet is .Some(t) && since(t, now) < LAYER_TIMEOUT
+        && !(l.skipped >= SKIPPED_FRAMES && since(l.skipped_since, now) >= SKIPPED_FOR)
+}
+
+/// Whether asking for this layer makes sense. A sender short of bandwidth or CPU drops its larger
+/// layers, and waiting for those would leave the viewer with nothing better.
+fn LayerState.is_usable(l: LayerState, now: u64) -> bool {
+    l.is_active(now) || !(l.wanted_since is .Some(t) && since(t, now) >= LAYER_START)
+}
+
+/// A layer choice: what we want, what is possible, and what is flowing.
+@derive(Copy)
+pub struct Pick { pub goal: Option<u8>, pub target: Option<u8>, pub current: Option<u8> }
+
+fn Pick.new() -> Pick { Pick { goal: .None, target: .None, current: .None } }
+/// For tracks with one layer.
+fn Pick.only() -> Pick { Pick { goal: .Some(0), target: .Some(0), current: .None } }
+
+priv fn Pick.bits(p: Pick) -> u8 {
+    let bits: u8 = 0
+    for l in [p.goal, p.target, p.current] { if l is .Some(n) { bits |= 1 << n } }
+    bits
+}
+
+/// Chooses the running layer nearest the goal. Returns a layer that needs a keyframe.
+fn Pick.aim(mut p: Pick, layers: [LayerState], now: u64) -> Option<u8> {
+    let .Some(goal) = p.goal else {
+        p = Pick.new()
+        return .None
+    }
+    let nearest: Option<u8> = .None
+    let at = goal.to_u64() + 1
+    while at > 0 && nearest.is_none() {
+        at -= 1
+        if at < layers.len() && layers[at].is_active(now) { nearest = .Some(at.to_u8()) }
+    }
+    at = goal.to_u64() + 1
+    while at < layers.len() && nearest.is_none() {
+        if layers[at].is_active(now) { nearest = .Some(at.to_u8()) }
+        at += 1
+    }
+    p.target = .Some(nearest ?? goal)
+    if nearest == p.current { .None } else { nearest }
+}
+
+/// Expected bits per second of a layer.
+priv fn Track.rate(t: Track, layer: u64) -> u64 {
+    // For a layer that is off, what it took before says more than what it may take.
+    if t.layers[layer].bitrate > 0.0 { return t.layers[layer].bitrate.to_u64() }
+    let size: view mk.proto.Layer = t.sizes[layer]
+    if size.max_bitrate > 0 { return size.max_bitrate.to_u64() }
+    let pixels = size.width.to_u64() * size.height.to_u64()
+    std.num.clamp(std.num.min(pixels, 4_000_000) * 2, 100_000, 4_000_000)
+}
+
+/// Expected bits per second of some of the layers. One that is off is judged by the running ones
+/// above it, since a still picture needs far less than the most it may use.
+priv fn Track.rates(t: Track, layers: Vec<u64>, now: u64) -> Vec<u64> {
+    let rates = [t.rate(l) for l in layers]
+    let i = rates.len()
+    while i > 1 {
+        i -= 1
+        if !t.layers[layers[i - 1]].is_active(now) { rates[i - 1] = std.num.min(rates[i - 1], rates[i]) }
+    }
+    rates
+}
+
+// -------------------------------------------------------------------- choosing layers
+
+priv fn Room.priority(r: Room, t: Track, size: (u32, u32)) -> u8 {
+    if t.source == .ScreenShare { return 4 }
+    let owner: view Participant = r.people.items[r.person(t.owner)]
+    let favoured = r.spotlight is .Some(s) && s == owner.identity
+    if favoured || r.media.speakers.len() > 0 && r.media.speakers[0] == owner.identity { return 3 }
+    if size.0.to_u64() * size.1.to_u64() > 480 * 270 { 2 } else { 1 }
+}
+
+/// Shares a viewer's bandwidth between the videos in their slots.
+fn Room.reallocate(mut r: Room, mut cx: Ctx, viewer: u64) {
+    if r.people.items[viewer].sub.peer == 0 { return }
+    let now = cx.now
+    let requests: Vec<Request> = []
+    // Slots with a track, and the layers to choose from. None for a video that isn't to be shown.
+    let choices: Vec<(u64, Vec<u64>)> = []
+    for i in 0..r.people.items[viewer].sub.video.len() {
+        let slot: view Slot = r.people.items[viewer].sub.video[i]
+        let .Some(k) = slot.track else { continue }
+        let .Some(at) = r.tracks.at(k.to_u64()) else { continue }
+        let t: view Track = r.tracks.items[at]
+        let demand = demand_of(r.people.items[viewer], t)
+        let .Some(size) = demand else { choices.push((i, [])); continue }
+        if t.muted || !is_on_screen(demand) { choices.push((i, [])); continue }
+        let usable = [l for l in 0..t.layers.len() if t.layers[l].is_usable(now)]
+        // The largest worth sending for a tile of this size, else the smallest above it.
+        let best = layer_for_size(t.sizes, size.0, size.1)
+        let most: u64 = 0
+        for n in 0..usable.len() { if usable[n] <= best { most = n } }
+        let current: Option<u64> = .None
+        if slot.pick.current is .Some(c) { current = usable.find_index({ l => l == c.to_u64() }) }
+        requests.push(Request { priority: r.priority(t, size), rates: t.rates(usable, now), max_layer: most, current })
+        choices.push((i, move usable))
+    }
+
+    let audio: u64 = 0
+    for s in r.people.items[viewer].sub.audio { if s.track.is_some() { audio += AUDIO_BITRATE } }
+    let used: u64 = 0
+    for q in requests { if q.current is .Some(c) { used += q.rates[c] } }
+    let result = allocate(r.people.items[viewer].sub.video_budget(audio, used, now), requests)
+    let chosen: u64 = 0
+    let all_shown = true
+    for n in 0..requests.len() {
+        if result.layers[n] is .Some(l) { chosen += requests[n].rates[l] } else { all_shown = false }
+    }
+
+    let n: u64 = 0
+    for (i, usable) in choices {
+        let .Some(k) = r.people.items[viewer].sub.video[i].track else { continue }
+        let .Some(at) = r.tracks.at(k.to_u64()) else { continue }
+        let layer: Option<u64> = .None
+        let is_request = !usable.is_empty()
+        if is_request {
+            layer = result.layers[n]
+            n += 1
+        }
+        r.people.items[viewer].sub.video[i].pick.goal = if layer is .Some(l) { .Some(usable[l].to_u8()) } else { .None }
+        if r.people.items[viewer].sub.video[i].pick.aim(r.tracks.items[at].layers, now) is .Some(l) { r.keyframes.push((k, l)) }
+        let paused = is_request && layer.is_none()
+        if r.people.items[viewer].sub.video[i].paused != paused {
+            r.people.items[viewer].sub.video[i].paused = paused
+            let m = mk.proto.ServerMessage.TrackPaused { sid: r.tracks.items[at].sid.clone(), paused }
+            if r.people.items[viewer].signal is .Some(conn) { cx.tell(conn, m) }
+        }
+    }
+
+    // Let the estimator look for more bandwidth only while there is a use for it.
+    let s: view Subscriber = r.people.items[viewer].sub
+    let satisfied = result.next_step >= result.ideal && s.estimate >= result.ideal + audio
+    let minimum = if satisfied { 0 } else { result.next_step + audio }
+    let desired = result.ideal + audio + result.ideal / 5
+    // Someone who is missing a video altogether can't afford a rest.
+    if s.is_resting(now) && all_shown {
+        minimum = 0
+        desired = chosen + audio
+    }
+    let peer = s.peer
+    if has_moved(minimum, s.bwe.0) || has_moved(desired, s.bwe.1) {
+        r.people.items[viewer].sub.bwe = (minimum, desired)
+        if r.peers.at(peer) is .Some(at) {
+            r.peers.items[at].conn.set_bitrate(minimum, desired)
+            r.mark(at)
+        }
+    }
+}
+
+/// By more than a tenth.
+priv fn has_moved(a: u64, b: u64) -> bool { (if a > b { a - b } else { b - a }) > b / 10 }
+
+priv fn Room.aim_all(mut r: Room, now: u64) {
+    for v in mut r.people.items {
+        for slot in mut v.sub.video {
+            if slot.track is .Some(k) && r.tracks.at(k.to_u64()) is .Some(at) {
+                if slot.pick.aim(r.tracks.items[at].layers, now) is .Some(l) { r.keyframes.push((k, l)) }
+            }
+        }
+    }
+}
+
+/// Tells senders which layers anyone is using.
+priv fn Room.update_wanted_layers(mut r: Room, mut cx: Ctx) {
+    for at in 0..r.tracks.len() {
+        if !r.tracks.items[at].is_video() || r.tracks.items[at].muted { continue }
+        let bits: u8 = 0
+        for (viewer, slot) in r.tracks.items[at].viewers {
+            let .Some(v) = r.people.at(viewer.to_u64()) else { continue }
+            let n = slot.to_u64()
+            if n < r.people.items[v].sub.video.len() { bits |= r.people.items[v].sub.video[n].pick.bits() }
+        }
+        let wanted = r.tracks.items[at].wanted
+        if bits & ~wanted != 0 {
+            bits |= wanted
+        } else if bits != wanted {
+            let started = r.tracks.items[at].unwanted_since ?? cx.now
+            r.tracks.items[at].unwanted_since = .Some(started)
+            if since(started, cx.now) < LAYER_LINGER { continue }
+        }
+        r.tracks.items[at].unwanted_since = .None
+        if bits == wanted { continue }
+        r.tracks.items[at].wanted = bits
+        let rids: Vec<str> = []
+        for i in 0..r.tracks.items[at].layers.len() {
+            let on = bits >> i.to_u8() & 1 != 0
+            if on != (wanted >> i.to_u8() & 1 != 0) {
+                r.tracks.items[at].layers[i].wanted_since = if on { .Some(cx.now) } else { .None }
+            }
+            if on { rids.push(r.tracks.items[at].sizes[i].rid.clone()) }
+        }
+        r.tell(mut cx, r.tracks.items[at].owner, .WantedLayers { sid: r.tracks.items[at].sid.clone(), rids: move rids })
+    }
+}
+
+fn Room.send_keyframe_requests(mut r: Room, now: u64) {
+    let asked = std.mem.take(mut r.keyframes)
+    for (key, layer) in asked {
+        let .Some(at) = r.tracks.at(key.to_u64()) else { continue }
+        let l = layer.to_u64()
+        if l >= r.tracks.items[at].layers.len() { continue }
+        let .Some(ssrc) = r.tracks.items[at].layers[l].ssrc else { continue }
+        // Several viewers may have asked at once.
+        if r.tracks.items[at].layers[l].keyframe_asked is .Some(t) && since(t, now) < KEYFRAME_INTERVAL {
+            if t != now { r.tracks.items[at].layers[l].keyframe_owed = true }
+            continue
+        }
+        r.tracks.items[at].layers[l].keyframe_asked = .Some(now)
+        r.tracks.items[at].layers[l].keyframe_owed = false
+        let .Some(p) = r.peers.at(r.tracks.items[at].peer) else { continue }
+        r.peers.items[p].conn.request_keyframe(ssrc)
+        r.mark(p)
+    }
+    asked.clear()
+    r.keyframes = move asked
+}
+
+// -------------------------------------------------------------------- packets
+
+fn Room.on_events(mut r: Room, mut cx: Ctx, id: u64, events: Vec<mk.rtc.Event>, now: u64) {
+    for e in events {
+        match e {
+            .Rtp { packet } => {
+                r.forward(mut cx, id, packet)
+                cx.io.pool.release(packet.payload)
+            },
+            .SenderReport { line, rid, ntp, rtp_time, received_at } => {
+                let .Some(p) = r.peers.at(id) else { continue }
+                let .Some((at, layer)) = r.find_layer(p, line, rid) else { continue }
+                let owner = r.person(r.tracks.items[at].owner)
+                r.people.items[owner].clock.on_report(ntp, received_at)
+                r.tracks.items[at].layers[layer].clock.on_report(ntp, rtp_time)
+            },
+            .KeyframeRequest { line } => {
+                let .Some(v) = r.viewer_of(id) else { continue }
+                for s in r.people.items[v].sub.video {
+                    if s.line == line && s.track is .Some(k) && s.pick.current is .Some(l) { r.keyframes.push((k, l)) }
+                }
+            },
+            .Estimate { bitrate } => {
+                let .Some(v) = r.viewer_of(id) else { continue }
+                r.people.items[v].sub.estimate = bitrate
+                r.reallocate(mut cx, v)
+            },
+            .Connected => if r.peers.at(id) is .Some(p) { let _ = r.media.refresh.insert(r.peers.items[p].owner) },
+            .Path { up } => {
+                let .Some(p) = r.peers.at(id) else { continue }
+                if up {
+                    r.peers.items[p].lost_since = .None
+                } else if r.peers.items[p].lost_since.is_none() {
+                    r.peers.items[p].lost_since = .Some(now)
+                }
+            },
+            .Stats { ingress_loss, egress_loss, rtt } => {
+                let .Some(p) = r.peers.at(id) else { continue }
+                let sends = r.peers.items[p].direction == .Subscriber
+                let loss = (if sends { egress_loss } else { ingress_loss }) ?? 0.0
+                r.peers.items[p].loss = loss
+                r.peers.items[p].copies = copies_for(loss, r.peers.items[p].copies)
+                let delay: u64 = 0
+                let latest = if rtt.is_some() { rtt } else { r.peers.items[p].rtt }
+                if latest is .Some(t) {
+                    let best = std.num.min(r.peers.items[p].best_rtt ?? t, t)
+                    r.peers.items[p].rtt = .Some(t)
+                    r.peers.items[p].best_rtt = .Some(best)
+                    delay = t - best
+                }
+                if r.viewer_of(id) is .Some(v) { r.people.items[v].sub.note_network(loss, delay, now) }
+            },
+        }
+    }
+}
+
+/// Position of the participant this connection carries media to.
+priv fn Room.viewer_of(r: Room, id: u64) -> Option<u64> {
+    let .Some(p) = r.peers.at(id) else { return .None }
+    let .Some(v) = r.people.at(r.peers.items[p].owner.to_u64()) else { return .None }
+    if r.people.items[v].sub.peer == id { .Some(v) } else { .None }
+}
+
+/// Positions of the track and the layer that come in on an m-line.
+priv fn Room.find_layer(r: Room, peer: u64, line: u32, rid: str) -> Option<(u64, u64)> {
+    let .Some(owner) = r.people.at(r.peers.items[peer].owner.to_u64()) else { return .None }
+    let mine = r.people.items[owner].tracks.len()
+    // The newest first: a line can be used again for another track.
+    for i in 0..mine {
+        let .Some(at) = r.tracks.at(r.people.items[owner].tracks[mine - 1 - i].to_u64()) else { continue }
+        if r.tracks.items[at].line != line || r.tracks.items[at].peer != r.peers.items[peer].id { continue }
+        if rid.is_empty() { return .Some((at, 0)) }
+        let .Some(layer) = r.tracks.items[at].sizes.find_index({ s => s.rid == rid }) else { return .None }
+        return .Some((at, layer))
+    }
+    .None
+}
+
+/// Positions of the track and the layer a packet belongs to.
+priv fn Room.locate(mut r: Room, peer: u64, ssrc: u32) -> Option<(u64, u64)> {
+    for s in r.peers.items[peer].sources {
+        if s.ssrc == ssrc { return if r.tracks.at(s.track.to_u64()) is .Some(at) { .Some((at, s.layer.to_u64())) } else { .None } }
+    }
+    let .Some(name) = r.peers.items[peer].conn.stream(ssrc) else { return .None }
+    let .Some((at, layer)) = r.find_layer(peer, name.line, name.rid) else { return .None }
+    if r.tracks.items[at].layers[layer].ssrc is .Some(old) { r.peers.items[peer].sources.retain({ s => s.ssrc != old }) }
+    r.tracks.items[at].layers[layer].ssrc = .Some(ssrc)
+    r.tracks.items[at].layers[layer].clock = TrackClock.new()
+    r.tracks.items[at].layers[layer].entrance = Entrance.new()
+    r.peers.items[peer].sources.push(Source { ssrc, track: r.tracks.items[at].key, layer: layer.to_u8() })
+    .Some((at, layer))
+}
+
+/// What is the same for everyone a packet goes to.
+priv struct Passing { codec: Codec, layer: u8, starts: bool, captured: u64, now: u64, packet: mk.rtc.RtpPacket }
+
+/// Sends a packet to everyone who watches its layer. Runs for every packet, so nothing in here
+/// may allocate.
+priv fn Room.forward(mut r: Room, mut cx: Ctx, from: u64, p: mk.rtc.RtpPacket) {
+    let .Some(sender) = r.peers.at(from) else { return }
+    let .Some((at, layer)) = r.locate(sender, p.ssrc) else { return }
+    let .Some(codec) = r.peers.items[sender].codec(p.pt) else { return }
+    let clock = r.people.items[r.person(r.tracks.items[at].owner)].clock
+    let x = r.tracks.items[at].take_packet(mut cx.io.pool, clock, codec, layer, p, cx.now)
+    if r.tracks.items[at].muted { return }
+    let audio = codec == .Opus
+    for n in 0..r.tracks.items[at].viewers.len() {
+        let (viewer, slot) = r.tracks.items[at].viewers[n]
+        let .Some(v) = r.people.at(viewer.to_u64()) else { continue }
+        let .Some(to) = r.peers.at(r.people.items[v].sub.peer) else { continue }
+        let s = slot.to_u64()
+        let sent = if audio {
+            s < r.people.items[v].sub.audio.len() && relay(mut r.people.items[v].sub.audio[s], mut r.peers.items[to], mut r.tracks.items[at].history, mut cx.io, x)
+        } else {
+            s < r.people.items[v].sub.video.len() && relay(mut r.people.items[v].sub.video[s], mut r.peers.items[to], mut r.tracks.items[at].history, mut cx.io, x)
+        }
+        if sent { r.mark(to) }
+    }
+}
+
+/// Notes what a new packet says about its track.
+priv fn Track.take_packet(
+    mut t: Track, mut pool: mk.rtc.Pool, sender: SenderClock, codec: Codec, layer: u64, p: mk.rtc.RtpPacket, now: u64,
+) -> Passing {
+    t.layers[layer].bytes += p.payload.len.to_u64()
+    t.layers[layer].last_packet = .Some(p.received_at)
+    t.layers[layer].skipped = 0
+    let captured = t.layers[layer].clock.wallclock(sender, p.timestamp, codec.clock_rate(), p.received_at)
+    let starts = t.layers[layer].entrance.opens(codec, p.seq, pool.bytes(p.payload))
+    if p.marker {
+        for i in 0..t.layers.len() {
+            if i == layer { continue }
+            if t.layers[i].skipped == 0 { t.layers[i].skipped_since = p.received_at }
+            t.layers[i].skipped = t.layers[i].skipped.wrapping_add(1)
+        }
+    }
+    if codec == .Opus && !t.muted {
+        // Without the level extension, tell speech from silence by packet size.
+        let guess: i8 = if p.payload.len > 20 { -30 } else { -127 }
+        t.loudness.update(p.audio_level ?? guess, p.voice_activity, p.received_at)
+        t.history.push(mut pool, p.seq, p.timestamp, p.payload)
+    }
+    Passing { codec, layer: layer.to_u8(), starts, captured, now, packet: p }
+}
+
+/// Sends a packet to one viewer. False if it isn't for them.
+priv fn relay(mut slot: Slot, mut peer: Peer, mut history: History, mut io: mk.rtc.Io, x: Passing) -> bool {
+    let p = x.packet
+    let copies = if x.codec == .Opus { peer.copies } else { 0 }
+    if slot.pick.current != .Some(x.layer) {
+        if slot.pick.target != .Some(x.layer) || !x.starts || !slot.ready || !peer.conn.is_connected() { return false }
+        slot.munger.switch(x.codec, p.seq, p.timestamp, x.captured, io.pool.bytes(p.payload))
+        slot.pick.current = .Some(x.layer)
+        copies = 0
+    }
+    let .Some(m) = slot.munger.map(x.codec, p.seq, p.timestamp, x.captured, io.pool.bytes(p.payload)) else { return false }
+    let .Some(pt) = peer.pt(x.codec) else { return false }
+    let payload = p.payload
+    let packed: Option<mk.rtc.Payload> = .None
+    if copies > 0 && peer.red() is .Some(red) {
+        packed = history.with_copies(mut io.pool, copies, pt)
+        if packed is .Some(both) {
+            payload = both
+            pt = red
+        }
+    }
+    if packed.is_none() { io.pool.retain(payload) }
+    peer.conn.write(mut io, slot.line, mk.rtc.Write {
+        pt, seq: m.seq, timestamp: m.ts, captured: x.captured, marker: p.marker, nackable: x.codec != .Opus,
+        audio_level: p.audio_level, voice_activity: p.voice_activity, payload, vp8: m.vp8_patch,
+    }, x.now)
+    true
+}
+
+// -------------------------------------------------------------------- periodic
+
+fn Room.media_tick(mut r: Room, mut cx: Ctx) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    r.media.ticks += 1
+    r.update_speakers(mut cx)
+    if r.media.ticks % 5 == 0 {
+        for t in mut r.tracks.items { t.measure(cx.now) }
+    }
+    if r.media.ticks % 10 == 0 {
+        for v in 0..r.people.len() { r.reallocate(mut cx, v) }
+        r.update_quality(mut cx)
+    }
+    r.aim_all(cx.now)
+    r.update_wanted_layers(mut cx)
+    for t in r.tracks.items {
+        for i in 0..t.layers.len() { if t.layers[i].keyframe_owed { r.keyframes.push((t.key, i.to_u8())) } }
+    }
+    r.drop_dead_peers(mut cx)
+}
+
+/// Works out the bitrate of each layer. Called twice a second.
+priv fn Track.measure(mut t: Track, now: u64) {
+    for l in mut t.layers {
+        let rate = l.bytes.to_f64() * 8.0 * 2.0
+        l.bytes = 0
+        if !(l.last_packet is .Some(at)) || since(at, now) > LAYER_PAUSE { continue }
+        l.bitrate = if l.bitrate == 0.0 { rate } else { l.bitrate * 0.7 + rate * 0.3 }
+    }
+}
+
+priv fn Room.update_speakers(mut r: Room, mut cx: Ctx) {
+    let now = cx.now
+    let levels: Vec<(u32, Loudness)> = Vec.with_capacity(r.media.ranked.len())
+    for k in r.media.ranked {
+        let .Some(at) = r.tracks.at(k.to_u64()) else { continue }
+        r.tracks.items[at].loudness.tick(now)
+        levels.push((k, r.tracks.items[at].loudness))
+    }
+    let audible = std.num.min(r.media.ranked.len(), r.config.audio_slots.to_u64())
+    r.media.ranked = loudest(levels, r.media.ranked[..audible], std.u64.MAX, now)
+    for v in 0..r.people.len() {
+        if r.assign_audio(v, now) { r.send_slots(mut cx, r.people.items[v].key) }
+    }
+
+    // Position and level.
+    let speaking: Vec<(u64, f32)> = []
+    for k in r.media.ranked {
+        let .Some(at) = r.tracks.at(k.to_u64()) else { continue }
+        let t: view Track = r.tracks.items[at]
+        if t.source == .Microphone && t.loudness.is_speaking(now) { speaking.push((r.person(t.owner), t.loudness.normalised())) }
+    }
+    let names = [r.people.items[s.0].identity.clone() for s in speaking]
+    let changed = !same_people(names, r.media.speakers)
+    // Level meters are for small rooms. Large ones only hear about changes.
+    let meters = !names.is_empty() && r.people.len() <= 50 && r.media.ticks % 3 == 0
+    r.media.speakers = move names
+    if !changed && !meters { return }
+
+    let everyone: Vec<u64> = []
+    for v in r.people.items {
+        let .Some(conn) = v.signal else { continue }
+        if speaking.all({ s => r.may_hear_of(v, s.0) }) {
+            everyone.push(conn)
+        } else {
+            let some = [mk.proto.Speaker { identity: r.people.items[s.0].identity.clone(), level: s.1 } for s in speaking if r.may_hear_of(v, s.0)]
+            cx.tell(conn, .ActiveSpeakers(move some))
+        }
+    }
+    if everyone.is_empty() { return }
+    let all = [mk.proto.Speaker { identity: r.people.items[s.0].identity.clone(), level: s.1 } for s in speaking]
+    cx.out.push(.Text { conns: move everyone, text: std.json.encode(mk.proto.ServerMessage.ActiveSpeakers(move all)) })
+}
+
+priv fn Room.may_hear_of(r: Room, v: Participant, other: u64) -> bool {
+    let key = r.people.items[other].key
+    key == v.key || v.sees.contains(key)
+}
+
+/// Whether both lists name the same people, in any order.
+priv fn same_people(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    let (x, y) = (a.clone(), b.clone())
+    x.sort()
+    y.sort()
+    x == y
+}
+
+priv fn Room.update_quality(mut r: Room, mut cx: Ctx) {
+    for i in 0..r.people.len() {
+        let worst: mk.proto.ConnectionQuality = .Excellent
+        for id in [r.people.items[i].publisher, r.people.items[i].sub.peer] {
+            let .Some(at) = r.peers.at(id) else { continue }
+            let p: view Peer = r.peers.items[at]
+            let quality: mk.proto.ConnectionQuality = if p.lost_since is .Some(t) && since(t, cx.now) >= 2_000_000 {
+                .Lost
+            } else if p.loss > 0.08 {
+                .Poor
+            } else if p.loss > 0.02 || (p.rtt ?? 0) > 400_000 {
+                .Good
+            } else {
+                .Excellent
+            }
+            if quality > worst { worst = quality }
+        }
+        if worst == r.people.items[i].quality { continue }
+        r.people.items[i].quality = worst
+        r.broadcast_about(mut cx, r.people.items[i].key, .ConnectionQuality {
+            identity: r.people.items[i].identity.clone(), quality: worst,
+        })
+    }
+}
+
+priv fn Room.drop_dead_peers(mut r: Room, mut cx: Ctx) needs { std.sys.Net, std.sys.Clock, mk.native.Crypto } {
+    let dead: Vec<(u64, u32)> = []
+    for p in r.peers.items {
+        if p.dead || p.lost_since is .Some(t) && since(t, cx.now) > PEER_TIMEOUT { dead.push((p.id, p.owner)) }
+    }
+    for (id, owner) in dead {
+        r.close_peer(mut cx, id)
+        let .Some(i) = r.people.at(owner.to_u64()) else { continue }
+        if r.people.items[i].publisher == id {
+            r.people.items[i].publisher = 0
+            for k in r.people.items[i].tracks.clone() { r.unpublish(mut cx, k) }
+        } else if r.people.items[i].sub.peer == id {
+            r.people.items[i].sub = Subscriber.none()
+            r.release_slots(owner)
+        }
+    }
+}

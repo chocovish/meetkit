@@ -1,0 +1,288 @@
+namespace mk.rtc
+
+priv const SEC: u64 = 1_000_000
+
+priv fn addr(host: u32, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0a00_0000 + host), port)
+}
+
+priv fn host_on(a: std.sys.SocketAddr) -> Vec<LocalCandidate> { [LocalCandidate { addr: a }] }
+
+/// A lite server that knows the credentials of a client.
+priv fn lite_server() -> Ice needs { mk.native.Crypto } {
+    let ice = Ice.new(true, host_on(addr(1, 7_000)))
+    ice.set_remote("client", "clientpassword")
+    ice
+}
+
+/// A client's check, and what the server does with it: accepted, and the bytes it sent.
+priv struct Check { ufrag: str = "client", pwd: Option<str> = .None, from: std.sys.SocketAddr, priority: u32 = 100, choose: bool = false }
+
+priv fn check_from(mut ice: Ice, c: Check, now: u64, mut out: Outbox) -> bool {
+    let data = std.bytes.Bytes.new()
+    let id: [u8; 12] = [7; 12]
+    let creds = ice.offered()
+    write_stun_check(mut data, id, "${creds.ufrag}:${c.ufrag}", c.pwd ?? creds.pwd.clone(), c.priority, true, 5, c.choose)
+    ice.receive(data.view_of(), c.from, addr(1, 7_000), false, now, mut out)
+}
+
+test "candidates are read" {
+    let .Some(c) = parse_ice_candidate("candidate:1 1 udp 2113937151 192.168.1.4 51234 typ host generation 0 ufrag abc network-cost 999") else { fail std.NotFound {} }
+    assert c.addr.text() == "192.168.1.4:51234"
+    assert c.priority == 2_113_937_151
+    assert c.ufrag == "abc"
+    assert !c.tcp
+    let .Some(c) = parse_ice_candidate("a=candidate:1 1 TCP 1518280447 2001:db8::1 9 typ host tcptype active") else { fail std.NotFound {} }
+    assert c.tcp && c.active && c.addr.is_v6()
+    for bad in [
+        "", "candidate:", "candidate:1 1 udp 1 1.2.3.4 5 typ", "candidate:1 2 udp 1 1.2.3.4 5 typ host",
+        "candidate:1 1 udp 1 8d1f1b2a-6f5b.local 5 typ host", "candidate:1 1 udp 1 1.2.3.4 0 typ host",
+        "candidate:1 1 udp 1 1.2.3.4 70000 typ host", "candidate:1 1 udp 99999999999 1.2.3.4 5 typ host",
+        "candidate:1 1 udp 1 0.0.0.0 5 typ host", "candidate:1 1 sctp 1 1.2.3.4 5 typ host", "candidate:1 1 udp 1 1.2.3.4 5 typ moon",
+        "1 1 udp 1 1.2.3.4 5 typ host x", "candidate:1 1 udp -1 1.2.3.4 5 typ host",
+    ] { assert parse_ice_candidate(bad) is .None }
+}
+
+test "our candidates as text" {
+    provide { mk.native.Crypto } {
+        let v6 = std.sys.SocketAddr.parse("[2001:db8::1]:7000")?
+        let ice = Ice.new(false, [
+            LocalCandidate { addr: addr(1, 7_000) }, LocalCandidate { addr: v6 }, LocalCandidate { addr: addr(2, 7_000) },
+            LocalCandidate { addr: addr(9, 9_000), base: .Some(addr(1, 7_000)) }, LocalCandidate { addr: addr(1, 7_001), tcp: true },
+            LocalCandidate { addr: std.sys.SocketAddr.parse("169.254.0.1:7000")? },
+        ])
+        let text = ""
+        ice.write_candidates(mut text)
+        let lines = text.split("\r\n")
+        assert lines.len() == 6
+        let u = ice.local.ufrag.clone()
+        let first = (126u32 << 24) + (65_534 << 8) + 255
+        assert lines[0].ends_with(" 1 udp $first 10.0.0.1 7000 typ host ufrag $u")
+        assert lines[1].ends_with(" 1 udp ${first + 256} 2001:db8::1 7000 typ host ufrag $u")
+        assert lines[2].ends_with(" 1 udp ${first - 512} 10.0.0.2 7000 typ host ufrag $u")
+        assert lines[3].ends_with(" 10.0.0.9 9000 typ srflx raddr 0.0.0.0 rport 0 ufrag $u")
+        assert lines[4].contains(" 1 tcp ") && lines[4].ends_with(" 10.0.0.1 7001 typ host tcptype passive ufrag $u")
+        assert lines[0].starts_with("a=candidate:")
+        assert ice.local.ufrag.len() == 16 && ice.local.pwd.len() == 22
+    }
+}
+
+test "a lite server answers and follows the client's choice" {
+    provide { mk.native.Crypto } {
+        let ice = lite_server()
+        let out = Outbox.new()
+        assert ice.take_change() is .None
+        assert check_from(mut ice, Check { from: addr(5, 50) }, SEC, mut out)
+        assert out.sends.len() == 1
+        assert out.sends[0].to == addr(5, 50)
+        let .Some(m) = parse_stun(out.bytes.view_of()) else { fail std.NotFound {} }
+        assert m.kind == .Success
+        assert m.mapped == .Some(addr(5, 50))
+        assert m.check_integrity(out.bytes.view_of(), ice.local.pwd)
+        // Answered, but not chosen yet.
+        assert ice.path is .None && !ice.is_connected()
+        assert ice.is_validated(addr(5, 50)) && !ice.is_validated(addr(5, 51))
+        assert check_from(mut ice, Check { from: addr(5, 50), choose: true }, SEC, mut out)
+        assert ice.path is .Some(p) && p.to == addr(5, 50)
+        assert ice.take_change() == .Some(true)
+        assert ice.take_change() is .None
+        assert ice.is_connected()
+    }
+}
+
+test "strangers are refused" {
+    provide { mk.native.Crypto } {
+        let ice = lite_server()
+        let out = Outbox.new()
+        assert !check_from(mut ice, Check { pwd: .Some("guess"), from: addr(5, 50) }, SEC, mut out)
+        assert !check_from(mut ice, Check { ufrag: "other", from: addr(5, 50) }, SEC, mut out)
+        assert !check_from(mut ice, Check { from: addr(5, 0) }, SEC, mut out)
+        let garbage = std.bytes.Bytes.zeroed(40)
+        assert !ice.receive(garbage.view_of(), addr(5, 50), addr(1, 7_000), false, SEC, mut out)
+        assert out.sends.is_empty()
+        assert !ice.is_validated(addr(5, 50))
+    }
+}
+
+test "a path is lost after 15 seconds without checks" {
+    provide { mk.native.Crypto } {
+        let ice = lite_server()
+        let out = Outbox.new()
+        let _ = check_from(mut ice, Check { from: addr(5, 50), choose: true }, SEC, mut out)
+        let _ = ice.take_change()
+        assert ice.next_timeout() == 16 * SEC
+        ice.poll(16 * SEC - 1, mut out)
+        assert ice.take_change() is .None
+        assert ice.next_timeout() == 16 * SEC
+        ice.poll(16 * SEC, mut out)
+        assert ice.take_change() == .Some(false)
+        assert !ice.is_connected()
+        assert ice.next_timeout() == NEVER
+        // And comes back.
+        let _ = check_from(mut ice, Check { from: addr(5, 50), choose: true }, 20 * SEC, mut out)
+        assert ice.take_change() == .Some(true)
+    }
+}
+
+test "the server changes path with the client" {
+    provide { mk.native.Crypto } {
+        let ice = lite_server()
+        let out = Outbox.new()
+        let (good, bad) = (addr(5, 50), addr(6, 60))
+        let _ = check_from(mut ice, Check { from: bad, priority: 10, choose: true }, SEC, mut out)
+        assert ice.path is .Some(p) && p.to == bad
+        // A better one wins at once.
+        let _ = check_from(mut ice, Check { from: good, priority: 20, choose: true }, 2 * SEC, mut out)
+        assert ice.path is .Some(p) && p.to == good
+        // A worse one only when the better one is no longer chosen.
+        let _ = check_from(mut ice, Check { from: bad, priority: 10, choose: true }, 3 * SEC, mut out)
+        assert ice.path is .Some(p) && p.to == good
+        assert ice.next_timeout() == 8 * SEC
+        let _ = check_from(mut ice, Check { from: bad, priority: 10, choose: true }, 7 * SEC, mut out)
+        ice.poll(8 * SEC, mut out)
+        assert ice.path is .Some(p) && p.to == bad
+        assert ice.next_timeout() > 8 * SEC
+        // A new port of the same client counts as soon as it is chosen.
+        let _ = check_from(mut ice, Check { from: addr(6, 61), priority: 10, choose: true }, 9 * SEC, mut out)
+        assert ice.path is .Some(p) && p.to == addr(6, 61)
+    }
+}
+
+test "checks wait for the client's description" {
+    provide { mk.native.Crypto } {
+        let ice = Ice.new(true, host_on(addr(1, 7_000)))
+        let out = Outbox.new()
+        assert check_from(mut ice, Check { from: addr(5, 50), choose: true }, SEC, mut out)
+        assert check_from(mut ice, Check { ufrag: "liar", from: addr(6, 60), choose: true }, SEC, mut out)
+        ice.poll(2 * SEC, mut out)
+        assert out.sends.is_empty()
+        ice.set_remote("client", "clientpassword")
+        assert ice.next_timeout() == 0
+        ice.poll(3 * SEC, mut out)
+        assert out.sends.len() == 1 && out.sends[0].to == addr(5, 50)
+        assert ice.is_connected()
+        assert ice.next_timeout() == 16 * SEC
+    }
+}
+
+test "during an offered restart both credentials work" {
+    provide { mk.native.Crypto } {
+        let ice = lite_server()
+        let out = Outbox.new()
+        let _ = check_from(mut ice, Check { from: addr(5, 50), choose: true }, SEC, mut out)
+        let _ = ice.take_change()
+        ice.next = .Some(IceCreds.random())
+        let old = std.bytes.Bytes.new()
+        write_stun_check(mut old, [1; 12], "${ice.local.ufrag}:client", ice.local.pwd, 10, true, 5, true)
+        assert ice.receive(old.view_of(), addr(5, 50), addr(1, 7_000), false, 2 * SEC, mut out)
+        assert out.sends.len() == 2
+        // Those for the new ones are answered once we know who asks.
+        assert check_from(mut ice, Check { ufrag: "again", from: addr(5, 51), choose: true }, 2 * SEC, mut out)
+        assert out.sends.len() == 2
+        ice.poll(2 * SEC, mut out)
+        assert out.sends.len() == 2
+        ice.commit_restart()
+        ice.set_remote("again", "newpassword")
+        // The old path stays in use until there is a new one.
+        assert ice.path is .Some(p) && p.to == addr(5, 50)
+        assert !ice.is_connected()
+        ice.poll(3 * SEC, mut out)
+        assert out.sends.len() == 3
+        assert ice.path is .Some(p) && p.to == addr(5, 51)
+        assert ice.take_change() == .Some(true)
+        assert !ice.receive(old.view_of(), addr(5, 50), addr(1, 7_000), false, 3 * SEC, mut out)
+    }
+}
+
+test "candidates alone don't connect" {
+    provide { mk.native.Crypto } {
+        let ice = lite_server()
+        let out = Outbox.new()
+        let .Some(c) = parse_ice_candidate("candidate:1 1 udp 500 10.0.0.5 50 typ host") else { fail std.NotFound {} }
+        ice.add_candidate(c)
+        ice.poll(SEC, mut out)
+        assert out.sends.is_empty() && !ice.is_validated(addr(5, 50))
+        ice.poll(16 * SEC, mut out)
+        assert ice.take_change() == .Some(false)
+    }
+}
+
+/// Runs two agents against each other, each behind its own address, until `until`.
+priv fn run_pair(mut a: Ice, mut b: Ice, ends: (std.sys.SocketAddr, std.sys.SocketAddr), from: u64, until: u64) -> u64 needs { mk.native.Crypto } {
+    let (out_a, out_b) = (Outbox.new(), Outbox.new())
+    let now = from
+    let packets: u64 = 0
+    while now < until {
+        a.poll(now, mut out_a)
+        b.poll(now, mut out_b)
+        for _ in 0..4 {
+            for s in out_a.sends { if s.to == ends.1 { let _ = b.receive(out_a.bytes.view_range(s.start.to_u64(), (s.start + s.len).to_u64()), ends.0, ends.1, false, now, mut out_b) } }
+            packets += out_a.sends.len()
+            out_a.clear()
+            for s in out_b.sends { if s.to == ends.0 { let _ = a.receive(out_b.bytes.view_range(s.start.to_u64(), (s.start + s.len).to_u64()), ends.1, ends.0, false, now, mut out_a) } }
+            packets += out_b.sends.len()
+            out_b.clear()
+        }
+        let next = std.num.min(a.next_timeout(), b.next_timeout())
+        now = std.num.max(now + 1_000, std.num.min(next, until))
+    }
+    packets
+}
+
+priv fn introduce(mut a: Ice, b: Ice) {
+    a.set_remote(b.local.ufrag, b.local.pwd)
+    let text = ""
+    b.write_candidates(mut text)
+    for line in text.split("\r\n") { if parse_ice_candidate(line) is .Some(c) { a.add_candidate(c) } }
+}
+
+test "two full agents agree on a path and keep it" {
+    provide { mk.native.Crypto } {
+        let ends = (addr(1, 7_000), addr(5, 50))
+        for same_role in [false, true] {
+            let a = Ice.new(false, host_on(ends.0))
+            let b = Ice.new(false, host_on(ends.1))
+            a.set_controlling(true)
+            // Both may believe to be in charge; the tie breaker decides.
+            b.set_controlling(same_role)
+            introduce(mut a, b)
+            introduce(mut b, a)
+            let _ = run_pair(mut a, mut b, ends, SEC, 3 * SEC)
+            assert a.is_connected() && b.is_connected()
+            assert a.controlling != b.controlling
+            assert a.path is .Some(p) && p.to == ends.1
+            assert b.path is .Some(p) && p.to == ends.0
+            // A check each way every 3 s, and its answer.
+            let packets = run_pair(mut a, mut b, ends, 3 * SEC, 63 * SEC)
+            assert packets < 120
+            assert a.is_connected() && b.is_connected()
+            assert a.take_change() == .Some(true)
+            // Then the other side is gone.
+            let out = Outbox.new()
+            let now = 63 * SEC
+            while a.is_connected() && now < 200 * SEC {
+                a.poll(now, mut out)
+                now += 50_000
+            }
+            assert now > 75 * SEC && now < 100 * SEC
+            assert a.take_change() == .Some(false)
+        }
+    }
+}
+
+test "a full agent finds a lite one" {
+    provide { mk.native.Crypto } {
+        let ends = (addr(1, 7_000), addr(5, 50))
+        let server = Ice.new(true, host_on(ends.0))
+        let client = Ice.new(false, host_on(ends.1))
+        client.set_controlling(true)
+        introduce(mut client, server)
+        // The server never hears of the client's address.
+        server.set_remote(client.local.ufrag, client.local.pwd)
+        let _ = run_pair(mut server, mut client, ends, SEC, 2 * SEC)
+        assert server.is_connected() && client.is_connected()
+        assert server.path is .Some(p) && p.to == ends.1
+        let _ = run_pair(mut server, mut client, ends, 2 * SEC, 60 * SEC)
+        assert server.is_connected() && client.is_connected()
+    }
+}

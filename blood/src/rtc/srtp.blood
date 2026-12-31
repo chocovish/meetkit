@@ -1,0 +1,233 @@
+/// SRTP and SRTCP (RFC 3711, RFC 7714) with the keys of the DTLS handshake.
+namespace mk.rtc
+
+/// Longest addition to an RTP packet and to an RTCP packet.
+pub const SRTP_OVERHEAD: u64 = 16
+pub const SRTCP_OVERHEAD: u64 = 20
+
+/// Profile numbers as `dtls_finish` reports them.
+pub const SRTP_AES128_CM_SHA1_80: u32 = 1
+pub const SRTP_AEAD_AES_128_GCM: u32 = 7
+pub const SRTP_AEAD_AES_256_GCM: u32 = 8
+
+priv const SRTP_CM_TAG: u64 = 10
+priv const SRTP_GCM_TAG: u64 = 16
+priv const SRTCP_HEAD: u64 = 8
+priv const SRTCP_ENCRYPTED: u32 = 0x8000_0000
+
+/// One direction of a session. Make one per direction, and `close` it before it is dropped.
+pub struct Srtp {
+    priv gcm: bool
+    priv rtp: mk.native.Cipher
+    priv rtcp: mk.native.Cipher
+    priv rtp_salt: [u8; 14]
+    priv rtcp_salt: [u8; 14]
+    /// Counts the RTCP packets we send.
+    priv rtcp_index: u32
+    priv open: bool
+}
+
+/// Reads `keys` of `dtls_finish`: both keys, client first, then both salts. `client` picks whose
+/// packets this is for: what we send if we were the DTLS client, what we receive if we weren't.
+pub fn Srtp.new(profile: u32, keys: [u8], client: bool) -> Option<Srtp> needs { mk.native.Crypto } {
+    let key_len: u64 = if profile == SRTP_AEAD_AES_256_GCM { 32 } else { 16 }
+    let salt_len: u64 = if profile == SRTP_AES128_CM_SHA1_80 { 14 } else { 12 }
+    if profile != SRTP_AEAD_AES_256_GCM && profile != SRTP_AEAD_AES_128_GCM && profile != SRTP_AES128_CM_SHA1_80 { return .None }
+    if keys.len() < 2 * (key_len + salt_len) { return .None }
+    let side: u64 = if client { 0 } else { 1 }
+    let key_at = side * key_len
+    let salt_at = 2 * key_len + side * salt_len
+    let key = keys[key_at..key_at + key_len]
+    let salt = keys[salt_at..salt_at + salt_len]
+
+    let derived: [u8; 96] = [0; 96]
+    derive_srtp_key(key, salt, 0, mut derived[0..key_len])
+    derive_srtp_key(key, salt, 3, mut derived[32..32 + key_len])
+    let rtp_salt: [u8; 14] = [0; 14]
+    let rtcp_salt: [u8; 14] = [0; 14]
+    derive_srtp_key(key, salt, 2, mut rtp_salt[0..salt_len])
+    derive_srtp_key(key, salt, 5, mut rtcp_salt[0..salt_len])
+    let s = if profile == SRTP_AES128_CM_SHA1_80 {
+        let auth: [u8; 40] = [0; 40]
+        derive_srtp_key(key, salt, 1, mut auth[0..20])
+        derive_srtp_key(key, salt, 4, mut auth[20..40])
+        srtp_from_session_keys(derived[0..key_len], derived[32..32 + key_len], auth, rtp_salt, rtcp_salt)
+    } else {
+        srtp_from_session_keys(derived[0..key_len], derived[32..32 + key_len], [], rtp_salt, rtcp_salt)
+    }
+    std.mem.volatile_zero(mut derived)
+    s
+}
+
+/// `auth` holds the RTP and the RTCP authentication key, or nothing for GCM.
+priv fn srtp_from_session_keys(rtp_key: [u8], rtcp_key: [u8], auth: [u8], rtp_salt: [u8; 14], rtcp_salt: [u8; 14]) -> Option<Srtp> needs { mk.native.Crypto } {
+    let gcm = auth.len() == 0
+    let first = if gcm { mk.native.Crypto.cipher_gcm(rtp_key) } else { mk.native.Crypto.cipher_ctr(rtp_key, auth[0..20]) }
+    let .Some(rtp) = first else { return .None }
+    let second = if gcm { mk.native.Crypto.cipher_gcm(rtcp_key) } else { mk.native.Crypto.cipher_ctr(rtcp_key, auth[20..40]) }
+    let .Some(rtcp) = second else {
+        mk.native.Crypto.cipher_free(rtp)
+        return .None
+    }
+    .Some(Srtp { gcm, rtp, rtcp, rtp_salt, rtcp_salt, rtcp_index: 0, open: true })
+}
+
+/// Frees the ciphers. Safe to call twice; nothing can be sent or read afterwards.
+pub fn Srtp.close(mut s: Srtp) needs { mk.native.Crypto } {
+    if !s.open { return }
+    s.open = false
+    mk.native.Crypto.cipher_free(s.rtp)
+    mk.native.Crypto.cipher_free(s.rtcp)
+}
+
+/// Fills `out` with the key that `label` stands for (RFC 3711, 4.3).
+priv fn derive_srtp_key(key: [u8], salt: [u8], label: u8, mut out: [u8]) needs { mk.native.Crypto } {
+    let input: [u8; 16] = [0; 16]
+    for i in 0..salt.len() { input[i] = salt[i] }
+    input[7] ^= label
+    let block: [u8; 16] = [0; 16]
+    for i in 0..out.len() {
+        if i % 16 == 0 {
+            input[15] = (i / 16).to_u8()
+            mk.native.Crypto.aes_block(key, input, mut block)
+        }
+        out[i] = block[i % 16]
+    }
+}
+
+/// Encrypts the RTP packet in `out` from `start` to the end and appends its tag. `head` is the
+/// length of its header, `index` its sequence number extended to 64 bits.
+pub fn Srtp.protect_rtp(s: Srtp, mut out: std.bytes.Bytes, start: u64, head: u64, index: u64) needs { mk.native.Crypto } {
+    if !s.open { return }
+    let ssrc = std.bytes.load_u32_be(out.view_of(), start + 8)
+    if s.gcm {
+        let iv = gcm_rtp_iv(s.rtp_salt, ssrc, index)
+        out.resize(out.len() + SRTP_GCM_TAG, 0)
+        let _ = mk.native.Crypto.gcm_seal(s.rtp, iv, mut out.slice_mut(start, out.len()), head.to_u32())
+        return
+    }
+    let iv = cm_iv(s.rtp_salt, ssrc, index)
+    mk.native.Crypto.ctr_crypt(s.rtp, iv, mut out.slice_mut(start, out.len()), head.to_u32())
+    let tag: [u8; 20] = [0; 20]
+    mk.native.Crypto.ctr_tag(s.rtp, out.view_range(start, out.len()), turn_bytes(index), mut tag)
+    out.push_bytes(tag[0..SRTP_CM_TAG])
+}
+
+/// Checks and decrypts an RTP packet in place, and returns where its payload ends. `None` if it
+/// isn't authentic; the packet is garbage then. Replays are the caller's to refuse: see
+/// `ReplayWindow`.
+pub fn Srtp.unprotect_rtp(s: Srtp, mut packet: [u8], head: u64, index: u64) -> Option<u64> needs { mk.native.Crypto } {
+    let tag_len = if s.gcm { SRTP_GCM_TAG } else { SRTP_CM_TAG }
+    if !s.open || head < RTP_HEADER || packet.len() < head + tag_len { return .None }
+    let end = packet.len() - tag_len
+    let ssrc = std.bytes.load_u32_be(packet, 8)
+    if s.gcm {
+        let iv = gcm_rtp_iv(s.rtp_salt, ssrc, index)
+        return if mk.native.Crypto.gcm_open(s.rtp, iv, mut packet, head.to_u32(), []) != 0 { .Some(end) } else { .None }
+    }
+    let tag: [u8; 20] = [0; 20]
+    mk.native.Crypto.ctr_tag(s.rtp, packet[0..end], turn_bytes(index), mut tag)
+    if !std.crypto.ct_eq(tag[0..SRTP_CM_TAG], packet[end..packet.len()]) { return .None }
+    let iv = cm_iv(s.rtp_salt, ssrc, index)
+    mk.native.Crypto.ctr_crypt(s.rtp, iv, mut packet[0..end], head.to_u32())
+    .Some(end)
+}
+
+/// Encrypts the RTCP packet in `out` from `start` to the end, and appends what SRTCP adds.
+pub fn Srtp.protect_rtcp(mut s: Srtp, mut out: std.bytes.Bytes, start: u64) needs { mk.native.Crypto } {
+    if !s.open || out.len() < start + SRTCP_HEAD { return }
+    let index = s.rtcp_index
+    // It can't really wrap: that takes 2^31 packets.
+    s.rtcp_index = (index + 1) & 0x7fff_ffff
+    let ssrc = std.bytes.load_u32_be(out.view_of(), start + 4)
+    let trailer = index | SRTCP_ENCRYPTED
+    if s.gcm {
+        let iv = gcm_rtcp_iv(s.rtcp_salt, ssrc, index)
+        // The tag also covers the trailer, so that stands behind the header while sealing.
+        let len = out.len() - start
+        out.resize(out.len() + 4 + SRTP_GCM_TAG, 0)
+        out.copy_within(start + SRTCP_HEAD + 4, start + SRTCP_HEAD, len - SRTCP_HEAD)
+        out.put_u32_be(start + SRTCP_HEAD, trailer)
+        let _ = mk.native.Crypto.gcm_seal(s.rtcp, iv, mut out.slice_mut(start, out.len()), (SRTCP_HEAD + 4).to_u32())
+        out.copy_within(start + SRTCP_HEAD, start + SRTCP_HEAD + 4, len - SRTCP_HEAD + SRTP_GCM_TAG)
+        out.put_u32_be(out.len() - 4, trailer)
+        return
+    }
+    let iv = cm_iv(s.rtcp_salt, ssrc, index.to_u64())
+    mk.native.Crypto.ctr_crypt(s.rtcp, iv, mut out.slice_mut(start, out.len()), SRTCP_HEAD.to_u32())
+    out.push_u32_be(trailer)
+    let tag: [u8; 20] = [0; 20]
+    mk.native.Crypto.ctr_tag(s.rtcp, out.view_range(start, out.len()), [], mut tag)
+    out.push_bytes(tag[0..SRTP_CM_TAG])
+}
+
+/// Checks and decrypts an RTCP packet in place, and returns its length without the additions.
+/// `None` if it isn't authentic.
+pub fn Srtp.unprotect_rtcp(s: Srtp, mut packet: [u8]) -> Option<u64> needs { mk.native.Crypto } {
+    let added = 4 + (if s.gcm { SRTP_GCM_TAG } else { SRTP_CM_TAG })
+    if !s.open || packet.len() < SRTCP_HEAD + added { return .None }
+    let end = packet.len() - added
+    let ssrc = std.bytes.load_u32_be(packet, 4)
+    if !s.gcm {
+        let tag_at = packet.len() - SRTP_CM_TAG
+        let tag: [u8; 20] = [0; 20]
+        mk.native.Crypto.ctr_tag(s.rtcp, packet[0..tag_at], [], mut tag)
+        if !std.crypto.ct_eq(tag[0..SRTP_CM_TAG], packet[tag_at..packet.len()]) { return .None }
+        let trailer = std.bytes.load_u32_be(packet, end)
+        if (trailer & SRTCP_ENCRYPTED) != 0 {
+            let iv = cm_iv(s.rtcp_salt, ssrc, (trailer & 0x7fff_ffff).to_u64())
+            mk.native.Crypto.ctr_crypt(s.rtcp, iv, mut packet[0..end], SRTCP_HEAD.to_u32())
+        }
+        return .Some(end)
+    }
+    let trailer_at = packet.len() - 4
+    let trailer = std.bytes.load_u32_be(packet, trailer_at)
+    let iv = gcm_rtcp_iv(s.rtcp_salt, ssrc, trailer & 0x7fff_ffff)
+    let good: i32 = if (trailer & SRTCP_ENCRYPTED) != 0 {
+        let aad: [u8; 12] = [0; 12]
+        let _ = std.slice.copy_bytes(mut aad, packet[0..SRTCP_HEAD])
+        std.bytes.store_u32_be_slice(mut aad, SRTCP_HEAD, trailer)
+        mk.native.Crypto.gcm_open(s.rtcp, iv, mut packet[0..trailer_at], SRTCP_HEAD.to_u32(), aad)
+    } else {
+        // Sent readable: everything is only authenticated.
+        let aad = std.bytes.Bytes.with_capacity(end + 4)
+        aad.push_bytes(packet[0..end])
+        aad.push_u32_be(trailer)
+        mk.native.Crypto.gcm_open(s.rtcp, iv, mut packet[end..trailer_at], 0, aad.view_of())
+    }
+    if good != 0 { .Some(end) } else { .None }
+}
+
+/// How often the sequence number has started over, as authentication covers it.
+@inline priv fn turn_bytes(index: u64) -> [u8; 4] {
+    let out: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut out, 0, (index >> 16).to_u32())
+    out
+}
+
+@inline priv fn cm_iv(salt: [u8; 14], ssrc: u32, index: u64) -> [u8; 16] {
+    let iv: [u8; 16] = [0; 16]
+    std.bytes.store_u32_be_slice(mut iv, 4, ssrc)
+    let low: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut low, 0, index)
+    for i in 0..8 { iv[6 + i] ^= low[i] }
+    for i in 0..14 { iv[i] ^= salt[i] }
+    iv
+}
+
+@inline priv fn gcm_rtp_iv(salt: [u8; 14], ssrc: u32, index: u64) -> [u8; 12] {
+    let iv: [u8; 12] = [0; 12]
+    std.bytes.store_u32_be_slice(mut iv, 2, ssrc)
+    std.bytes.store_u32_be_slice(mut iv, 6, (index >> 16).to_u32())
+    std.bytes.store_u16_be_slice(mut iv, 10, index.to_u16())
+    for i in 0..12 { iv[i] ^= salt[i] }
+    iv
+}
+
+@inline priv fn gcm_rtcp_iv(salt: [u8; 14], ssrc: u32, index: u32) -> [u8; 12] {
+    let iv: [u8; 12] = [0; 12]
+    std.bytes.store_u32_be_slice(mut iv, 2, ssrc)
+    std.bytes.store_u32_be_slice(mut iv, 8, index)
+    for i in 0..12 { iv[i] ^= salt[i] }
+    iv
+}

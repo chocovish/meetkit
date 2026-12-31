@@ -1,0 +1,61 @@
+/// `native/client_shim.c`: TLS for clients and name lookups in the background.
+namespace mk.native
+
+@repr(transparent) @derive(Copy)
+pub struct TlsCtx { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct Tls { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct Lookup { priv raw: u64 }
+
+/// Each handle belongs to one thread. See the C file for what the results mean.
+pub shareable extern service Client {
+    fn tls_ctx_new() -> Option<TlsCtx> = "mk_tls_ctx_new";
+    fn tls_ctx_free(c: TlsCtx) = "mk_tls_ctx_free";
+    fn tls_new(c: TlsCtx, host: [u8]) -> Option<Tls> = "mk_tls_new";
+    fn tls_free(t: Tls) = "mk_tls_free";
+    fn tls_feed(t: Tls, data: [u8]) = "mk_tls_feed";
+    fn tls_drain(t: Tls, mut out: [u8]) -> u32 = "mk_tls_drain";
+    fn tls_write(t: Tls, data: [u8]) -> i32 = "mk_tls_write";
+    fn tls_read(t: Tls, mut out: [u8]) -> i32 = "mk_tls_read";
+    fn tls_problem(t: Tls, mut out: [u8]) -> u32 = "mk_tls_problem";
+
+    fn lookup_start(host: [u8]) -> Option<Lookup> = "mk_lookup_start";
+    fn lookup_poll(l: Lookup, @ptr mut out: [u8]) -> i32 = "mk_lookup_poll";
+    fn lookup_free(l: Lookup) = "mk_lookup_free";
+}
+
+/// Entries of `lookup_poll`: 4 or 6, then the address in network order.
+pub const LOOKUP_ENTRY: u64 = 17
+pub const LOOKUP_BYTES: u64 = 8 * 17
+
+test "names are looked up in the background" {
+    provide { Client } {
+        let .Some(l) = Client.lookup_start("127.0.0.1") else { fail std.NotFound {} }
+        let out = std.bytes.Bytes.zeroed(LOOKUP_BYTES)
+        let n: i32 = -1
+        let end = mk.now_us() + 5_000_000
+        while n < 0 && mk.now_us() < end { n = Client.lookup_poll(l, mut out.slice_mut(0, LOOKUP_BYTES)) }
+        Client.lookup_free(l)
+        assert n == 1
+        assert out.view_range(0, 5).to_vec() == [4, 127, 0, 0, 1]
+        assert Client.lookup_start("").is_none()
+    }
+}
+
+test "a TLS client starts with a hello and refuses nonsense" {
+    provide { Client } {
+        let .Some(ctx) = Client.tls_ctx_new() else { fail std.NotFound {} }
+        let .Some(t) = Client.tls_new(ctx, "example.com") else { fail std.NotFound {} }
+        let out = std.bytes.Bytes.zeroed(4_096)
+        assert Client.tls_write(t, "x") == 0
+        assert Client.tls_drain(t, mut out.slice_mut(0, 4_096)) > 100
+        assert out.byte(0) == 22
+        Client.tls_feed(t, "HTTP/1.1 400 Bad Request\r\n\r\n")
+        assert Client.tls_read(t, mut out.slice_mut(0, 4_096)) == -1
+        Client.tls_free(t)
+        Client.tls_ctx_free(ctx)
+    }
+}
